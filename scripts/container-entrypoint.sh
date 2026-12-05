@@ -122,7 +122,10 @@ acp_adapter() {
   acp_version="$(claude-agent-acp --version 2>/dev/null | tr -d '[:space:]')"
   [ -n "$acp_version" ] \
     || die "claude-agent-acp is installed but reports no version; rebuild the image"
-  printf 'autonomous: claude-agent-acp %s\n' "$acp_version" >&2
+  [ -n "${CLAUDE_CODE_EXECUTABLE:-}" ] && [ -x "$CLAUDE_CODE_EXECUTABLE" ] \
+    || die "CLAUDE_CODE_EXECUTABLE (${CLAUDE_CODE_EXECUTABLE:-unset}) is not an executable CLI; rebuild the image"
+  cli_version="$("$CLAUDE_CODE_EXECUTABLE" --version 2>/dev/null | awk '{print $1}')"
+  printf 'autonomous: claude-agent-acp %s (cli %s)\n' "$acp_version" "${cli_version:-unknown}" >&2
 }
 
 # Smoke hook: run only the ACP adapter check (feature 065).

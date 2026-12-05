@@ -63,6 +63,11 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
 RUN npm install -g "@agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION}" \
  && npm cache clean --force
 
+# The adapter otherwise runs the CLI bundled in its own claude-agent-sdk dependency
+# (0.70.0 bundles 2.1.232, which the API refuses for current models). Point it at the
+# CLAUDE_CODE_VERSION pin above so the pinned CLI is the one every session runs.
+ENV CLAUDE_CODE_EXECUTABLE=/usr/bin/claude
+
 # Non-root user with the host's ids so bind-mounted files stay owned by the
 # operator (FR-006). Reuse a pre-existing group with the requested gid.
 RUN (getent group "${GID}" >/dev/null || groupadd -g "${GID}" autonomous) \

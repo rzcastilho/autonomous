@@ -21,4 +21,10 @@ defmodule Autonomous.AcpAdapterPinTest do
     assert File.read!(@dockerfile) =~
              ~s(npm install -g "@agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION}")
   end
+
+  test "sessions run the pinned CLI, not the one bundled in the adapter's SDK" do
+    dockerfile = File.read!(@dockerfile)
+    assert dockerfile =~ ~s(npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}")
+    assert dockerfile =~ ~r/^ENV CLAUDE_CODE_EXECUTABLE=\/usr\/bin\/claude$/m
+  end
 end
