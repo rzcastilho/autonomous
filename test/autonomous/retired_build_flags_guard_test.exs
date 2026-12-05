@@ -51,7 +51,8 @@ defmodule Autonomous.RetiredBuildFlagsGuardTest do
     assert stages == ~w(base toolchain dev build release engine)
   end
 
-  test "base sets only the four allowed ENV variables" do
+  # CLAUDE_CODE_EXECUTABLE points the ACP adapter at the pinned CLI (acp_adapter_pin_test).
+  test "base sets only the allowed ENV variables" do
     base = stage_body(@dockerfile, "base")
 
     env_vars =
@@ -60,7 +61,9 @@ defmodule Autonomous.RetiredBuildFlagsGuardTest do
           do: name
 
     assert Enum.sort(env_vars) ==
-             Enum.sort(~w(DEBIAN_FRONTEND AUTONOMOUS_CONTAINER AUTONOMOUS_CONSOLE_IP LANG))
+             Enum.sort(
+               ~w(DEBIAN_FRONTEND AUTONOMOUS_CONTAINER AUTONOMOUS_CONSOLE_IP LANG CLAUDE_CODE_EXECUTABLE)
+             )
 
     refute base =~ ~r/PLAYWRIGHT_|NODE_PATH|ANDROID_/
   end
