@@ -110,7 +110,7 @@ defmodule Autonomous.Web.ConversationRows do
   """
   @spec expand(ConversationEntry.t(), ctx()) :: block() | nil
   def expand(%ConversationEntry{kind: :tool_result} = entry, ctx) do
-    id = entry.body["tool_use_id"]
+    id = call_id(entry)
 
     case Map.get(ctx.calls, id) do
       %{result: %{seq: seq}} = call when seq == entry.seq ->
@@ -144,7 +144,7 @@ defmodule Autonomous.Web.ConversationRows do
   defp end_stderr_run(ctx, _e), do: %{ctx | stderr_run: nil}
 
   defp build(%ConversationEntry{kind: :tool_call} = e, _c, ctx, opts) do
-    id = e.body["tool_use_id"]
+    id = call_id(e)
     name = e.body["name"]
 
     block =
@@ -164,7 +164,7 @@ defmodule Autonomous.Web.ConversationRows do
   end
 
   defp build(%ConversationEntry{kind: :tool_result} = e, _c, ctx, opts) do
-    id = e.body["tool_use_id"]
+    id = call_id(e)
     part = result_part(e, Keyword.get(opts, :expand, false))
 
     case Map.get(ctx.calls, id) do
@@ -210,8 +210,9 @@ defmodule Autonomous.Web.ConversationRows do
     {[block], %{ctx | calls: calls, stale: stale}}
   end
 
-  defp build(%ConversationEntry{kind: :assistant_text} = e, _c, ctx, opts),
-    do: {[base(e, :prose, "assistant", :markup, to_string(e.body["text"]), opts)], ctx}
+  defp build(%ConversationEntry{kind: kind} = e, _c, ctx, opts)
+       when kind in [:assistant_text, :text],
+       do: {[base(e, :prose, "assistant", :markup, to_string(e.body["text"]), opts)], ctx}
 
   defp build(%ConversationEntry{kind: :thinking} = e, _c, ctx, opts) do
     text = to_string(e.body["text"])
@@ -225,6 +226,13 @@ defmodule Autonomous.Web.ConversationRows do
 
     {[base(e, :context, "prompt", :plain, text, opts) |> Map.put(:summary, first_line(text))],
      ctx}
+  end
+
+  defp build(%ConversationEntry{kind: :start, body: %{"prompt" => prompt}} = e, _c, ctx, opts) do
+    summary = "session opened" <> opt(e.body["model"])
+    text = start_text(e.body) <> "\n\n" <> to_string(prompt)
+
+    {[base(e, :divider, "start", :plain, text, opts) |> Map.put(:summary, summary)], ctx}
   end
 
   defp build(%ConversationEntry{kind: :start} = e, _c, ctx, _opts) do
@@ -253,10 +261,16 @@ defmodule Autonomous.Web.ConversationRows do
     {[base(e, :raw, c.label, :mono, pretty(payload(e)), opts) |> Map.put(:summary, c.label)], ctx}
   end
 
+  # Format 1–2 entries name a call `tool_use_id`; format 3 names it `call_id`.
+  defp call_id(%ConversationEntry{body: body}), do: body["call_id"] || body["tool_use_id"]
+
   defp payload(%ConversationEntry{kind: :system, body: body}), do: Map.drop(body, ["subtype"])
   defp payload(%ConversationEntry{body: body}), do: body
 
   # ---- marker text --------------------------------------------------------
+
+  defp marker_summary(%ConversationEntry{kind: :permission, body: b}, _c),
+    do: join(["permission denied", b["name"]])
 
   defp marker_summary(%ConversationEntry{kind: :stderr, body: %{"dropped" => n}}, _c),
     do: "stderr · #{n} lines dropped"
@@ -335,7 +349,7 @@ defmodule Autonomous.Web.ConversationRows do
   end
 
   defp standalone_result(%ConversationEntry{} = e, ctx, expand?) do
-    id = e.body["tool_use_id"]
+    id = call_id(e)
     name = Map.get(ctx.names, id)
 
     raw_block(e, :result, "tool result", :mono, "")

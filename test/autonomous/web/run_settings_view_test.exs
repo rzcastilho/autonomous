@@ -45,12 +45,30 @@ defmodule Autonomous.Web.RunSettingsViewTest do
   test "order is stable (RunContext key order) and keys are unique" do
     keys = @legacy |> RunSettingsView.rows() |> Enum.map(&elem(&1, 0))
 
+    # a record that routed no harness shows no harness row (066)
     assert keys ==
              RunContext.keys()
              |> Enum.map(&Atom.to_string/1)
-             |> Enum.reject(&(&1 in ["budget_usd", "containment_profile"]))
+             |> Enum.reject(
+               &(&1 in ["budget_usd", "containment_profile", "harness_default", "harness_routes"])
+             )
 
     assert keys == Enum.uniq(keys)
+  end
+
+  test "once a route exists its harness rows appear, after the eleven, in key order" do
+    rows =
+      RunSettingsView.rows(
+        Map.merge(@legacy, %{
+          "harness_default" => "stub",
+          "harness_routes" => %{"plan" => "claude"}
+        })
+      )
+
+    assert Enum.take(rows, -2) == [
+             {"harness_default", "stub"},
+             {"harness_routes", "plan=claude"}
+           ]
   end
 
   test "no value contains quoting artefacts" do
@@ -90,6 +108,46 @@ defmodule Autonomous.Web.RunSettingsViewTest do
     test "tuple and unrenderable terms never raise" do
       assert RunSettingsView.format_value({:ok, "x"}) == "{:ok, x}"
       assert RunSettingsView.format_value(self()) == "—"
+    end
+  end
+
+  describe "rows/2 (059 sources)" do
+    test "adds the stored source per recorded key; pr_base/pr_remote carry none" do
+      sources = %{
+        "plan_stack" => "file",
+        "auto_remediation" => "run_option",
+        "clarify_max_rounds" => "default",
+        "interactive_clarify" => "recorded"
+      }
+
+      by_key = @full |> RunSettingsView.rows(sources) |> Map.new(fn {k, _v, s} -> {k, s} end)
+
+      assert by_key["plan_stack"] == :file
+      assert by_key["auto_remediation"] == :run_option
+      assert by_key["clarify_max_rounds"] == :default
+      assert by_key["interactive_clarify"] == :recorded
+      assert by_key["pr_base"] == nil
+      assert by_key["pr_remote"] == nil
+    end
+
+    test "nil sources (pre-v11 record) and missing keys read as recorded" do
+      by_key = @full |> RunSettingsView.rows(nil) |> Map.new(fn {k, _v, s} -> {k, s} end)
+      assert by_key["plan_stack"] == :recorded
+      assert by_key["clarify_max_rounds"] == :recorded
+      assert by_key["pr_base"] == nil
+
+      partial =
+        @full
+        |> RunSettingsView.rows(%{"plan_stack" => "file"})
+        |> Map.new(fn {k, _v, s} -> {k, s} end)
+
+      assert partial["plan_stack"] == :file
+      assert partial["auto_remediation_model"] == :recorded
+    end
+
+    test "rows/2 keeps rows/1's keys, values and order" do
+      assert Enum.map(RunSettingsView.rows(@full, nil), fn {k, v, _} -> {k, v} end) ==
+               RunSettingsView.rows(@full)
     end
   end
 end

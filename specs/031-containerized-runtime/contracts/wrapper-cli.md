@@ -11,7 +11,8 @@ shell, run from the repository root. Requires Docker Engine + Compose v2 on Linu
 | `shell --target <path> [--port <n>]` | Interactive `iex` with the operator API and the console served | `docker compose -p autonomous-<segment> run --rm --service-ports dev shell` |
 | `console --target <path> [--port <n>]` | Detached `mix phx.server` | `docker compose -p … up -d console` |
 | `release --target <path> [--port <n>]` | Detached release instance | `docker compose -p … up -d release` |
-| `remote --target <path>` | Remote console into a running release | `docker compose -p … exec release bin/autonomous remote` |
+| `remote --target <path>` | Remote console into a running release; exit 2 when stdin is not a terminal (end of input would halt the node) | `docker compose -p … exec release bin/autonomous remote` |
+| `rpc --target <path> '<expr>'` | Evaluate one Elixir expression on a running release, no shell attached | `docker compose -p … exec -T release bin/autonomous rpc '<expr>'` |
 | `port --target <path>` | Print the console address of a running instance | `docker compose -p … port <service> 4000` |
 | `stop --target <path> [--purge]` | Stop and remove the instance containers (state root untouched); `--purge` also removes the target's build volumes | `docker compose -p … down [-v]` |
 | `test [mix test args]` | Run the suite inside the dev image | `docker compose run --rm dev mise exec -- mix test …` |

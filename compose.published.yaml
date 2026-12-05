@@ -1,0 +1,8 @@
+# Feature 049: run a published release image (scripts/autonomous release --published <ref>).
+# The wrapper pulls first and exports AUTONOMOUS_RELEASE_IMAGE; Compose never pulls or builds.
+services:
+  release:
+    image: "${AUTONOMOUS_RELEASE_IMAGE}"
+    pull_policy: never
+    environment:
+      AUTONOMOUS_IMAGE: "${AUTONOMOUS_RELEASE_IMAGE}"

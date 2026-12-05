@@ -2,8 +2,7 @@
 
 `Autonomous.Backlog.load!/1` parses a directory of per-feature
 breakdown files into the numbered backlog. This documents the format it
-expects, so it can be reconciled with the real `macro-spec-breakdown` skill
-output later (closing CONFIRM #5 against production-shaped input).
+expects.
 
 ## Filename
 
@@ -16,6 +15,17 @@ output later (closing CONFIRM #5 against production-shaped input).
 - `slug` — kebab-case name. Becomes `Feature.slug`.
 
 Files not matching (e.g. `README.md`) are **ignored**.
+
+## Location
+
+Breakdown files live in the **target** repository under
+`specs/autonomous/breakdown/<package>/NNN-slug.md` (`config :specs_root`,
+default `specs/autonomous`; feature 012). One directory per package:
+`Autonomous.run/1` selects it by `slug:`/`package:`, or automatically when it
+is the only package. The flat `docs/breakdown/` layout (`config
+:breakdown_dir`) is a legacy pre-012 fallback and is not used by new runs.
+`test/fixtures/breakdown/` keeps the flat shape because the parser itself is
+layout-agnostic.
 
 ## The numbering contract (FR-013)
 
@@ -78,9 +88,10 @@ FR-025, FR-028). Every operator-facing listing shows the two groups distinctly
 
 - **Numerically equal numbers** across two or more files →
   `Backlog.DuplicateNumberError`, naming every conflicting file.
+- **Unreadable breakdown directory** → `Backlog.ParseError`.
 
 ## Reference fixtures
 
-`test/fixtures/breakdown/` is the LedgerLite 7-feature backlog (plan §7.1);
+`test/fixtures/breakdown/` is the LedgerLite 7-feature backlog;
 `test/fixtures/breakdown_duplicate/` holds two files with numerically equal
 numbers, used to prove `load!/1` raises `DuplicateNumberError`.

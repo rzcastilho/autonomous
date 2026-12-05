@@ -77,6 +77,44 @@ defmodule Autonomous.NeedsHuman do
     end
   end
 
+  @max_dependency_names 20
+  @max_dependency_name_length 100
+
+  @doc """
+  The dependency names a session listed in a `## NEEDS HUMAN` block
+  (feature 063, contracts/missing-dependency.md §2). Pure, never raises.
+
+  One name per `- ` / `* ` bullet: the first backtick span if any, else the
+  text before the first ` — `, ` - ` or `:`. Empty names are dropped, names
+  deduplicated keeping first occurrence, at most 20 kept, each cut to 100
+  characters. A block with no bullet yields `[]`.
+  """
+  @spec dependency_names(String.t() | nil) :: [String.t()]
+  def dependency_names(nil), do: []
+
+  def dependency_names(block) when is_binary(block) do
+    block
+    |> String.split("\n")
+    |> Enum.map(&String.trim/1)
+    |> Enum.filter(&(String.starts_with?(&1, "- ") or String.starts_with?(&1, "* ")))
+    |> Enum.map(&item_name/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+    |> Enum.take(@max_dependency_names)
+    |> Enum.map(&String.slice(&1, 0, @max_dependency_name_length))
+  end
+
+  def dependency_names(_other), do: []
+
+  defp item_name(item) do
+    text = item |> String.slice(2..-1//1) |> String.trim()
+
+    case Regex.run(~r/`([^`]*)`/, text) do
+      [_, name] -> String.trim(name)
+      nil -> text |> String.split(~r/ — | - |:/, parts: 2) |> List.first() |> String.trim()
+    end
+  end
+
   @doc """
   Parse a `## NEEDS HUMAN` block body into either the numbered format or a
   freeform fallback. Never returns a partial parse — any malformed item,

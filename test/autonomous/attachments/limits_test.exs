@@ -18,6 +18,12 @@ defmodule Autonomous.Attachments.LimitsTest do
     assert Limits.check_total(26, 25) == {:error, {:total_too_large, 26, 25}}
   end
 
+  test "max_file_bytes derives from the frame limit (065, R10)" do
+    assert Limits.max_file_bytes(16_777_216) == 6_094_848
+    assert Limits.max_file_bytes(1_000_000) == 178_392
+    assert Limits.max_file_bytes(100) == 0
+  end
+
   test "maxima default to Config" do
     assert Limits.check_count(10) == :ok
     assert Limits.check_file(6_000_000) == :ok

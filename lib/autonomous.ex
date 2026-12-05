@@ -3,9 +3,11 @@ defmodule Autonomous do
   Operator facade for the orchestrator.
 
   `run/1` loads the backlog, starts a per-run `Coordinator`, and releases the
-  first wave; features then run to terminal states in dependency-and-cap waves.
-  `status/0` reports the live run. The `iex` prompt plus these two functions are
-  the whole operator surface (no UI in v1).
+  first feature; features then run to terminal states one at a time, in
+  ascending numeric order, each stacked on the previous feature's branch (019).
+  `status/0` reports the live run. The operator surface is the `iex` prompt
+  inside the container (`scripts/autonomous shell`) plus the LiveView console
+  served by the same instance (`Autonomous.Web`).
   """
 
   alias Autonomous.{
@@ -14,13 +16,23 @@ defmodule Autonomous do
     Config,
     ContainerGuard,
     Coordinator,
+    DeclaredEnvironment,
+    EnvironmentChange,
     Feature,
     FeatureRunner,
+    HarnessReadiness,
+    HarnessRoute,
     InteractiveClarify,
     Instance,
+    Issue,
+    IssueGuard,
+    IssueReader,
+    IssueRef,
     Layout,
     Ledger,
     Pipeline,
+    PrText,
+    PublishAuth,
     PublishOutcome,
     PullRequest,
     Recovery,
@@ -29,12 +41,14 @@ defmodule Autonomous do
     Report,
     RepoIdentity,
     RunContext,
+    RunDefaults,
     RuntimeNotice,
+    SettingSource,
     SingleSpec,
     SpecNumber,
     StackTracker,
     Store,
-    TargetPack,
+    TargetPreflight,
     Worktree,
     Workers
   }
@@ -53,6 +67,11 @@ defmodule Autonomous do
 
     * `:features` — explicit backlog; defaults to `Backlog.load!/1` over the
       configured repo + breakdown dir.
+    * `:slug` (alias `:package`) — the breakdown package under
+      `specs/autonomous/breakdown/<slug>/` to run. Defaults to the only package
+      present; two or more with none named is refused with
+      `{:error, {:ambiguous_breakdown_package, slugs}}` (unless `:features` is
+      given, which reads no package from disk).
     * `:owner` — pid to receive `{:run_complete, report}` (defaults to caller).
     * `:runner` — override the feature runner (tests inject a fake); defaults to
       spawning `FeatureRunner` in a fresh worktree under `RunnerSup`.
@@ -104,8 +123,8 @@ defmodule Autonomous do
   Also preflights the store (018, FR-009/FR-031b): unwritable at start, or
   under its capacity ceiling with no reclaimable headroom, both refuse with
   `{:error, {:preflight, [...]}}` before a single phase runs and before the
-  prior in-flight run (if any) is superseded. The target pack + `:pr_remote`
-  preflight (`TargetPack.verify/2`) is unconditional (FR-003) — skipped only
+  prior in-flight run (if any) is superseded. The target + `:pr_remote`
+  preflight (`TargetPreflight.verify/2`) is unconditional (FR-003) — skipped only
   when a `:runner`/`:executor` seam is injected (test mode).
 
   019: a `:parked` run for the repository refuses with `{:error,
@@ -127,6 +146,8 @@ defmodule Autonomous do
     # context, so a retired option's value is never even read.
     with :ok <- reject_retired_opts(opts),
          :ok <- reject_attachments_opt(opts),
+         :ok <- reject_issue_opt(opts),
+         {:ok, opts} <- normalize_harness_opt(opts),
          run_context = RunContext.capture(opts),
          {:ok, _settings} <- preflight_remediation(run_context),
          {:ok, _settings} <- preflight_interactive_clarify(run_context),
@@ -174,12 +195,44 @@ defmodule Autonomous do
     end
   end
 
+  # 066: the `harness:` run option (`default` and per-key routes) is validated against the
+  # catalog before anything is created and becomes the two `RunContext` opts
+  # (`:harness_default`, `:harness_routes`), which carry the same precedence as every other
+  # captured setting (run option > recorded > file > built-in default). Idempotent: once
+  # normalized there is no `:harness` key left.
+  defp normalize_harness_opt(opts) do
+    case Keyword.pop(opts, :harness) do
+      {nil, opts} ->
+        {:ok, opts}
+
+      {value, opts} ->
+        case HarnessRoute.parse_option(value) do
+          {:ok, %{default: default, routes: routes}} ->
+            opts = if default, do: Keyword.put(opts, :harness_default, default), else: opts
+            opts = if routes == %{}, do: opts, else: Keyword.put(opts, :harness_routes, routes)
+            {:ok, opts}
+
+          {:error, violations} ->
+            {:error, {:run_harness_invalid, violations}}
+        end
+    end
+  end
+
   # 047: attachments are supplied once, to `run_spec/2`, and then live in the run
   # record. `run/1` (and so `resume/2`/`continue_run/1`, which route through it)
   # never accepts them — they are restored from the record, not re-supplied.
   defp reject_attachments_opt(opts) do
     if Keyword.has_key?(opts, :attachments),
       do: {:error, {:unsupported_option, :attachments}},
+      else: :ok
+  end
+
+  # 051: the issue link is supplied once, to `run_spec/2`, and then lives in the
+  # run record. `run/1`, `resume/2`, `continue_run/1` and `resume_run/1` never
+  # accept it — they use the stored link.
+  defp reject_issue_opt(opts) do
+    if Keyword.has_key?(opts, :issue),
+      do: {:error, {:unsupported_option, :issue}},
       else: :ok
   end
 
@@ -211,16 +264,17 @@ defmodule Autonomous do
           stop_previous_run()
 
           with :ok <- Workers.drain(repo_id) do
-            open_store_run(repo_id, features, run_context, layout)
+            open_store_run(repo_id, features, run_context, layout, opts)
           end
         end
     end
   end
 
-  defp open_store_run(repo_id, features, run_context, layout) do
+  defp open_store_run(repo_id, features, run_context, layout, opts) do
     case Store.open_run(repo_id, %{
            features: store_features(features),
            settings: RunContext.to_map(run_context),
+           sources: SettingSource.capture_sources(opts, RunDefaults.current(), []),
            scope: layout_scope(layout),
            layout: layout
          }) do
@@ -272,7 +326,8 @@ defmodule Autonomous do
         number: &1.number,
         group: &1.group,
         created_at: &1.created_at,
-        attachments: &1.attachments
+        attachments: &1.attachments,
+        issue: &1.issue
       }
     )
   end
@@ -341,18 +396,21 @@ defmodule Autonomous do
 
       :error ->
         case Keyword.get(opts, :slug) || Keyword.get(opts, :package) do
-          nil -> default_breakdown_scope(repo)
+          nil -> default_breakdown_scope(repo, Keyword.has_key?(opts, :features))
           slug -> {:ok, {:breakdown, slug}}
         end
     end
   end
 
-  defp default_breakdown_scope(repo) do
+  defp default_breakdown_scope(repo, explicit_features?) do
     dir = Path.join([repo, Config.specs_root(), "breakdown"])
 
     case package_slugs(dir) do
       [slug] -> {:ok, {:breakdown, slug}}
       [] -> {:ok, {:breakdown, Path.basename(Config.breakdown_dir())}}
+      # An explicit `:features` list means no package is read from disk, so the
+      # packages present do not make the run ambiguous: use the placeholder scope.
+      _ when explicit_features? -> {:ok, {:breakdown, Path.basename(Config.breakdown_dir())}}
       slugs -> {:error, {:ambiguous_breakdown_package, slugs}}
     end
   end
@@ -386,6 +444,16 @@ defmodule Autonomous do
       bad file and creates no branch, worktree or run record. Accepted files are
       committed on the feature branch before the seed. Only `run_spec/2` takes
       this option; `run/1`, `resume/2` and `continue_run/1` refuse or ignore it.
+    * `:issue` (feature 051) — a GitHub issue of the target repository (`42`,
+      `"#42"` or its URL) the run starts from. The description becomes optional
+      (`nil` is fine) and, when given, is kept as operator notes beside the
+      issue. Every refusal returns `{:error, {:issue, reason}}` (or the existing
+      `{:error, {:preflight, _}}` for a missing PR credential) before any
+      worktree, branch or run record exists. Only `run_spec/2` and
+      `preview_single_spec/2` take it; `run/1`, `resume/2` and `continue_run/1`
+      never do — the link they use comes from the store.
+    * `:issue_reader`, `:pr_state`, `:target_repo` — test seams for the issue
+      read, the earlier-PR state read and the target repository match.
 
   When the caller injects `:runner` or `:executor` (test seam), the seed is
   **not** written — there is no real worktree to write it into.
@@ -396,36 +464,48 @@ defmodule Autonomous do
   `on_start` tuple.
   """
   @spec run_spec(String.t() | nil, keyword()) ::
-          GenServer.on_start() | {:error, :empty_description} | {:error, term()}
+          GenServer.on_start()
+          | {:error, :empty_description}
+          | {:error, {:issue, term()}}
+          | {:error, {:preflight, list()}}
+          | {:error, term()}
   def run_spec(description, opts \\ []) do
     # Retired-option refusal precedes every side effect (Principle II) — even
     # the blank-description check, since a caller can be wrong about both at
     # once and this is the one that must never be masked by the other.
-    with :ok <- reject_retired_opts(opts) do
-      # Validate before gathering taken ids — an invalid description must cause
-      # zero IO (no dir listing, no git call), not just zero run.
-      if blank?(description) do
-        {:error, :empty_description}
-      else
-        # 047: attachments are read and validated here, before any taken-id
-        # gathering, branch, worktree or run record — a refusal names every bad
-        # file and creates nothing. The bytes stay in memory (the executor
-        # closure) until the worktree exists. `run/1` never sees the option.
-        {attachment_inputs, opts} = Keyword.pop(opts, :attachments, [])
+    with :ok <- reject_retired_opts(opts),
+         {:ok, opts} <- normalize_harness_opt(opts) do
+      case Keyword.pop(opts, :issue) do
+        {nil, opts} -> run_spec_text(description, opts)
+        {issue, opts} -> run_spec_issue(description, issue, opts)
+      end
+    end
+  end
 
-        with {:ok, {manifest, payloads}} <- Attachments.load(attachment_inputs) do
-          case SingleSpec.build(description, gather_taken_ids(opts), opts) do
-            {:error, :empty_description} = err ->
-              err
+  defp run_spec_text(description, opts) do
+    # Validate before gathering taken ids — an invalid description must cause
+    # zero IO (no dir listing, no git call), not just zero run.
+    if blank?(description) do
+      {:error, :empty_description}
+    else
+      # 047: attachments are read and validated here, before any taken-id
+      # gathering, branch, worktree or run record — a refusal names every bad
+      # file and creates nothing. The bytes stay in memory (the executor
+      # closure) until the worktree exists. `run/1` never sees the option.
+      {attachment_inputs, opts} = Keyword.pop(opts, :attachments, [])
 
-            {:ok, feature} ->
-              feature = %{feature | attachments: manifest}
+      with {:ok, {manifest, payloads}} <- Attachments.load(attachment_inputs) do
+        case SingleSpec.build(description, gather_taken_ids(opts), opts) do
+          {:error, :empty_description} = err ->
+            err
 
-              case spec_run_opts(opts, feature, description, payloads) do
-                {:ok, run_opts} -> run(run_opts)
-                {:error, _reason} = err -> err
-              end
-          end
+          {:ok, feature} ->
+            feature = %{feature | attachments: manifest}
+
+            case spec_run_opts(opts, feature, description, payloads) do
+              {:ok, run_opts} -> run(run_opts)
+              {:error, _reason} = err -> err
+            end
         end
       end
     end
@@ -437,8 +517,19 @@ defmodule Autonomous do
   (FR-016). Same taken-id gathering and `SingleSpec` derivation `run_spec/2`
   uses internally; a blank description previews as `nil`.
   """
-  @spec preview_single_spec(String.t() | nil, keyword()) :: {String.t(), String.t()} | nil
+  @spec preview_single_spec(String.t() | nil, keyword()) ::
+          {String.t(), String.t()}
+          | nil
+          | {:ok, %{id: String.t(), slug: String.t(), issue: pos_integer()}}
+          | {:error, {:issue, term()} | {:preflight, list()}}
   def preview_single_spec(description, opts \\ []) do
+    case Keyword.pop(opts, :issue) do
+      {nil, opts} -> preview_text(description, opts)
+      {issue, opts} -> preview_issue(issue, opts)
+    end
+  end
+
+  defp preview_text(description, opts) do
     if blank?(description) do
       nil
     else
@@ -446,6 +537,152 @@ defmodule Autonomous do
         {:ok, feature} -> {feature.id, feature.slug}
         {:error, :empty_description} -> nil
       end
+    end
+  end
+
+  # 051: the issue chain, research.md R4. Every step before `SingleSpec.build/3`
+  # is free of side effects: no taken-id listing, worktree, branch or record.
+  defp run_spec_issue(description, issue_input, opts) do
+    {attachment_inputs, opts} = Keyword.pop(opts, :attachments, [])
+
+    with {:ok, ref} <- parse_issue_ref(issue_input),
+         {:ok, {manifest, payloads}} <- Attachments.load(attachment_inputs) do
+      # The duplicate check and the run record are not one atomic step; serialize
+      # starts of the same issue so two callers cannot both pass the check.
+      with_issue_lock(served_repo(opts), ref, fn ->
+        with {:ok, start} <- issue_start(ref, opts),
+             {:ok, feature} <- build_issue_feature(start, opts) do
+          feature = %{feature | attachments: manifest, issue: start.link}
+          seed = {:issue, start.issue, description}
+
+          case spec_run_opts(opts, feature, seed, payloads) do
+            {:ok, run_opts} -> run(run_opts)
+            {:error, _reason} = err -> err
+          end
+        end
+      end)
+    end
+  end
+
+  defp with_issue_lock(repo, ref, fun) do
+    number =
+      case ref do
+        {:number, n} -> n
+        {:url, _given, n} -> n
+      end
+
+    key = {:autonomous_issue_start, RepoIdentity.partition(repo), number}
+
+    case :global.trans({key, self()}, fun, [node()], 120) do
+      :aborted -> {:error, {:issue, {:unreadable, :busy}}}
+      result -> result
+    end
+  end
+
+  defp preview_issue(issue_input, opts) do
+    with {:ok, ref} <- parse_issue_ref(issue_input),
+         {:ok, start} <- issue_start(ref, opts),
+         {:ok, feature} <- build_issue_feature(start, opts) do
+      {:ok, %{id: feature.id, slug: feature.slug, issue: start.link.number}}
+    end
+  end
+
+  defp build_issue_feature(%{issue: issue}, opts) do
+    title = if String.trim(issue.title) == "", do: "issue #{issue.number}", else: issue.title
+    SingleSpec.build(title, gather_taken_ids(opts), opts)
+  end
+
+  defp parse_issue_ref(input) do
+    case IssueRef.parse(input) do
+      {:ok, ref} -> {:ok, ref}
+      {:error, reason} -> {:error, {:issue, reason}}
+    end
+  end
+
+  defp issue_start(ref, opts) do
+    repo = served_repo(opts)
+
+    with {:ok, target, number} <- issue_target(repo, ref, opts),
+         :ok <- issue_credential(repo),
+         :ok <- issue_duplicate(repo, number, opts),
+         {:ok, issue, default_branch} <- read_issue(repo, target, number, opts) do
+      {:ok, %{issue: issue, link: Issue.link(issue, default_branch)}}
+    end
+  end
+
+  defp issue_target(repo, ref, opts) do
+    with {:ok, target} <- target_repo(repo, opts) do
+      case ref do
+        {:number, n} ->
+          {:ok, target, n}
+
+        {:url, given, n} ->
+          if IssueRef.same_repo?(given, target),
+            do: {:ok, target, n},
+            else: {:error, {:issue, {:other_repository, given, target}}}
+      end
+    end
+  end
+
+  defp target_repo(repo, opts) do
+    case Keyword.get(opts, :target_repo) do
+      %{} = target ->
+        {:ok, target}
+
+      nil ->
+        remote = Config.pr_remote()
+
+        case System.cmd("git", ["-C", repo, "remote", "get-url", remote], stderr_to_stdout: true) do
+          {out, 0} ->
+            case IssueRef.parse_remote(out) do
+              {:ok, target} -> {:ok, target}
+              {:error, reason} -> {:error, {:issue, reason}}
+            end
+
+          {out, _code} ->
+            {:error, {:issue, {:unsupported_remote, "#{remote}: #{String.trim(out)}"}}}
+        end
+    end
+  end
+
+  # Only the PR half of the publishing preflight: reading an issue needs the
+  # same `gh` login a pull request does, never the push credential.
+  defp issue_credential(repo) do
+    case PublishAuth.preflight(repo, Config.pr_remote()) do
+      :ok ->
+        :ok
+
+      {:error, problems} ->
+        case Enum.filter(problems, &match?({:publish_credential_missing, :pr, _}, &1)) do
+          [] -> :ok
+          pr -> {:error, {:preflight, pr}}
+        end
+    end
+  end
+
+  defp read_issue(repo, target, number, opts) do
+    # Run `gh` in the repository the facade resolved, not `Config.repo/0`.
+    reader =
+      Keyword.get(opts, :issue_reader, fn t, n -> IssueReader.read(t, n, repo: repo) end)
+
+    case reader.(target, number) do
+      {:ok, %Issue{} = issue, default_branch} -> {:ok, issue, default_branch}
+      {:error, reason} -> {:error, {:issue, reason}}
+    end
+  end
+
+  defp issue_duplicate(repo, number, opts) do
+    pr_state = Keyword.get(opts, :pr_state, &IssueReader.pr_state/1)
+
+    case Query.issue_features(RepoIdentity.partition(repo), number) do
+      {:ok, entries} ->
+        case IssueGuard.blocking(entries, pr_state) do
+          :ok -> :ok
+          {:error, reason} -> {:error, {:issue, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:issue, {:unreadable, {:store, reason}}}}
     end
   end
 
@@ -604,8 +841,8 @@ defmodule Autonomous do
   Prepare a previously-escalated/halted feature for re-run after a human has
   resolved it. Removes the kept worktree (the human's clarifications stay
   committed on the feature branch); the next `run/1` reuses that branch and
-  re-runs the feature's pipeline (v1: from the start — mid-pipeline resume is
-  v2).
+  re-runs the feature's pipeline from the start (use `resume/2` to restart at
+  the checkpointed phase instead).
 
   019 (contracts/parked-run.md § 3): when the repository has a `:parked` run,
   `:decision` (`:continue | :end`) is **required** — the worktree is freed
@@ -711,6 +948,8 @@ defmodule Autonomous do
     # 039: refused first, ahead of the parked-run lookup, so a retired option
     # reads as itself even when there is no parked run (contracts/run-start.md § 1).
     with :ok <- reject_retired_opts(opts),
+         :ok <- reject_issue_opt(opts),
+         {:ok, opts} <- normalize_harness_opt(opts),
          :ok <- guard_active_run(opts),
          {:ok, run_key, stopped_by, stopped_reason} <- find_parked_run_snapshot(opts),
          :ok <- preflight_store_capacity() do
@@ -872,6 +1111,8 @@ defmodule Autonomous do
     remediation_model = Keyword.get(opts, :remediation_model)
 
     with :ok <- reject_retired_opts(opts),
+         :ok <- reject_issue_opt(opts),
+         {:ok, opts} <- normalize_harness_opt(opts),
          :ok <- guard_active_run(opts),
          {:ok, run_key, detail} <- read_resume_run(opts),
          {:ok, feature_record} <- find_feature_record(detail, feature_id),
@@ -928,7 +1169,7 @@ defmodule Autonomous do
          opts,
          remediation_model
        ) do
-    {merged_opts, fell_back} = RunContext.merge(opts, RunContext.from_map(detail.settings))
+    {merged_opts, fell_back} = merge_recorded(opts, detail.settings)
     log_context_fallback(feature_id, fell_back)
 
     run_context = RunContext.capture(merged_opts)
@@ -970,7 +1211,7 @@ defmodule Autonomous do
          opts,
          _remediation_model
        ) do
-    {merged_opts, fell_back} = RunContext.merge(opts, RunContext.from_map(detail.settings))
+    {merged_opts, fell_back} = merge_recorded(opts, detail.settings)
     log_context_fallback(feature_id, fell_back)
 
     run_context = RunContext.capture(merged_opts)
@@ -1059,7 +1300,7 @@ defmodule Autonomous do
 
       layout = Keyword.get(opts, :layout) || detail.run.layout
 
-      {merged_opts, fell_back} = RunContext.merge(opts, RunContext.from_map(detail.settings))
+      {merged_opts, fell_back} = merge_recorded(opts, detail.settings)
       log_context_fallback("run", fell_back)
 
       run_context = RunContext.capture(merged_opts)
@@ -1098,6 +1339,14 @@ defmodule Autonomous do
   # `Ledger.restore/2` regardless of how many times a resume attempt sums it.
   defp restore_ledger(cost_entries) do
     total = Enum.reduce(cost_entries, 0.0, &(&1.amount_usd + &2))
+
+    shares =
+      Enum.reduce(cost_entries, %{}, fn entry, acc ->
+        kind = if Map.get(entry, :kind) in [:tokens, :estimate], do: entry.kind, else: :actual
+        Map.update(acc, kind, entry.amount_usd, &(&1 + entry.amount_usd))
+      end)
+
+    Ledger.restore_shares(Ledger, shares)
     Ledger.restore(Ledger, total)
   end
 
@@ -1330,6 +1579,8 @@ defmodule Autonomous do
           | {:error, {:active_run, pid()}}
   def resume_run(opts \\ []) do
     with :ok <- reject_retired_opts(opts),
+         :ok <- reject_issue_opt(opts),
+         {:ok, opts} <- normalize_harness_opt(opts),
          :ok <- guard_active_run(opts),
          {:ok, run_key, detail} <- read_resume_run(opts),
          {:ok, scope} <- restore_run_scope(detail, opts) do
@@ -1585,6 +1836,7 @@ defmodule Autonomous do
         origin: origin_for(repo),
         run: detail.run,
         settings: detail.settings,
+        sources: detail.sources,
         amendments: detail.amendments,
         cost_entries: detail.cost_entries,
         features: Enum.map(detail.features, &feature_export/1)
@@ -2003,7 +2255,7 @@ defmodule Autonomous do
 
     case resolve_start_phase(checkpoint, from_opts) do
       {:ok, start_phase} ->
-        case resume_worktree(feature, layout) do
+        case resume_worktree(feature, layout, run_context) do
           {:ok, worktree} ->
             FeatureRunner.run(feature,
               worktree: worktree,
@@ -2025,11 +2277,17 @@ defmodule Autonomous do
     end
   end
 
+  # 051: fork from what the remote holds, not a stale local ref.
+  defp fresh_base(base),
+    do: if(Config.refresh_base?(), do: Worktree.refresh_base(base, []), else: base)
+
   defp run_fresh(feature, base, notify, run_context, layout, run_key) do
+    base = fresh_base(base)
+
     case ensure_spec_number(feature, run_key, base) do
       {:ok, feature} ->
         create_opts = if base, do: [base: base], else: []
-        create_opts = create_opts ++ worktree_create_opts(layout)
+        create_opts = create_opts ++ worktree_create_opts(layout, run_context)
 
         case Worktree.create(feature, create_opts) do
           {:ok, worktree} ->
@@ -2049,6 +2307,44 @@ defmodule Autonomous do
 
       {:error, reason} ->
         notify.(feature.id, :failed, {:spec_number, reason})
+    end
+  end
+
+  # 059: `RunContext.merge/2` plus a one-time stash of which keys the record supplied, so the
+  # run's `sources` can be updated once the resume has won (see `record_resume_sources/2`). The
+  # second merge of an already merged opts keeps the first stash.
+  defp merge_recorded(opts, settings) do
+    {merged, fell_back, taken} =
+      RunContext.merge_detailed(opts, RunContext.from_map(settings))
+
+    merged =
+      if Keyword.has_key?(merged, :resume_sources),
+        do: merged,
+        else: Keyword.put(merged, :resume_sources, %{taken: taken, fell_back: fell_back})
+
+    {merged, fell_back}
+  end
+
+  # Informational only: a failed write never fails the resume. Returns `{:ok, undo}`; `undo/0`
+  # puts the previous `sources` back, for a continue whose start then fails (035: the re-park is
+  # field-for-field).
+  defp record_resume_sources(opts, run_key) do
+    with %{taken: taken, fell_back: fell_back} <- Keyword.get(opts, :resume_sources),
+         updates when updates != %{} <-
+           SettingSource.resume_updates(taken, fell_back, RunDefaults.current()),
+         {:ok, %{sources: previous}} <- Store.run(run_key),
+         :ok <- Writer.record_resume_sources(run_key, updates) do
+      {:ok, fn -> Writer.replace_sources(run_key, previous) end}
+    else
+      {:error, reason} ->
+        Logger.warning(
+          "could not record setting sources for #{inspect(run_key)}: #{inspect(reason)}"
+        )
+
+        {:ok, fn -> :ok end}
+
+      _none ->
+        {:ok, fn -> :ok end}
     end
   end
 
@@ -2088,7 +2384,7 @@ defmodule Autonomous do
     _ -> []
   end
 
-  defp checkpoint_identity(feature_id, %{slug: slug, path: path})
+  defp checkpoint_identity(feature_id, %{slug: slug, path: path} = record)
        when is_binary(slug) and is_binary(path) do
     {:ok,
      %Feature{
@@ -2096,7 +2392,10 @@ defmodule Autonomous do
        number: String.to_integer(feature_id),
        slug: slug,
        path: path,
-       status: :pending
+       status: :pending,
+       # 051: the issue link travels with the stored record so a resumed run
+       # still ends its PR with `Closes #N` / `Refs #N`.
+       issue: Issue.Link.from_record(Map.get(record, :issue))
      }}
   end
 
@@ -2144,7 +2443,7 @@ defmodule Autonomous do
        ) do
     fn feature, base, notify ->
       Workers.spawn(run_key, feature.id, fn ->
-        case resume_worktree(feature, layout) do
+        case resume_worktree(feature, layout, run_context) do
           {:ok, worktree} ->
             FeatureRunner.run(feature,
               worktree: worktree,
@@ -2174,7 +2473,7 @@ defmodule Autonomous do
   # Restores the located/recreated worktree before the caller re-runs the
   # interrupted phase (FR-003) — discards any uncommitted partial output a
   # crash left behind. A harmless no-op on a freshly created worktree.
-  defp resume_worktree(feature, layout) do
+  defp resume_worktree(feature, layout, run_context) do
     case ensure_spec_number(feature, current_run_key(), nil) do
       {:ok, feature} ->
         worktree = Worktree.locate(feature, worktree_create_opts(layout))
@@ -2185,7 +2484,7 @@ defmodule Autonomous do
               {:ok, worktree}
 
             branch_exists?(worktree.repo, worktree.branch) ->
-              Worktree.create(feature, worktree_create_opts(layout))
+              Worktree.create(feature, worktree_create_opts(layout, run_context))
 
             true ->
               {:error, :branch_missing}
@@ -2193,11 +2492,9 @@ defmodule Autonomous do
 
         case result do
           {:ok, wt} ->
-            # A git failure here stays lenient (as before); a pack refusal (044) must surface.
-            case Worktree.restore(wt) do
-              {:error, {:pack_supply, _} = reason} -> {:error, {:worktree, reason}}
-              _ -> {:ok, wt}
-            end
+            # A git failure here stays lenient.
+            _ = Worktree.restore(wt)
+            {:ok, wt}
 
           {:error, reason} ->
             {:error, {:worktree, reason}}
@@ -2326,6 +2623,10 @@ defmodule Autonomous do
   # `:worktree_root` resolved from the run's `%Layout{}` (FR-003) instead of
   # `Config.worktree_root/0` — the segment-keyed machine-global root, so two
   # target repos never share a worktree subpath (SC-001).
+  # 066: the harnesses the run routes to decide which integration directories must travel in.
+  defp worktree_create_opts(layout, run_context),
+    do: worktree_create_opts(layout) ++ [harnesses: HarnessRoute.routed(run_context)]
+
   defp worktree_create_opts(nil), do: []
   defp worktree_create_opts(%Layout{worktree_root: root}), do: [worktree_root: root]
 
@@ -2393,10 +2694,10 @@ defmodule Autonomous do
     if caller_test_mode? do
       {:ok, opts}
     else
-      # 019, FR-003: the pack + PR-remote preflight is unconditional now —
+      # 019, FR-003: the target + PR-remote preflight is unconditional now —
       # every run publishes a PR, so there is no non-PR path left to fall
-      # back to. 039: the pack contract check runs on every run.
-      case TargetPack.verify(Config.repo(), check_remote: Config.pr_remote()) do
+      # back to.
+      case verify_target_and_publish(run_context) do
         :ok ->
           case preflight_layout(opts) do
             {:ok, layout} ->
@@ -2458,9 +2759,14 @@ defmodule Autonomous do
   defp seed_executor(description, run_context, layout, payloads) do
     fn feature, base, notify ->
       Workers.spawn(current_run_key(), feature.id, fn ->
+        base = fresh_base(base)
+
         case ensure_spec_number(feature, current_run_key(), base) do
           {:ok, feature} ->
-            case Worktree.create(feature, [base: base] ++ worktree_create_opts(layout)) do
+            case Worktree.create(
+                   feature,
+                   [base: base] ++ worktree_create_opts(layout, run_context)
+                 ) do
               {:ok, worktree} ->
                 run_seeded(
                   feature,
@@ -2525,9 +2831,16 @@ defmodule Autonomous do
     path = Path.join([worktree.path, Layout.in_repo_rel(layout), Path.basename(feature.path)])
 
     with :ok <- File.mkdir_p(Path.dirname(path)) do
-      File.write(path, SingleSpec.seed_body(feature.id, description))
+      File.write(path, seed_text(feature, description))
     end
   end
+
+  # `{:issue, issue, notes}` (051) seeds from the captured issue; free text is
+  # unchanged.
+  defp seed_text(feature, {:issue, %Issue{} = issue, notes}),
+    do: Issue.seed_body(feature.id, issue, notes)
+
+  defp seed_text(feature, description), do: SingleSpec.seed_body(feature.id, description)
 
   # ---- stacked sequential run (019: the only run shape) -------------------
   #
@@ -2543,13 +2856,16 @@ defmodule Autonomous do
     test_mode? = Keyword.has_key?(opts, :runner) or Keyword.has_key?(opts, :executor)
 
     # 039: a resume/continue injects its own `:executor` but still verifies
-    # the target pack (`:verify_target`) — only a caller-supplied seam skips it.
+    # the target (`:verify_target`) — only a caller-supplied seam skips it.
     verify? = not test_mode? or Keyword.get(opts, :verify_target, false)
 
-    with :ok <- preflight_stacked(not verify?),
-         {:ok, marker} <- begin_continue(opts) do
+    with :ok <- preflight_stacked(not verify?, run_context),
+         {:ok, marker} <- begin_continue(opts),
+         {:ok, undo_sources} <- record_resume_sources(opts, run_key) do
       result = start_stacked_run(opts, marker, run_context, layout, run_key, test_mode?)
-      finish_stacked_run(result, marker, opts, run_key)
+      finished = finish_stacked_run(result, marker, opts, run_key)
+      with {:error, _} <- finished, do: undo_sources.()
+      finished
     end
   end
 
@@ -2691,27 +3007,55 @@ defmodule Autonomous do
     |> Enum.map(&Worktree.locate(&1).branch)
   end
 
-  # Preflight the real target (pack scaffold + committed constitution + remote
-  # + pack contract 6, 039) unless a seam is injected (tests supply their own
+  # Preflight the real target (Spec Kit scaffold + committed constitution +
+  # remote) unless a seam is injected (tests supply their own
   # features/executor). `run_spec/2`'s `spec_run_opts/3` runs the same verify
   # itself before injecting its seed executor. Then the container notice
   # (contracts/run-start.md §3–§4): never an error, so it is emitted for a
   # seam-injected run too — `ContainerGuard.containerized?/0` is false under
   # the test config, so tests see it as well.
-  defp preflight_stacked(test_mode?) do
-    with :ok <- verify_target(test_mode?) do
+  defp preflight_stacked(test_mode?, run_context) do
+    with :ok <- verify_target(test_mode?, run_context) do
       container_notice()
     end
   end
 
-  defp verify_target(true), do: :ok
+  defp verify_target(true, _run_context), do: :ok
 
-  defp verify_target(false) do
-    case TargetPack.verify(Config.repo(), check_remote: Config.pr_remote()) do
+  defp verify_target(false, run_context) do
+    case verify_target_and_publish(run_context) do
       :ok -> :ok
       {:error, problems} -> {:error, {:preflight, problems}}
     end
   end
+
+  # Pack problems first, then publishing-credential problems (048, FR-008a):
+  # one `{:preflight, problems}` list, all before any store write, worktree,
+  # cost entry or session.
+  defp verify_target_and_publish(run_context) do
+    harnesses = HarnessRoute.routed(run_context)
+
+    pack =
+      TargetPreflight.verify(Config.repo(),
+        check_remote: Config.pr_remote(),
+        harnesses: harnesses
+      )
+
+    publish = PublishAuth.preflight(Config.repo(), Config.pr_remote())
+    # 066 (FR-008): every routed harness must be installed and hold usable credentials.
+    readiness = HarnessReadiness.check_all(harnesses)
+
+    case {problems_of(pack), problems_of(publish), problems_of(readiness)} do
+      {[], [], []} ->
+        :ok
+
+      {pack_problems, publish_problems, ready} ->
+        {:error, pack_problems ++ publish_problems ++ ready}
+    end
+  end
+
+  defp problems_of(:ok), do: []
+  defp problems_of({:error, problems}), do: problems
 
   defp container_notice do
     case RuntimeNotice.container_warning(ContainerGuard.containerized?()) do
@@ -2908,7 +3252,7 @@ defmodule Autonomous do
     Workers.spawn(current_run_key(), feature.id, fn ->
       case ensure_spec_number(feature, current_run_key(), base) do
         {:ok, feature} ->
-          case Worktree.create(feature, [base: base] ++ worktree_create_opts(layout)) do
+          case Worktree.create(feature, [base: base] ++ worktree_create_opts(layout, run_context)) do
             {:ok, worktree} ->
               FeatureRunner.run(feature,
                 worktree: worktree,
@@ -2951,7 +3295,7 @@ defmodule Autonomous do
 
     with {:ok, _count, _shas} <- verify_publishable(wt, base),
          :ok <- normalize_push(wt, Config.pr_remote()) do
-      {title, body} = pr_text(feature, base)
+      {title, body} = pr_text(feature, base, wt.branch)
 
       Config.repo()
       |> PullRequest.open(%{head: wt.branch, base: base, title: title, body: body})
@@ -3021,21 +3365,45 @@ defmodule Autonomous do
   # Prefer the Claude-authored PR text `Store.Writer.record_feature_terminal/5`
   # recorded on :done (018 — replaces `Describe.read_pr/2`); fall back to a
   # template if it is absent/empty or this run isn't store-backed.
-  defp pr_text(feature, base) do
-    note =
-      Remediation.pr_note(store_advanced_with_findings(feature.id)) <>
-        Attachments.pr_note(feature)
+  defp pr_text(feature, base, branch) do
+    PrText.build(feature, base, %{
+      advanced: store_advanced_with_findings(feature.id),
+      description: store_pr_description(feature.id),
+      spec_label: spec_number_label(feature),
+      environment_note: environment_note(feature, base, branch),
+      harness_note: store_harness_note(feature.id)
+    })
+  end
 
-    case store_pr_description(feature.id) do
-      %{pr_title: t, pr_body: b} when t not in [nil, ""] and b not in [nil, ""] ->
-        {t, b <> note}
-
-      _ ->
-        {"feat(#{feature.id}-#{feature.slug}): autonomous build",
-         "Autonomous build of feature #{feature.id} (#{feature.slug}) by " <>
-           "autonomous.\n\nnumber: #{feature.id}\nspec_number: #{spec_number_label(feature)}\n\n" <>
-           "Stacked on `#{base}`." <> note}
+  # 066 (FR-010): which harness ran each phase, only when one other than the default did.
+  # Best-effort like the other store reads: a read failure or a store-less run yields no note.
+  defp store_harness_note(feature_id) do
+    with run_key when run_key != nil <- current_run_key(),
+         {:ok, detail} <- Store.run(run_key),
+         %{phase_attempts: attempts} <-
+           Enum.find(detail.features, &(&1.feature_id == feature_id)) do
+      Autonomous.HarnessNote.pr_note(attempts)
+    else
+      _ -> ""
     end
+  end
+
+  # Feature 063 (FR-014): says when an environment change takes effect. Reads only git's
+  # diff of the PR's own commits and the declared data — never a worktree file. A git
+  # failure warns and yields no note.
+  defp environment_note(feature, base, branch) do
+    changed =
+      case Worktree.changed_paths(Config.repo(), branch, base) do
+        {:ok, paths} ->
+          paths
+
+        {:error, reason} ->
+          Logger.warning("feature #{feature.id} environment note skipped: #{inspect(reason)}")
+
+          []
+      end
+
+    EnvironmentChange.pr_note(changed, DeclaredEnvironment.current())
   end
 
   # Read from the store, not `feature.spec_number` — the closure `publish_feature/3`

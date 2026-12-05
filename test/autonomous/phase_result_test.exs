@@ -1,11 +1,12 @@
 defmodule Autonomous.PhaseResultTest do
   use ExUnit.Case, async: true
 
-  alias Jido.Harness.Event
   alias Autonomous.PhaseResult
 
   defp ev(type, payload, session_id) do
-    Event.new!(%{type: type, provider: :claude, session_id: session_id, payload: payload})
+    # PhaseResult folds the normalized events `Harness.Events.translate/2` emits (feature 065),
+    # not `Jido.Harness.Event` structs: `:session_completed` is not a harness event type.
+    %{type: type, session_id: session_id, payload: payload}
   end
 
   test "folds a full happy stream, preferring the completed result text" do

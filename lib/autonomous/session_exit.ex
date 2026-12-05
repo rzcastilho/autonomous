@@ -7,9 +7,11 @@ defmodule Autonomous.SessionExit do
   stream ever yielded an event. This module says *what kind* of death it was
   and extracts the CLI's own words for the operator.
 
-  It knows nothing about the SDK's structs: the single contract it relies on
-  is that the CLI's message lives under a `:stderr` key somewhere in the exit
-  term (recorded in `docs/harness-contract.md`). Total — never raises.
+  Two inputs (feature 065): a normalized `:session_failed` event
+  (`classify_failure/2`, the death the harness reports), and a generic exit term
+  (`classify/2`) for a fold task that crashed or a start the harness refused, where
+  the agent's message lives under a `:stderr` key somewhere in the term. Total — never
+  raises.
   """
 
   @max_excerpt 2_000
@@ -26,6 +28,38 @@ defmodule Autonomous.SessionExit do
     %{kind: if(started?, do: :ended_early, else: :start_failed), excerpt: excerpt(reason)}
   end
 
+  @doc """
+  Classify a failed session from its normalized `failure` (`%{"ready" => bool, "process"
+  => map | nil, "error" => text}`) and the `stderr` lines it emitted. `ready: true` means
+  the agent had started: `:ended_early`; otherwise `:start_failed`. The excerpt is the
+  first non-empty of the process's own stderr, the emitted stderr lines, the error text.
+  """
+  @spec classify_failure(map(), [String.t()]) :: t()
+  def classify_failure(failure, stderr_lines) when is_map(failure) do
+    kind = if failure["ready"] == true, do: :ended_early, else: :start_failed
+
+    text =
+      Enum.find(
+        [
+          process_stderr(failure["process"]),
+          Enum.join(stderr_lines || [], "\n"),
+          failure["error"]
+        ],
+        &(is_binary(&1) and String.trim(&1) != "")
+      )
+
+    %{kind: kind, excerpt: normalize(text || "")}
+  end
+
+  defp process_stderr(%{} = process) do
+    case Map.get(process, "stderr") || Map.get(process, :stderr) do
+      bin when is_binary(bin) -> bin
+      _ -> nil
+    end
+  end
+
+  defp process_stderr(_), do: nil
+
   defp excerpt(reason) do
     text =
       case find_stderr(reason) do
@@ -33,6 +67,10 @@ defmodule Autonomous.SessionExit do
         :error -> safe_inspect(reason)
       end
 
+    normalize(text)
+  end
+
+  defp normalize(text) do
     text
     |> String.replace(~r/\s+/u, " ")
     |> String.trim()

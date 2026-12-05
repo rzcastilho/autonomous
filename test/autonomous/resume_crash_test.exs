@@ -1,53 +1,29 @@
 defmodule Autonomous.ResumeCrashTest do
   # async: false — real-worktree test points :repo/:worktree_root at throwaway
-  # dirs and swaps the :jido_claude sdk_module (mirrors resume_test.exs), plus
+  # dirs and installs a FakeAcp scenario (mirrors resume_test.exs), plus
   # the shared store (StoreCase clears tables per test).
   use Autonomous.StoreCase, async: false
 
-  alias Autonomous.{Feature, Layout, RepoIdentity, RunContext, Worktree}
+  alias Autonomous.{FakeAcp, Feature, Layout, RepoIdentity, RunContext, Worktree}
 
-  # Fake SDK — analyze reports a critical finding so the resumed run halts
+  # Fake agent — analyze reports a critical finding so the resumed run halts
   # quickly at a stable, inspectable terminal.
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(prompt, options) do
-      Autonomous.FakeArtifacts.write(prompt, options)
-
-      text =
-        if String.contains?(prompt, "/speckit-analyze") do
-          ~s({"summary":"crash resume","findings":[{"severity":"critical","title":"bad"}]})
-        else
-          "Phase completed."
-        end
-
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => text}},
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.05},
-          raw: %{}
-        }
-      ]
-    end
-  end
+  @analyze_critical ~s({"summary":"crash resume","findings":[{"severity":"critical","title":"bad"}]})
 
   setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
+    FakeAcp.configure(%{
+      rules: [
+        %{
+          match: "/speckit-analyze",
+          steps: [%{text: @analyze_critical}, %{usage: %{cost: 0.05}}]
+        }
+      ],
+      sessions: [
+        %{steps: [%{phase_artifacts: true}, %{text: "Phase completed."}, %{usage: %{cost: 0.05}}]}
+      ]
+    })
 
-    on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-    end)
-
+    on_exit(&FakeAcp.reset/0)
     :ok
   end
 
@@ -71,7 +47,6 @@ defmodule Autonomous.ResumeCrashTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["init", "-q", "-b", "main"])
     git!(repo, ["config", "user.email", "t@e.com"])
     git!(repo, ["config", "user.name", "T"])
@@ -180,107 +155,37 @@ defmodule Autonomous.ResumeCrashTest do
   # ---- 025 US1: mid-implement crash re-enters ChunkRunner at position -------
 
   # Checks off the scoped task-phase's own task and writes a real source file
-  # (mirrors `chunk_runner_test.exs`'s FakeSDK) so the artifact gate sees
-  # genuine implementation changes. Dispatching an already-complete task-phase
-  # (1 or 2, pre-marked done below) is a hard bug — reported as a terminal,
-  # non-transient session error rather than silently succeeding, which is
-  # what would happen if the chunk loop restarted from task-phase 1 instead
-  # of resuming at the checkpointed position.
-  defmodule ChunkCrashFakeSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(prompt, _options) when is_binary(prompt) do
-      case Regex.run(~r/Implement ONLY the tasks in "Phase (\d+):/, prompt) do
-        [_, n] when n in ["1", "2"] ->
-          error_messages("illegal redispatch of already-complete task-phase #{n}")
-
-        [_, n] ->
-          check_off_and_succeed(n)
-
-        nil ->
-          success_messages()
-      end
+  # (mirrors `chunk_runner_test.exs`) so the artifact gate sees genuine
+  # implementation changes. Dispatching an already-complete task-phase (1 or 2,
+  # pre-marked done below) is a hard bug — reported as a failed turn rather than
+  # silently succeeding, which is what would happen if the chunk loop restarted
+  # from task-phase 1 instead of resuming at the checkpointed position.
+  defp chunk_crash_scenario do
+    illegal = fn n ->
+      %{
+        match: ~s(Implement ONLY the tasks in "Phase #{n}:),
+        steps: [],
+        prompt_error: "illegal redispatch of already-complete task-phase #{n}"
+      }
     end
 
-    defp check_off_and_succeed(n) do
-      case Application.get_env(:autonomous, :chunk_crash_cwd) do
-        nil -> :ok
-        cwd -> check_off(cwd, n)
-      end
-
-      success_messages()
-    end
-
-    defp check_off(cwd, n) do
-      path =
-        Path.join(
-          cwd,
-          "specs/#{Application.get_env(:autonomous, :chunk_crash_spec_dir)}/tasks.md"
-        )
-
-      content =
-        path
-        |> File.read!()
-        |> String.split("\n")
-        |> Enum.map(fn line ->
-          if String.contains?(line, "T00#{n} "),
-            do: String.replace(line, "[ ]", "[X]"),
-            else: line
-        end)
-        |> Enum.join("\n")
-
-      File.write!(path, content)
-
-      impl_path = Path.join(cwd, "lib/fake_phase_#{n}.ex")
-      File.mkdir_p!(Path.dirname(impl_path))
-      File.write!(impl_path, "defmodule FakePhase#{n} do\nend\n")
-    end
-
-    defp success_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "s",
-            result: "done",
-            num_turns: 3,
-            is_error: false,
-            total_cost_usd: 0.1,
-            usage: %{input_tokens: 0, output_tokens: 0}
-          },
-          raw: %{}
+    %{
+      rules: [
+        illegal.(1),
+        illegal.(2),
+        %{
+          match: "Implement ONLY the tasks in",
+          steps: [%{check_off: "scoped"}, %{text: "done"}, %{usage: %{cost: 0.1}}]
         }
-      ]
-    end
-
-    defp error_messages(reason) do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :error,
-          data: %{session_id: "s", error: reason, is_error: true, total_cost_usd: 0.05},
-          raw: %{}
-        }
-      ]
-    end
+      ],
+      sessions: [%{steps: [%{text: "done"}, %{usage: %{cost: 0.1}}]}]
+    }
   end
 
   describe "resume/2 — mid-implement crash re-enters ChunkRunner at the checkpointed position" do
     setup do
-      prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, ChunkCrashFakeSDK)
-
-      on_exit(fn ->
-        if prev_sdk,
-          do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-          else: Application.delete_env(:jido_claude, :sdk_module)
-
-        Application.delete_env(:autonomous, :chunk_crash_cwd)
-        Application.delete_env(:autonomous, :chunk_crash_spec_dir)
-      end)
+      FakeAcp.configure(chunk_crash_scenario())
+      on_exit(&FakeAcp.reset/0)
 
       :ok
     end
@@ -331,9 +236,6 @@ defmodule Autonomous.ResumeCrashTest do
         "-m",
         "speckit: #{id} checkpoint after tasks"
       ])
-
-      Application.put_env(:autonomous, :chunk_crash_cwd, wt.path)
-      Application.put_env(:autonomous, :chunk_crash_spec_dir, spec_dir)
 
       {:ok, segment} = RepoIdentity.resolve(repo)
       {:ok, layout} = Layout.build(repo, segment, :ad_hoc)

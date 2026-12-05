@@ -36,11 +36,25 @@ defmodule Autonomous.Web.ConversationClass do
         }
 
   @spec classify(ConversationEntry.t()) :: t()
+  # Format 3 carries the prompt in `start` (folded to its first line); formats 1–2 have a
+  # separate `prompt` entry.
+  def classify(%ConversationEntry{kind: :start, body: %{"prompt" => _}}),
+    do: put(:row_signal, :divider, :line, "start")
+
   def classify(%ConversationEntry{kind: :start}), do: put(:row_signal, :divider, :open, "start")
   def classify(%ConversationEntry{kind: :prompt}), do: put(:row, :context, :line, "prompt")
 
   def classify(%ConversationEntry{kind: :assistant_text}),
     do: put(:row_signal, :prose, :open, "assistant")
+
+  def classify(%ConversationEntry{kind: :text}), do: put(:row_signal, :prose, :open, "assistant")
+
+  # A denied tool is worth a marker row; an approved one is a signal only.
+  def classify(%ConversationEntry{kind: :permission, body: %{"decision" => "deny"}}),
+    do: put(:row_signal, :marker, :line, "permission · denied")
+
+  def classify(%ConversationEntry{kind: :permission}),
+    do: put(:signal, :raw, :line, "permission")
 
   def classify(%ConversationEntry{kind: :thinking}),
     do: put(:row_signal, :thinking, :line, "thinking")

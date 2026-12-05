@@ -1,7 +1,7 @@
 ---
 ## Attachments
 
-The operator supplied these files with this feature. Open them with the Read tool,
+The operator supplied these files with this feature. Open them with the {{tool:Read}} tool,
 one at a time, when they bear on your work. For long text files use offset and limit.
 
 {{LIST}}

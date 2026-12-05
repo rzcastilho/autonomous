@@ -354,16 +354,13 @@ defmodule Autonomous.Web.TranscriptsLiveTest do
     {:ok, handle, _req} =
       Conversation.open(identity, RunRequest.new!(%{prompt: "do it", model: "opus"}))
 
+    # each text is followed by a tool result: it flushes the text run and opens the
+    # next turn, so `n` texts are `n` entries and `n` turns
     for i <- 1..n//1 do
-      frame =
-        Autonomous.FakeSdk.frame(:assistant, %{
-          "message" => %{
-            "id" => "m#{i}",
-            "content" => [%{"type" => "text", "text" => "saved line #{i}"}]
-          }
-        })
-
-      send(handle.pid, {:frame, frame})
+      Autonomous.ConversationEvents.feed(handle.pid, [
+        Autonomous.ConversationEvents.text("saved line #{i}"),
+        Autonomous.ConversationEvents.tool_result("r#{i}", "ok")
+      ])
     end
 
     Conversation.close(handle, result)
@@ -375,18 +372,18 @@ defmodule Autonomous.Web.TranscriptsLiveTest do
     conn: conn,
     repo: repo
   } do
-    ref = record_conversation(repo, "c1", 520, @ok)
+    ref = record_conversation(repo, "c1", 260, @ok)
     assert ref.status == :captured
 
     run_id = seed_run(repo, [{"c1", :plan, "final text body", %{conversations: [ref]}}])
     {:ok, view, html} = live(conn, "/transcripts?run_id=#{run_id}&feature=c1&attempt=0")
 
     assert html =~ "saved line 1"
-    refute html =~ "saved line 520"
+    refute html =~ "saved line 260"
     assert has_element?(view, "[data-load-next]", "load next 500")
 
     html = view |> element("[data-load-next]") |> render_click()
-    assert html =~ "saved line 520"
+    assert html =~ "saved line 260"
     assert html =~ ~s(data-kind="end")
     refute has_element?(view, "[data-load-next]")
   end
@@ -419,7 +416,7 @@ defmodule Autonomous.Web.TranscriptsLiveTest do
     assert status.turns == 3
   end
 
-  test "a synthetic error result renders the same as live: error text, never a clean finish (043)",
+  test "a failed outcome renders the same as live: error text, never a clean finish",
        %{conn: conn, repo: repo} do
     {:ok, handle, _req} =
       Conversation.open(
@@ -435,16 +432,14 @@ defmodule Autonomous.Web.TranscriptsLiveTest do
         RunRequest.new!(%{prompt: "do it", model: "opus"})
       )
 
-    send(handle.pid, {:frame, ClaudeAgentSDK.Message.error_result("CLI exited 1")})
-    ref = Conversation.close(handle, @ok)
+    ref = Conversation.close(handle, %PhaseResult{status: :error, error: "CLI exited 1"})
 
     run_id = seed_run(repo, [{"c5", :plan, "body", %{conversations: [ref]}}])
-    {:ok, view, _html} = live(conn, "/transcripts?run_id=#{run_id}&feature=c5&attempt=0")
+    {:ok, view, html} = live(conn, "/transcripts?run_id=#{run_id}&feature=c5&attempt=0")
 
-    assert has_element?(view, ".conv-marker", "result · error_during_execution — CLI exited 1")
+    assert html =~ "CLI exited 1"
     refute has_element?(view, ~s([data-activity] [data-status="done"]))
     assert has_element?(view, ~s([data-activity] [data-status="failed"]))
-    assert has_element?(view, "[data-activity]", "completed · result error")
   end
 
   test "stderr rows and the final token figure match the live end state (043)", %{
@@ -465,21 +460,14 @@ defmodule Autonomous.Web.TranscriptsLiveTest do
         RunRequest.new!(%{prompt: "do it", model: "opus"})
       )
 
-    for l <- ["warn", "warn", "warn"], do: send(handle.pid, {:stderr, l})
+    alias Autonomous.ConversationEvents, as: Ev
 
-    for ev <- [
-          %{
-            "type" => "message_start",
-            "message" => %{
-              "id" => "m1",
-              "usage" => %{"input_tokens" => 1200, "output_tokens" => 1}
-            }
-          },
-          %{"type" => "message_delta", "usage" => %{"output_tokens" => 300}},
-          %{"type" => "message_delta", "usage" => %{"output_tokens" => 450}}
-        ] do
-      send(handle.pid, {:frame, Autonomous.FakeSdk.frame(:stream_event, %{"event" => ev})})
-    end
+    Ev.feed(handle.pid, [
+      Ev.stderr("warn"),
+      Ev.stderr("warn"),
+      Ev.stderr("warn"),
+      Ev.usage(%{"input_tokens" => 1200, "output_tokens" => 450})
+    ])
 
     ref = Conversation.close(handle, @ok)
     run_id = seed_run(repo, [{"c6", :plan, "body", %{conversations: [ref]}}])
@@ -500,15 +488,15 @@ defmodule Autonomous.Web.TranscriptsLiveTest do
     conn: conn,
     repo: repo
   } do
-    ref = record_conversation(repo, "c4", 520, @ok)
+    ref = record_conversation(repo, "c4", 260, @ok)
     run_id = seed_run(repo, [{"c4", :plan, "body", %{conversations: [ref]}}])
 
     {:ok, view, _html} = live(conn, "/transcripts?run_id=#{run_id}&feature=c4&attempt=0")
     refute has_element?(view, "[data-activity]", "completed")
-    assert has_element?(view, "[data-turns]", "turns 498")
+    assert has_element?(view, "[data-turns]", "turns 250")
 
     view |> element("[data-load-next]") |> render_click()
-    assert has_element?(view, "[data-turns]", "turns 520")
+    assert has_element?(view, "[data-turns]", "turns 260")
     assert has_element?(view, "[data-activity]", "completed")
   end
 
@@ -638,23 +626,9 @@ defmodule Autonomous.Web.TranscriptsLiveTest do
 
     {:ok, handle, _} = Conversation.open(identity, RunRequest.new!(%{prompt: "p", model: "opus"}))
 
-    send(
-      handle.pid,
-      {:frame,
-       Autonomous.FakeSdk.frame(:assistant, %{
-         "message" => %{
-           "id" => "mc",
-           "content" => [
-             %{
-               "type" => "tool_use",
-               "id" => "t1",
-               "name" => "Bash",
-               "input" => %{"command" => "sleep"}
-             }
-           ]
-         }
-       })}
-    )
+    Autonomous.ConversationEvents.feed(handle.pid, [
+      Autonomous.ConversationEvents.tool_call("t1", "Bash", %{"command" => "sleep"})
+    ])
 
     ref =
       Conversation.close(handle, %PhaseResult{status: :error, subtype: "orchestrator_deadline"})

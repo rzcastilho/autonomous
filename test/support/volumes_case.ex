@@ -1,13 +1,15 @@
 defmodule Autonomous.VolumesCase do
   @moduledoc """
-  Case template for `scripts/volumes.py` tests (feature 041).
+  Case template for the volume rules and `scripts/target_file.py volumes` tests
+  (features 041, 058).
 
-  Hermetic: every test gets its own temp `XDG_CONFIG_HOME`; Python runs isolated
-  (`-I`) so nothing from the working directory is imported.
+  Hermetic: every test gets its own temp repo and `XDG_CONFIG_HOME`; Python runs
+  isolated (`-I`) so nothing from the working directory is imported.
   """
   use ExUnit.CaseTemplate
 
-  @script Path.expand("../../scripts/volumes.py", __DIR__)
+  @target_script Path.expand("../../scripts/target_file.py", __DIR__)
+  @library Path.expand("../../scripts/volumes.py", __DIR__)
 
   using do
     quote do
@@ -18,16 +20,17 @@ defmodule Autonomous.VolumesCase do
   setup do
     base = Path.join(System.tmp_dir!(), "volumes_#{System.unique_integer([:positive])}")
     xdg = Path.join(base, "xdg")
+    repo = Path.join(base, "repo")
     File.mkdir_p!(xdg)
+    File.mkdir_p!(repo)
     on_exit(fn -> File.rm_rf!(base) end)
-    {:ok, context(base, xdg)}
+    {:ok, context(base, xdg, repo)}
   end
 
   @doc "The canonical instance context handed to the validator/planner."
-  def context(base, xdg) do
+  def context(base, xdg, repo) do
     %{
-      repo: "/home/autonomous/target",
-      worktree_root: "/home/autonomous/.autonomous/worktrees/t-1a2b",
+      repo: repo,
       state_root: "/home/autonomous/.autonomous",
       segment: "t-1a2b",
       uid: 1000,
@@ -38,64 +41,80 @@ defmodule Autonomous.VolumesCase do
     }
   end
 
-  @doc "Declaration path for the context's segment."
-  def declaration_path(%{xdg: xdg, segment: segment}),
+  @doc "Path of the target file in the context's repo."
+  def target_file_path(%{repo: repo}), do: Path.join(repo, ".autonomous.toml")
+
+  @doc """
+  Writes `text` after `version = 1` as the repo's `.autonomous.toml` and returns its
+  path. `text` may hold `[[volume]]` entries and any other table a test needs.
+  """
+  def write_target(ctx, text) do
+    path = target_file_path(ctx)
+    File.write!(path, "version = 1\n\n" <> text)
+    path
+  end
+
+  @doc "Host declaration path (retired by feature 058) for the context's segment."
+  def host_declaration_path(%{xdg: xdg, segment: segment}),
     do: Path.join([xdg, "autonomous", "targets", segment, "volumes.toml"])
 
-  @doc "Writes `text` as the context's declaration and returns its path."
-  def write_declaration(ctx, text) do
-    path = declaration_path(ctx)
+  @doc "Creates the retired host `volumes.toml` (for refusal tests) and returns its path."
+  def write_host_volumes(ctx, text \\ "") do
+    path = host_declaration_path(ctx)
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, text)
     path
   end
 
-  @doc "Runs `scripts/volumes.py` with `args`; returns `{output, exit_status}`."
+  @doc "Runs `scripts/target_file.py volumes <args>`; returns `{output, exit_status}`."
   def run_volumes(args, ctx) do
-    System.cmd("python3", ["-I", @script | args],
+    System.cmd("python3", ["-I", @target_script, "volumes" | args],
       env: [{"XDG_CONFIG_HOME", ctx.xdg}],
       stderr_to_stdout: true
     )
   end
 
+  @doc "Runs `scripts/target_file.py check --repo <repo>`; returns `{output, exit_status}`."
+  def run_check(ctx) do
+    System.cmd("python3", ["-I", @target_script, "check", "--repo", ctx.repo],
+      stderr_to_stdout: true
+    )
+  end
+
+  @doc "Runs the `volumes.py` module as a script (it is a library)."
+  def run_library_script do
+    System.cmd("python3", ["-I", @library], stderr_to_stdout: true)
+  end
+
   @doc """
-  Calls `volumes.parse/1` in isolated Python. Returns `{:ok, entries}` or
-  `{:malformed, message}`.
+  Calls `volumes.validate(entries, ctx)` in isolated Python. `entries` is a list of
+  maps (decoded TOML entries); `extra` is merged over the context. Returns a list of
+  `[key, reason]` pairs.
   """
-  def parse_text(text) do
+  def validate_entries(entries, ctx, extra \\ %{}) do
     code = """
     import importlib.util, json, sys
     spec = importlib.util.spec_from_file_location("volumes", sys.argv[1])
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
-    try:
-        print(json.dumps(m.parse(sys.stdin.read(), "volumes.toml")))
-    except m.Malformed as e:
-        print(str(e)); sys.exit(2)
+    entries, ctx = json.loads(sys.argv[2]), json.loads(sys.argv[3])
+    ctx["manager_paths"] = [tuple(p) for p in ctx.get("manager_paths", [])]
+    print(json.dumps([list(v) for v in m.validate(entries, ctx)]))
     """
 
-    parse_via_file(code, text)
-  end
+    ctx_json =
+      ctx
+      |> Map.take([:repo, :state_root])
+      |> Map.merge(extra)
+      |> Jason.encode!()
 
-  defp parse_via_file(code, text) do
-    file = Path.join(System.tmp_dir!(), "volumes_in_#{System.unique_integer([:positive])}.toml")
-    File.write!(file, text)
+    {out, 0} =
+      System.cmd(
+        "python3",
+        ["-I", "-c", code, @library, Jason.encode!(entries), ctx_json],
+        stderr_to_stdout: true
+      )
 
-    try do
-      {out, status} =
-        System.cmd(
-          "sh",
-          ["-c", ~s(python3 -I -c "$1" "$2" < "$3"), "sh", code, @script, file],
-          env: [{"PYTHONDONTWRITEBYTECODE", "1"}],
-          stderr_to_stdout: true
-        )
-
-      case status do
-        0 -> {:ok, out |> String.trim() |> :json.decode()}
-        _ -> {:malformed, String.trim(out)}
-      end
-    after
-      File.rm(file)
-    end
+    out |> String.trim() |> Jason.decode!()
   end
 end

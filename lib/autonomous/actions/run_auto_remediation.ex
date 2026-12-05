@@ -31,12 +31,13 @@ defmodule Autonomous.Actions.RunAutoRemediation do
   @step "auto-remediation"
 
   alias Autonomous.{
-    AgentRoot,
     BranchGuard,
     Config,
     ConversationSite,
     Cost,
+    HarnessRoute,
     Ledger,
+    NeedsHuman,
     PhaseRequest,
     PhaseResult,
     PhaseSession,
@@ -52,11 +53,11 @@ defmodule Autonomous.Actions.RunAutoRemediation do
 
     request =
       PhaseRequest.build_remediation(state.feature, model,
-        stderr_collector: collector,
         cwd: worktree_path(state.worktree),
         layout: state.layout,
         prompt: prompt,
-        deadline_ms: Config.phase_timeout()
+        deadline_ms: Config.phase_timeout(),
+        harness: HarnessRoute.resolve(:auto_remediation, Map.get(state, :run_context))
       )
 
     {capture, request} =
@@ -69,68 +70,61 @@ defmodule Autonomous.Actions.RunAutoRemediation do
         request
       )
 
-    case Jido.Harness.run_request(:claude, request, []) do
-      {:ok, stream} ->
-        {result, refs} =
-          ConversationSite.reduce(capture, fn ->
-            PhaseSession.reduce(stream, Config.phase_timeout())
-          end)
+    {result, refs} =
+      ConversationSite.reduce(capture, fn ->
+        PhaseSession.run(
+          request,
+          Config.phase_timeout(),
+          ConversationSite.session_opts(capture, collector)
+        )
+      end)
 
-        AgentRoot.log_installs(state.feature, :auto_remediation, result)
-        result = WorkspaceTrust.settle(result, collector)
+    result = WorkspaceTrust.settle(result, collector)
 
-        {outcome, signals} = classify(state.worktree, result)
+    {outcome, signals} = classify(state.worktree, state.feature, result)
 
-        {amount, _source} = Cost.for_phase(:auto_remediation, result)
-        record_cost(state.ledger, amount)
+    {amount, kind} = Cost.for_phase(:auto_remediation, result)
+    record_cost(state.ledger, amount, kind)
 
-        {:ok,
-         %{
-           last_result: result,
-           last_outcome: outcome,
-           last_signals:
-             signals
-             |> PhaseResult.reset_background(Map.get(state, :last_signals))
-             |> PhaseResult.reset_session_died(Map.get(state, :last_signals)),
-           session_id: result.session_id || state.session_id,
-           conversations: refs,
-           cost_total: (state.cost_total || 0.0) + amount,
-           history: [entry(attempt, outcome, amount, result) | state.history]
-         }}
-
-      {:error, reason} ->
-        WorkspaceTrust.Collector.stop(collector)
-        refs = ConversationSite.close_error(capture, reason)
-
-        {:ok,
-         %{
-           conversations: refs,
-           last_outcome: :error,
-           last_signals: %{},
-           last_result: nil,
-           history: [
-             %{phase: :auto_remediation, attempt: attempt, outcome: :error, error: reason}
-             | state.history
-           ]
-         }}
-    end
+    {:ok,
+     %{
+       last_result: result,
+       last_outcome: outcome,
+       last_signals:
+         signals
+         |> PhaseResult.reset_background(Map.get(state, :last_signals))
+         |> PhaseResult.reset_session_died(Map.get(state, :last_signals)),
+       session_id: result.session_id || state.session_id,
+       conversations: refs,
+       cost_total: (state.cost_total || 0.0) + amount,
+       history: [entry(attempt, outcome, amount, kind, result) | state.history]
+     }}
   end
 
   # Branch-drift gate (027, US2) — same rule as RunFeaturePhase: a drifted
   # session's outcome is always an error, regardless of what the transcript
   # itself reported.
-  defp classify(worktree, result) do
+  defp classify(worktree, feature, result) do
     case branch_drift(worktree) do
-      nil -> classify_died(result)
+      nil -> classify_died(worktree, feature, result)
       drift -> {:error, %{branch_drift: drift}}
     end
   end
 
   # Session-death gate (034) — after drift, ahead of the background-wait gate.
-  defp classify_died(%PhaseResult{error: {:session_died, _, _}} = result),
+  defp classify_died(_worktree, _feature, %PhaseResult{error: {:session_died, _, _}} = result),
     do: {:error, %{session_died: PhaseResult.session_died(result)}}
 
-  defp classify_died(result), do: classify_background(result)
+  # Missing-dependency gate (063) — after drift and session death, ahead of the
+  # background-wait gate. An unresolved `## NEEDS HUMAN` section in this
+  # feature's `spec.md` means the session could not proceed in the fixed
+  # environment; its own outcome is passed through.
+  defp classify_died(worktree, feature, result) do
+    case NeedsHuman.Scan.missing_dependencies(worktree, feature) do
+      nil -> classify_background(result)
+      names -> {outcome_of(result), %{missing_dependencies: names}}
+    end
+  end
 
   # Background-wait gate (032, US1): a session that ended while a command the CLI
   # moved to the background was still running is an incomplete session, never a
@@ -170,21 +164,28 @@ defmodule Autonomous.Actions.RunAutoRemediation do
   defp outcome_of(%PhaseResult{status: :ok}), do: :ok
   defp outcome_of(%PhaseResult{}), do: :error
 
-  defp entry(attempt, outcome, amount, %PhaseResult{error: {:session_died, _, _} = error}),
+  defp entry(attempt, outcome, amount, kind, %PhaseResult{error: {:session_died, _, _} = error}),
     do: %{
       phase: :auto_remediation,
       attempt: attempt,
       outcome: outcome,
       cost: amount,
+      cost_kind: kind,
       error: error
     }
 
-  defp entry(attempt, outcome, amount, _result),
-    do: %{phase: :auto_remediation, attempt: attempt, outcome: outcome, cost: amount}
+  defp entry(attempt, outcome, amount, kind, _result),
+    do: %{
+      phase: :auto_remediation,
+      attempt: attempt,
+      outcome: outcome,
+      cost: amount,
+      cost_kind: kind
+    }
 
   defp worktree_path(%{path: path}), do: path
   defp worktree_path(_), do: Config.repo()
 
-  defp record_cost(nil, _amount), do: :ok
-  defp record_cost(ledger, amount), do: Ledger.record(ledger, nil, amount)
+  defp record_cost(nil, _amount, _kind), do: :ok
+  defp record_cost(ledger, amount, kind), do: Ledger.record(ledger, nil, amount, kind)
 end

@@ -1,10 +1,31 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Container smoke checks (feature 031). Run by hand from the repository root; not
 # part of the default test suite. Each check prints PASS/FAIL/SKIP; exit 1 on any
 # FAIL. Sections are added per user story — see
 # specs/031-containerized-runtime/quickstart.md.
 #
-#   scripts/container-smoke.sh [us1|us2|us3|us4|us5|us6|secrets|trust|sysdeps|conversation|volumes|engine]
+#   scripts/container-smoke.sh [us1|us2|us3|us4|us5|us6|secrets|trust|sysdeps|acp-adapter|conversation|volumes|engine|publish-auth|published-identity|target-image|capabilities|retired-flags|run-defaults|harness-routing|registries|init|init-pr] [<published ref>]
+#
+# The optional published reference (or SMOKE_PUBLISHED) makes the release-shaped checks (us4)
+# start `scripts/autonomous release --published <ref>` instead of a local build (feature 049,
+# SC-008); it needs `docker login ghcr.io` (any non-root host UID/GID since feature 050).
+# Default: unchanged. `published-identity` (feature 050) needs the reference and a host
+# identity other than 1000:1000; it is not part of `all`. `target-image` (feature 053) builds
+# real target images (network access); it is not part of `all` either. `capabilities`
+# (feature 055) builds target images with capability layers (network access); not in `all`.
+# `retired-flags` (feature 064) runs every retired build/start flag against the real wrapper and
+# asserts exit 2, the named file key and that nothing was created; hermetic, no image needed.
+# Since 064 every capability a check needs (browsers, display, docker client, Android) is declared
+# in a fixture `.autonomous.toml` and built into a target image; no build or start flag exists.
+# `run-defaults` (feature 059) starts a real console with a `[run]` table; not in `all`.
+# `harness-routing` (feature 066) starts a real console with a `[run.harness]` table and checks the
+# catalog, the route, the readiness refusal (credential names only, never values) and the exit-2
+# refusal of an unknown harness; no agent session, no cost; not in `all`.
+# `registries` (feature 060) builds target images against a token-checking throwaway registry
+# (needs Docker and the host bridge address); not in `all`.
+# `init` (feature 061, reworked for 062) runs `scripts/autonomous init` against test/fixtures/init_target with a
+# local bare remote and asserts the exit-88 refusal (no GitHub remote), with nothing created; no agent session,
+# no cost; not in `all`. `init-pr` is the full flow (agent, commit, pull request) and needs a disposable repo.
 #
 # Needs: Docker Engine + Compose v2, the image built (scripts/autonomous build).
 # Agent-auth checks (SC-011) spend a few cents and run only with SMOKE_AGENT=1.
@@ -45,8 +66,28 @@ make_target() { # make_target <name> -> prints path
   dirname "$d" >>"$smoke_list"
   git -C "$d" init -q -b main
   git -C "$d" -c user.name=smoke -c user.email=smoke@example.com commit -q --allow-empty -m init
+  # Feature 052: every start needs a committed target file.
+  printf 'version = 1\n' >"$d/.autonomous.toml"
+  git -C "$d" add .autonomous.toml
+  git -C "$d" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "target file"
   git -C "$d" remote add origin "https://example.invalid/smoke/$1.git"
   printf '%s\n' "$d"
+}
+
+# Feature 064: capabilities come only from the target file. Rewrite $1's committed file with the
+# given `[image.capabilities]` lines (for example 'docker = true').
+declare_caps() { # declare_caps <target> <line>...
+  dc_t="$1"; shift
+  { printf 'version = 1\n\n[image.capabilities]\n'; printf '%s\n' "$@"; } >"$dc_t/.autonomous.toml"
+  git -C "$dc_t" add .autonomous.toml
+  git -C "$dc_t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "capabilities: $*"
+}
+
+# Evaluate an Elixir expression in the release of target $t and print its inspected value.
+# `rpc` prints nothing for a bare expression and Compose lines can trail the output, so the
+# expression is wrapped in IO.inspect and Compose "Container ..." lines are dropped.
+rpc_val() { # rpc_val <expr>
+  scripts/autonomous rpc --target "$t" "IO.inspect($1)" 2>&1 | grep -v '^ Container' | tail -n1
 }
 
 # Feed one-line Elixir statements to the operator shell of a target (no TTY).
@@ -82,7 +123,8 @@ pty_feed() { # pty_feed <wrapper args> <outfile> <code> [hold]
 }
 
 iex_feed() { # iex_feed <target> <port> <outfile> <code> [hold]
-  pty_feed "shell --target $1 --port $2" "$3" "$4" "${5:-}"
+  # SMOKE_LOGIN (e.g. --with-login) is passed through so a real `claude` session is logged in.
+  pty_feed "shell --target $1 --port $2 ${SMOKE_LOGIN:-}" "$3" "$4" "${5:-}"
 }
 
 iex_eval() { # iex_eval <target> <port> <code>
@@ -382,10 +424,18 @@ RELEASE_IMAGE="autonomous-release:local"
 us4() {
   echo "== US4: self-contained release image =="
 
-  docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1 \
-    || { fail "image $RELEASE_IMAGE exists (run scripts/autonomous build --release)"; return; }
-  docker image inspect "$IMAGE" >/dev/null 2>&1 \
-    || { fail "image $IMAGE exists (run scripts/autonomous build)"; return; }
+  if [ -n "$published_args" ]; then
+    # Published run (SC-008): no local build is needed; the wrapper pulls the reference.
+    skip "local-image checks (running the published reference $published_ref)"
+    RELEASE_IMAGE="${AUTONOMOUS_REGISTRY:-ghcr.io/rzcastilho}/autonomous-release:$published_ref"
+    docker pull "$RELEASE_IMAGE" >/dev/null 2>&1 \
+      || { fail "published image $RELEASE_IMAGE can be pulled (docker login ghcr.io?)"; return; }
+  else
+    docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1 \
+      || { fail "image $RELEASE_IMAGE exists (run scripts/autonomous build --release)"; return; }
+    docker image inspect "$IMAGE" >/dev/null 2>&1 \
+      || { fail "image $IMAGE exists (run scripts/autonomous build)"; return; }
+  fi
 
   # FR-002: no build toolchain at runtime.
   absent="$(docker run --rm --entrypoint sh "$RELEASE_IMAGE" -c \
@@ -413,7 +463,8 @@ us4() {
   AUTONOMOUS_SECRET_KEY_BASE="$(openssl rand -base64 48)"
   export AUTONOMOUS_SECRET_KEY_BASE
 
-  out="$(scripts/autonomous release --target "$t" --port "$p" </dev/null 2>&1)"
+  # shellcheck disable=SC2086
+  out="$(scripts/autonomous release --target "$t" --port "$p" $published_args </dev/null 2>&1)"
   rc=$?
   if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "console ready at http://127.0.0.1:$p/"; then
     pass "release starts detached and serves the console"
@@ -464,18 +515,22 @@ remote_eval() { # remote_eval <target> <code>
 # These build their own throwaway tags (never autonomous-dev:local), so the
 # default image is not replaced. `us5` downloads three browser engines and is slow
 # on a cold cache; `us6` downloads the Android SDK and one system image (GBs).
-build_caps() { # build_caps <tag> <build args...>
-  tag="$1"
-  shift
-  docker build -q --target dev -t "$tag" "$@" . >/dev/null 2>&1
+# Builds a target image on the local base ($IMAGE) from a fixture file that declares the given
+# capabilities; prints the image tag (feature 064: there are no build flags).
+build_caps() { # build_caps <name> <image.capabilities line>...
+  bc_name="$1"; shift
+  bc_t="$(make_target "$bc_name")"
+  declare_caps "$bc_t" "$@"
+  python3 scripts/target_image.py ensure --repo "$bc_t" --segment "smoke-$bc_name-$$" \
+    --base "$IMAGE" --state-root "${SMOKE_STATE_ROOT:-$HOME/.autonomous}" 2>/dev/null
 }
 
 us5() {
   echo "== US5: web and desktop capabilities"
-  off=autonomous-smoke-off:local
-  on=autonomous-smoke-webdesktop:local
+  off="$IMAGE"
 
-  if build_caps "$off"; then pass "image builds with no capability options"; else fail "image builds with no capability options"; return; fi
+  # No capability: the local base itself carries none (feature 064).
+  pass "the local base image is the no-capability image"
   for bin in xvfb-run xdotool x11vnc import; do
     if docker run --rm --entrypoint sh "$off" -c "command -v $bin" >/dev/null 2>&1; then
       fail "default image has no $bin"
@@ -489,10 +544,10 @@ us5() {
     pass "default image has no browsers and no emulator"
   fi
 
-  if build_caps "$on" --build-arg WITH_WEB=1 --build-arg WITH_DESKTOP=1; then
-    pass "image builds with --web --desktop"
+  if on="$(build_caps us5-webdesktop 'web = { playwright = "1.49.1" }' 'desktop = true')" && [ -n "$on" ]; then
+    pass "target image builds with web and desktop declared in .autonomous.toml"
   else
-    fail "image builds with --web --desktop"
+    fail "target image builds with web and desktop declared in .autonomous.toml"
     return
   fi
 
@@ -517,8 +572,12 @@ us5() {
 
 us6() {
   echo "== US6: Android capability"
-  img=autonomous-smoke-android:local
-  if build_caps "$img" --build-arg WITH_ANDROID=1; then pass "image builds with --android"; else fail "image builds with --android"; return; fi
+  if img="$(build_caps us6-android 'android = true')" && [ -n "$img" ]; then
+    pass "target image builds with android declared in .autonomous.toml"
+  else
+    fail "target image builds with android declared in .autonomous.toml"
+    return
+  fi
 
   run_emu() { docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp "$@" --entrypoint android-emulator "$img"; }
 
@@ -531,7 +590,7 @@ us6() {
   fi
 
   if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-    if run_emu --device /dev/kvm --group-add "$(stat -c '%g' /dev/kvm)" >/dev/null 2>&1; then
+    if run_emu -e ANDROID_BOOT_TIMEOUT=180 --device /dev/kvm --group-add "$(stat -c '%g' /dev/kvm)" >/dev/null 2>&1; then
       pass "emulator boots with /dev/kvm"
     else
       fail "emulator boots with /dev/kvm"
@@ -553,6 +612,8 @@ us6() {
 
 secrets() {
   echo "== Secrets: image layers, saved image and tracked files hold no operator secret"
+  # 048: GH_TOKEN is a candidate value here only so a leaked copy is found; sessions no
+  # longer receive it at all (conversation and publish-auth prove its absence).
   # Candidate values: local .env plus the credential variables of this shell. Never printed.
   vals="$(mktemp)"
   {
@@ -662,44 +723,37 @@ trust() {
   fi
 }
 
-# Feature 037: declared system packages (--apt) and agent root (--agent-root).
+# Default packages (scripts/apt/base-packages); declared packages (`image.apt`) are built into the
+# target image, not the base (feature 064). The image has no sudo (feature 063).
 # SMOKE_IMAGE=autonomous-release:local checks the release image the same way.
 sysdeps() {
-  echo "== System packages and agent root (feature 037)"
+  echo "== System packages and no sudo (features 037, 063)"
   ep="$root/scripts/container-entrypoint.sh"
   sd() { docker run --rm --user "$(id -u):$(id -g)" -v "$ep:/ep.sh:ro" --entrypoint sh "$IMAGE" -c "$1"; }
 
-  if sd 'test -f /etc/autonomous/apt-packages' >/dev/null 2>&1; then
-    for pkg in $(sd 'cat /etc/autonomous/apt-packages'); do
-      check "declared package installed: $pkg" sd "dpkg -s '$pkg'"
+  if sd 'test -f /etc/autonomous/base-apt-packages' >/dev/null 2>&1; then
+    for pkg in $(sd 'grep -Ev "^[[:space:]]*(#|$)" /etc/autonomous/base-apt-packages'); do
+      check "default package installed: $pkg" sd "dpkg -s '$pkg'"
     done
   else
-    skip "no /etc/autonomous/apt-packages (image built without --apt)"
+    fail "no /etc/autonomous/base-apt-packages (image predates scripts/apt/base-packages)"
   fi
 
-  probe="${SMOKE_SYSDEPS_PROBE:-pkg-config}"
-  if sd 'command -v sudo' >/dev/null 2>&1; then
-    check "sudo -n true" sd 'sudo -n true'
-    case "$(sd 'sh /ep.sh agent-root 2>/dev/null')" in
-      *AUTONOMOUS_AGENT_ROOT=1*) pass "entrypoint advertises agent root" ;;
-      *) fail "entrypoint did not advertise agent root" ;;
-    esac
-    check "sudo apt-get install $probe" sd "sudo -n apt-get update && sudo -n apt-get install -y --no-install-recommends '$probe'"
-    # Install then remove in one container: each `sd` is a fresh `docker run --rm`,
-    # and removing a package that is not installed exits 0 without hitting the guard.
-    if sd "sudo -n apt-get update -qq && sudo -n apt-get install -y -qq --no-install-recommends '$probe' \
-      && sudo -n apt-get remove -y '$probe'" >/dev/null 2>&1; then
-      fail "apt-get remove was not refused (APT::Get::Remove)"
-    else
-      pass "apt-get remove refused"
-    fi
-  else
-    check "no sudo in an image built without --agent-root" sh -c "! docker run --rm --entrypoint sh '$IMAGE' -c 'command -v sudo'"
-    case "$(sd 'sh /ep.sh agent-root 2>/dev/null')" in
-      *AUTONOMOUS_AGENT_ROOT=0*) pass "entrypoint does not advertise agent root" ;;
-      *) fail "entrypoint advertised agent root without sudo" ;;
-    esac
-  fi
+  check "no extra-package record in the base (feature 064)" sh -c "! docker run --rm --entrypoint sh '$IMAGE' -c 'test -e /etc/autonomous/apt-packages'"
+
+  check "no sudo in the image (feature 063)" sh -c "! docker run --rm --entrypoint sh '$IMAGE' -c 'command -v sudo'"
+}
+
+# Feature 065: the ACP adapter jido_harness v3 spawns is in the image and the entrypoint
+# step reports it (and refuses an image without it).
+acp_adapter() {
+  echo "== ACP adapter present (feature 065)"
+  ep="$root/scripts/container-entrypoint.sh"
+  check "claude-agent-acp on PATH" docker run --rm --entrypoint sh "$IMAGE" -c 'command -v claude-agent-acp'
+  check "entrypoint acp-adapter step passes" docker run --rm --user "$(id -u):$(id -g)" -v "$ep:/ep.sh:ro" --entrypoint sh "$IMAGE" -c 'sh /ep.sh acp-adapter'
+  # Mask the adapter with a non-executable file (it lives in /usr/bin beside `id`, `tr`, ...,
+  # so an overridden PATH would break the entrypoint before the check runs).
+  check "entrypoint refuses when the adapter is missing" bash -c 'out="$(docker run --rm --user "$1" -v "$2:/ep.sh:ro" -v /dev/null:/usr/bin/claude-agent-acp:ro --entrypoint sh "$3" -c "sh /ep.sh acp-adapter" 2>&1)"; rc=$?; [ "$rc" -ne 0 ] && printf "%s" "$out" | grep -q "claude-agent-acp is not installed"' _ "$(id -u):$(id -g)" "$ep" "$IMAGE"
 }
 
 # Feature 040: conversation masking and permissions. Pure check (host mise) of the
@@ -719,6 +773,15 @@ conversation() {
     *smoke-gh-token-123456*|*smoke-oauth-token-654321*) fail "a raw credential value survived masking" ;;
     *) pass "no raw credential value survives" ;;
   esac
+  # 048: the boot capture removes GH_TOKEN from the VM environment, so a session cannot
+  # echo it; the value stays reachable to the orchestrator's own git/gh calls only.
+  absent="$(GH_TOKEN=smoke-gh-token-123456 GITHUB_TOKEN=smoke-gh-token-654321 \
+    mise exec -- mix run --no-start -e '
+      IO.puts("GH_TOKEN=" <> inspect(System.get_env("GH_TOKEN")) <> " GITHUB_TOKEN=" <> inspect(System.get_env("GITHUB_TOKEN")))' 2>&1)"
+  case "$absent" in
+    *'GH_TOKEN=nil GITHUB_TOKEN=nil'*) pass "GH_TOKEN and GITHUB_TOKEN are absent from the VM environment (sessions inherit nothing)" ;;
+    *) fail "a publishing token is still in the VM environment: $absent" ;;
+  esac
   root="${AUTONOMOUS_TRANSCRIPT_ROOT:-$HOME/.autonomous/transcripts}"
   if [ -d "$root" ]; then
     bad="$(find "$root" -path '*/conversations/*' \( -type f ! -perm 600 -o -type d ! -perm 700 \) 2>/dev/null | head -1)"
@@ -728,8 +791,98 @@ conversation() {
   fi
 }
 
-# Feature 041: user-defined persistent volumes. Hand-run; the declaration lives in
-# a temp XDG_CONFIG_HOME so the operator's real one is never touched. Needs `make`
+# Feature 048: publishing credentials. Hand-run; needs a host SSH agent for the forwarded
+# checks (skipped without one) and network for the host-key refusal check. Throwaway
+# containers only: nothing is written to the operator's agent, keys or gh login.
+publish_auth() {
+  echo "== Publish-auth: SSH agent forwarding, pinned host keys, read-only gh login (feature 048)"
+  ep="$root/scripts/container-entrypoint.sh"
+  sock="/run/autonomous/ssh-agent.sock"
+
+  # 1. The forwarded agent socket works inside the container.
+  if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then
+    if docker run --rm --user "$(id -u):$(id -g)" -v "$SSH_AUTH_SOCK:$sock" -e "SSH_AUTH_SOCK=$sock" \
+      --entrypoint sh "$IMAGE" -c 'ssh-add -l >/dev/null; [ $? -le 1 ]'; then
+      pass "the forwarded agent socket answers ssh-add -l"
+    else
+      fail "ssh-add -l failed against the forwarded socket"
+    fi
+
+    # 2. No private key material exists in the container.
+    keys="$(docker run --rm --user "$(id -u):$(id -g)" -v "$SSH_AUTH_SOCK:$sock" -e "SSH_AUTH_SOCK=$sock" \
+      --entrypoint sh "$IMAGE" -c '
+        find / -xdev -path /opt/mise -prune -o \( -name "id_rsa" -o -name "id_ed25519" -o -name "id_ecdsa" -o -name "id_dsa" \) -print 2>/dev/null
+        grep -rl "PRIVATE KEY" /home /root /etc/ssh /run 2>/dev/null' | head -3)"
+    if [ -z "$keys" ]; then pass "no private key file in the container"; else fail "private key material found: $keys"; fi
+  else
+    skip "agent forwarding checks (no host SSH agent: SSH_AUTH_SOCK unset or not a socket)"
+  fi
+
+  # 3. The pinned host keys carry GitHub's published fingerprints.
+  fps="$(in_image 'ssh-keygen -lf /etc/ssh/github_known_hosts' 2>/dev/null)"
+  for fp in \
+    'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU' \
+    'SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM' \
+    'SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s'; do
+    case "$fps" in
+      *"$fp"*) pass "pinned host key $fp" ;;
+      *) fail "pinned host key fingerprint missing: $fp" ;;
+    esac
+  done
+
+  # 4. A wrong host key is refused, never prompted for.
+  out="$(docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp/th --entrypoint sh "$IMAGE" -c '
+    mkdir -p /tmp/th && ssh-keygen -q -t ed25519 -N "" -f /tmp/th/k &&
+    echo "github.com $(cut -d" " -f1,2 /tmp/th/k.pub)" >/tmp/th/bogus &&
+    timeout 20 ssh -T -o GlobalKnownHostsFile=/tmp/th/bogus git@github.com </dev/null' 2>&1)"
+  case "$out" in
+    *"Host key verification failed"*|*"REMOTE HOST IDENTIFICATION HAS CHANGED"*) pass "a wrong host key is refused without a prompt" ;;
+    *"Could not resolve"*|*"timed out"*|*"Network is unreachable"*|*"Connection refused"*) skip "host-key refusal (no network to github.com)" ;;
+    *) fail "ssh -T with a wrong host key was not refused: $out" ;;
+  esac
+
+  # 5. The entrypoint writes no global git URL rewrite.
+  urls="$(docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp/th -v "$ep:/ep.sh:ro" --entrypoint sh "$IMAGE" -c '
+    mkdir -p /tmp/th; sh /ep.sh publish-credentials >/dev/null 2>&1
+    git config --global --get-regexp url' 2>/dev/null)"
+  if [ -z "$urls" ]; then pass "git config --global holds no url rewrite"; else fail "global git url config present: $urls"; fi
+
+  # 6. The gh login mount is read-only and the host files stay untouched.
+  gh_dir="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}"
+  if [ -f "$gh_dir/hosts.yml" ]; then
+    before="$(stat -c '%Y' "$gh_dir/hosts.yml" 2>/dev/null || stat -f '%m' "$gh_dir/hosts.yml")"
+    if docker run --rm --user "$(id -u):$(id -g)" -v "$gh_dir:/run/autonomous/gh:ro" --entrypoint sh "$IMAGE" \
+      -c 'touch /run/autonomous/gh/x 2>/dev/null'; then
+      fail "the gh login mount is writable"
+    else
+      pass "the gh login mount is read-only"
+    fi
+    after="$(stat -c '%Y' "$gh_dir/hosts.yml" 2>/dev/null || stat -f '%m' "$gh_dir/hosts.yml")"
+    if [ "$before" = "$after" ]; then pass "host hosts.yml mtime unchanged"; else fail "host hosts.yml was modified"; fi
+  else
+    skip "gh login mount checks (no $gh_dir/hosts.yml on the host)"
+  fi
+
+  # 7. The engine sidecar never sees either overlay's mounts.
+  cfg="$(AUTONOMOUS_REPO=/tmp/r AUTONOMOUS_ROOT=/tmp/ro AUTONOMOUS_SSH_AGENT_SOCK=/tmp/s AUTONOMOUS_GH_CONFIG_DIR=/tmp/g \
+    docker compose -f compose.yaml -f compose.engine.yaml -f compose.ssh-agent.yaml -f compose.gh-login.yaml \
+    config --format json 2>/dev/null)"
+  if [ -z "$cfg" ]; then
+    skip "engine mount check (compose config unavailable)"
+  elif printf '%s' "$cfg" | python3 -c '
+import json, sys
+svc = json.load(sys.stdin)["services"].get("engine", {})
+bad = [v for v in svc.get("volumes", []) if "/run/autonomous" in json.dumps(v)]
+sys.exit(1 if bad or "SSH_AUTH_SOCK" in svc.get("environment", {}) else 0)'; then
+    pass "the engine service has no /run/autonomous mounts and no agent variable"
+  else
+    fail "the engine service carries an agent or gh-login mount"
+  fi
+}
+
+# Feature 041 / 058: user-defined persistent volumes. Hand-run; the declaration is the
+# [[volume]] table of the target's .autonomous.toml (058). A temp XDG_CONFIG_HOME holds only the
+# retired host volumes.toml, for the refusal check, so the operator's real one is never touched. Needs `make`
 # in the image for the build-persistence check. SMOKE_AGENT=1 adds one real `claude`
 # session; SMOKE_SKIP_REBUILD=1 skips the image rebuild check.
 volumes() {
@@ -740,16 +893,22 @@ volumes() {
   parent=/var/lib/autonomous/volumes
 
   vol_segment() { basename "$(instance_dir_of "$1")"; }
-  vol_file() { printf '%s/autonomous/targets/%s/volumes.toml' "$XDG_CONFIG_HOME" "$(vol_segment "$1")"; }
-  vol_write() { # vol_write <target> <toml>
-    mkdir -p "$(dirname "$(vol_file "$1")")"
-    printf '%s\n' "$2" >"$(vol_file "$1")"
+  vol_host_file() { printf '%s/autonomous/targets/%s/volumes.toml' "$XDG_CONFIG_HOME" "$(vol_segment "$1")"; }
+  vol_write() { # vol_write <target> <toml>: replace the target file with version 1 + <toml>
+    printf 'version = 1\n\n%s\n' "$2" >"$1/.autonomous.toml"
+    git -C "$1" add .autonomous.toml
+    git -C "$1" -c user.name=smoke -c user.email=smoke@example.com commit -q --allow-empty -m "volumes"
   }
   vol_count() { # vol_count <segment>: user volumes of the segment
     docker volume ls -q --filter label=dev.autonomous.kind=user-volume \
       --filter "label=dev.autonomous.segment=$1" | wc -l | tr -d ' '
   }
   vol_eval() { iex_eval "$1" "$(free_port)" "$2"; }
+  # The agent check needs a logged-in CLI: seed it from the host login (feature 034).
+  if [ -n "${SMOKE_AGENT:-}" ] && [ -f "$HOME/.claude.json" ]; then
+    SMOKE_LOGIN="--with-login"
+    export SMOKE_LOGIN
+  fi
 
   t="$(make_target vol-a)"
   seg="$(vol_segment "$t")"
@@ -887,6 +1046,27 @@ path_dirs = [\"/usr/bin\"]"
 name ="
   purge_target "$t3"
 
+  # --- retired host declaration is refused; --init is retired (058 US3) ------------
+  t5="$(make_target vol-host)"
+  seg5="$(vol_segment "$t5")"
+  mkdir -p "$(dirname "$(vol_host_file "$t5")")"
+  : >"$(vol_host_file "$t5")"
+  rc=0
+  out="$(scripts/autonomous shell --target "$t5" </dev/null 2>&1)" || rc=$?
+  if [ "$rc" = 2 ] && [ "$(vol_count "$seg5")" = 0 ] \
+    && [ -z "$(docker ps -aq --filter "label=com.docker.compose.project=autonomous-$seg5")" ]; then
+    pass "host volumes.toml refused: exit 2, no container, no volume"
+  else
+    fail "host volumes.toml exit=$rc: $out"
+  fi
+  rc=0
+  out="$(scripts/autonomous volumes --target "$t5" --init 2>&1)" || rc=$?
+  case "$rc:$out" in
+    2:*"volumes --init is retired"*) pass "volumes --init refused by name (exit 2)" ;;
+    *) fail "volumes --init exit=$rc: $out" ;;
+  esac
+  purge_target "$t5"
+
   # --- reset-cache and purge (US3, FR-016..FR-018) ---------------------------------
   t4="$(make_target vol-reset)"
   seg4="$(vol_segment "$t4")"
@@ -926,21 +1106,11 @@ env = { WIPE_DIR = \"$parent/wipe\" }"
 }
 
 # Feature 046: container engine sidecar. Hand-run against real images (needs
-# `scripts/autonomous build --docker`, Compose >= 2.24.4, a host that permits
+# a target file with `docker = true` (the start builds the engine image), Compose >= 2.24.4, a host that permits
 # privileged containers). SMOKE_IMAGE=autonomous-release:local runs it against the
 # release image. Steps follow specs/046-docker-sidecar/quickstart.md section 2.
 engine() {
   echo "== Container engine sidecar (feature 046) =="
-
-  # Step 1: the image carries the client and both plugins.
-  if ! in_image 'command -v docker' >/dev/null 2>&1; then
-    skip "image $IMAGE has no docker client (build with scripts/autonomous build --docker)"
-    return
-  fi
-  check "step 1: docker, docker compose and docker buildx run in $IMAGE" \
-    in_image 'docker --version && docker compose version && docker buildx version'
-  docker image inspect autonomous-engine:local >/dev/null 2>&1 \
-    || { skip "autonomous-engine:local is not built (scripts/autonomous build --docker)"; return; }
 
   service=console
   case "$IMAGE" in
@@ -951,22 +1121,27 @@ engine() {
   esac
 
   t="$(make_target engine-smoke)"
+  declare_caps "$t" 'docker = true'
   # The wrapper mounts the symlink-resolved path (/var -> /private/var on macOS); use the same.
   t="$(cd "$t" && pwd -P)"
   seg="$(basename "$(instance_dir_of "$t")")"
   proj="autonomous-$seg"
   port="$(free_port)"
 
-  # Step 2: a --docker instance reaches a ready engine through DOCKER_HOST.
+  # Step 2: an instance whose file declares docker = true reaches a ready engine through DOCKER_HOST.
   started="$(date +%s)"
-  out="$(scripts/autonomous "$service" --target "$t" --port "$port" --docker 2>&1)" && rc=0 || rc=$?
+  out="$(scripts/autonomous "$service" --target "$t" --port "$port" 2>&1)" && rc=0 || rc=$?
   if [ "$rc" != 0 ]; then
-    fail "step 2: start with --docker (exit $rc): $(printf '%s' "$out" | tail -n 3)"
+    fail "step 2: start with docker = true (exit $rc): $(printf '%s' "$out" | tail -n 3)"
     engine_teardown "$t" "$proj"
     return
   fi
   agent="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=$service" | head -n1)"
   eng() { docker exec -i "$agent" sh -c "$1"; }
+
+  # Step 1: the target image carries the client and both plugins (the base image does not).
+  check "step 1: docker, docker compose and docker buildx run in the target image" \
+    eng 'docker --version && docker compose version && docker buildx version'
   ver="$(eng 'docker version --format "{{.Server.Version}}"' 2>/dev/null)"
   if [ -n "$ver" ]; then
     pass "step 2: engine $ver reachable through DOCKER_HOST ($(( $(date +%s) - started ))s from start to console)"
@@ -1029,17 +1204,23 @@ YAML" >/dev/null 2>&1
     fail "step 6: the session sees host containers"
   fi
 
-  # Step 7: the agent container is exactly as unprivileged as without --docker.
+  # Step 7: the agent container is exactly as unprivileged as without the sidecar.
   priv="$(docker inspect -f '{{.HostConfig.Privileged}}|{{len .HostConfig.CapAdd}}|{{len .HostConfig.Devices}}' "$agent")"
   [ "$priv" = "false|0|0" ] && pass "step 7: agent Privileged=false, no CapAdd, no Devices" || fail "step 7: agent privilege is $priv"
 
   # Step 8: even --privileged and a host-root bind land in the sidecar, not on the host.
   eng 'docker pull -q alpine:3' >/dev/null 2>&1
   root_ls="$(eng 'docker run --rm -v /:/host alpine:3 ls /host/home' 2>/dev/null | tr -d '\r')"
-  if printf '%s\n' "$root_ls" | grep -qx rootless && ! printf '%s\n' "$root_ls" | grep -qx "$(id -un)"; then
+  # The sidecar bind-mounts the state root (~/.autonomous) at its host path, which creates the
+  # host user's home directory inside the sidecar. That directory must hold nothing else.
+  home_name="$(basename "$HOME")"
+  home_ls="$(eng "docker run --rm -v /:/host alpine:3 ls -A /host/home/$home_name" 2>/dev/null | tr -d '\r')"
+  if printf '%s\n' "$root_ls" | grep -qx rootless && [ "$home_ls" = .autonomous ] || {
+    printf '%s\n' "$root_ls" | grep -qx rootless && ! printf '%s\n' "$root_ls" | grep -qx "$home_name"
+  }; then
     pass "step 8: -v /:/host shows the sidecar filesystem, not the host's"
   else
-    fail "step 8: -v /:/host listing: $root_ls"
+    fail "step 8: -v /:/host listing: $root_ls; /home/$home_name: $home_ls"
   fi
   disk="$(eng 'docker run --rm --privileged alpine:3 sh -c "mkdir -p /m && mount /dev/sda1 /m 2>&1 || mount /dev/vda1 /m 2>&1" ' 2>&1 || true)"
   case "$disk" in
@@ -1069,7 +1250,7 @@ YAML" >/dev/null 2>&1
 
   # Step 10: images survive stop -> start (no download).
   scripts/autonomous stop --target "$t" >/dev/null 2>&1
-  out="$(scripts/autonomous "$service" --target "$t" --port "$(free_port)" --docker 2>&1)" && rc=0 || rc=$?
+  out="$(scripts/autonomous "$service" --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
   agent="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=$service" | head -n1)"
   if [ "$rc" = 0 ] && [ -n "$(eng 'docker images -q alpine:3' 2>/dev/null | tr -d '[:space:]')" ]; then
     pass "step 10: the pulled image survived stop and start"
@@ -1079,9 +1260,10 @@ YAML" >/dev/null 2>&1
 
   # Step 11: stop --purge empties the engine; a second target is isolated from the first.
   t2="$(make_target engine-smoke2)"
+  declare_caps "$t2" 'docker = true'
   t2="$(cd "$t2" && pwd -P)"
   scripts/autonomous stop --target "$t" --purge >/dev/null 2>&1
-  out="$(scripts/autonomous "$service" --target "$t" --port "$(free_port)" --docker 2>&1)" && rc=0 || rc=$?
+  out="$(scripts/autonomous "$service" --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
   agent="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=$service" | head -n1)"
   if [ "$rc" = 0 ] && [ -z "$(eng 'docker images -q' 2>/dev/null | tr -d '[:space:]')" ]; then
     pass "step 11: after stop --purge the engine starts empty"
@@ -1091,7 +1273,7 @@ YAML" >/dev/null 2>&1
   eng 'docker pull -q alpine:3' >/dev/null 2>&1
   seg2="$(basename "$(instance_dir_of "$t2")")"
   proj2="autonomous-$seg2"
-  if scripts/autonomous "$service" --target "$t2" --port "$(free_port)" --docker >/dev/null 2>&1; then
+  if scripts/autonomous "$service" --target "$t2" --port "$(free_port)" >/dev/null 2>&1; then
     agent2="$(docker ps -q --filter "label=com.docker.compose.project=$proj2" --filter "label=com.docker.compose.service=$service" | head -n1)"
     if [ -z "$(docker exec "$agent2" docker images -q 2>/dev/null | tr -d '[:space:]')" ]; then
       pass "step 11: a second target's engine does not see the first target's images"
@@ -1099,7 +1281,7 @@ YAML" >/dev/null 2>&1
       fail "step 11: engine storage is shared between targets"
     fi
   else
-    fail "step 11: second target did not start with --docker"
+    fail "step 11: second target did not start with docker = true"
   fi
   engine_teardown "$t2" "$proj2"
 
@@ -1119,7 +1301,7 @@ YAML" >/dev/null 2>&1
   # Step 13: the probe the Configuration row runs (`docker version --format
   # '{{.Server.Version}}'`) answers while the engine is up and fails once it is stopped.
   # (The rendered row is a LiveView check: see quickstart.md section 2, step 13.)
-  out="$(scripts/autonomous "$service" --target "$t" --port "$(free_port)" --docker 2>&1)" && rc=0 || rc=$?
+  out="$(scripts/autonomous "$service" --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
   agent="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=$service" | head -n1)"
   probe='docker version --format "{{.Server.Version}}"'
   if [ "$rc" = 0 ] && [ -n "$(eng "$probe" 2>/dev/null | tr -d '[:space:]')" ]; then
@@ -1131,11 +1313,11 @@ YAML" >/dev/null 2>&1
       pass "step 13: probe answers with the engine up and fails once it is stopped"
     fi
   else
-    fail "step 13: no probe answer from a freshly started --docker instance (exit $rc)"
+    fail "step 13: no probe answer from a freshly started docker = true instance (exit $rc)"
   fi
   engine_teardown "$t" "$proj"
 
-  # Step 14: an instance started without --docker has no engine container and no DOCKER_HOST.
+  # Step 14: an instance whose file has no docker capability has no engine container and no DOCKER_HOST.
   t3="$(make_target engine-smoke3)"
   t3="$(cd "$t3" && pwd -P)"
   seg3="$(basename "$(instance_dir_of "$t3")")"
@@ -1145,12 +1327,12 @@ YAML" >/dev/null 2>&1
     n_engine="$(docker ps -aq --filter "label=com.docker.compose.project=$proj3" --filter "label=com.docker.compose.service=engine" | wc -l | tr -d ' ')"
     dh="$(docker exec "$agent3" sh -c 'printf %s "${DOCKER_HOST:-}${AUTONOMOUS_CONTAINER_ENGINE_REQUESTED:-}"' 2>/dev/null)"
     if [ "$n_engine" = 0 ] && [ -z "$dh" ]; then
-      pass "step 14: an instance without --docker has no engine container and no DOCKER_HOST"
+      pass "step 14: an instance without docker = true has no engine container and no DOCKER_HOST"
     else
       fail "step 14: engine containers=$n_engine, engine env='$dh'"
     fi
   else
-    fail "step 14: instance without --docker did not start"
+    fail "step 14: instance without docker = true did not start"
   fi
   purge_target "$t3"
 }
@@ -1166,7 +1348,963 @@ engine_teardown() { # engine_teardown <target> <project>
     --filter "label=dev.autonomous.segment=${2#autonomous-}"); do docker volume rm "$v" >/dev/null 2>&1; done
 }
 
+# Feature 050: a published release with docker = true under a host identity other than 1000:1000.
+# Needs a published reference (argument or SMOKE_PUBLISHED) and `docker login ghcr.io`; not in `all`.
+# Optional: SMOKE_PUSH_REMOTE=<ssh url of a scratch repo> with a host SSH agent (and a host `gh`
+# login) also checks fetch, push and `gh auth status` from inside the instance.
+published_identity() {
+  echo "== Published runtime identity (feature 050) =="
+  uid="$(id -u)"
+  gid="$(id -g)"
+  if [ "$uid" = 0 ] || [ "$gid" = 0 ] || { [ "$uid" = 1000 ] && [ "$gid" = 1000 ]; }; then
+    skip "host identity is $uid:$gid; run as a non-root user other than 1000:1000 (for example 1003:1003)"
+    return
+  fi
+  if [ -z "$published_ref" ]; then
+    skip "no published reference (pass <ref> or set SMOKE_PUBLISHED, e.g. edge)"
+    return
+  fi
+  registry="${AUTONOMOUS_REGISTRY:-ghcr.io/rzcastilho}"
+  engine_ref="$registry/autonomous-engine:$published_ref"
+
+  AUTONOMOUS_SECRET_KEY_BASE="${AUTONOMOUS_SECRET_KEY_BASE:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+  export AUTONOMOUS_SECRET_KEY_BASE
+  XDG_CONFIG_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME
+  printf '%s\n' "$XDG_CONFIG_HOME" >>"$smoke_list"
+
+  t="$(make_target published-identity)"
+  t="$(cd "$t" && pwd -P)"
+  seg="$(basename "$(instance_dir_of "$t")")"
+  proj="autonomous-$seg"
+  port="$(free_port)"
+
+  # A declared volume (FR-006, US2 scenario 4): its mount root must be operator-owned and writable.
+  parent=/var/lib/autonomous/volumes
+  printf 'version = 1\n\n[image.capabilities]\ndocker = true\n\n[[volume]]\nname = "smoke-id"\npath = "%s/smoke-id"\n' "$parent" \
+    >"$t/.autonomous.toml"
+
+  login=""
+  [ -f "$HOME/.claude.json" ] && login="--with-login"
+
+  # Step 1: starts with no exit 80 and no local image; the console answers.
+  # shellcheck disable=SC2086
+  out="$(scripts/autonomous release --target "$t" --port "$port" --published "$published_ref" $login 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" != 0 ]; then
+    fail "step 1: published docker = true start as $uid:$gid (exit $rc): $(printf '%s' "$out" | tail -n 3)"
+    engine_teardown "$t" "$proj"
+    return
+  fi
+  pass "step 1: published release with docker = true started as $uid:$gid (no exit 80)"
+  if http_ok "$port"; then pass "step 1: console answers on 127.0.0.1:$port"; else fail "step 1: console did not answer"; fi
+
+  agent="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=release" | head -n1)"
+  engine_cid="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=engine" | head -n1)"
+  ag() { docker exec -i "$agent" sh -c "$1"; }
+
+  # Step 2: the daemon (and rootlesskit) run as the operator; only the container's init is root.
+  dprocs="$(docker top "$engine_cid" -eo pid,uid,args 2>/dev/null | awk '$3 ~ /^(dockerd|rootlesskit)/ { print $2 }')"
+  if [ -n "$dprocs" ] && ! printf '%s\n' "$dprocs" | grep -qvx "$uid"; then
+    pass "step 2: dockerd and rootlesskit run as uid $uid"
+  else
+    fail "step 2: dockerd/rootlesskit uids: ${dprocs:-none} (expected only $uid)"
+  fi
+
+  # Step 3: a session container's file in the target is owned by the operator.
+  ag "docker pull -q alpine:3 >/dev/null 2>&1; docker run --rm -v '$t:$t' alpine:3 touch '$t/smoke-x'" >/dev/null 2>&1
+  if [ "$(stat -c %u "$t/smoke-x" 2>/dev/null)" = "$uid" ]; then
+    pass "step 3: file written through the engine is owned by uid $uid"
+  else
+    fail "step 3: smoke-x owner is '$(stat -c %u "$t/smoke-x" 2>/dev/null)', expected $uid"
+  fi
+
+  # Step 4: the agent container resolves the account and writes its home. `docker exec` does
+  # not inherit the entrypoint's exports, so pass the generated nss_wrapper files explicitly.
+  agx() {
+    docker exec -i -e LD_PRELOAD=libnss_wrapper.so -e NSS_WRAPPER_PASSWD=/tmp/autonomous-nss/passwd \
+      -e NSS_WRAPPER_GROUP=/tmp/autonomous-nss/group -e HOME=/home/autonomous -e USER=autonomous \
+      "$agent" sh -c "$1"
+  }
+  if [ "$(agx 'id -un' 2>/dev/null | tr -d '\r')" = autonomous ] && agx 'test -w "$HOME"' >/dev/null 2>&1; then
+    pass "step 4: id -un is autonomous and HOME is writable"
+  else
+    fail "step 4: account or home not usable in the agent container"
+  fi
+
+  # Step 5: the declared volume's mount root is operator-owned and writable.
+  if [ "$(ag "stat -c %u '$parent/smoke-id'" 2>/dev/null | tr -d '\r')" = "$uid" ] \
+    && ag "touch '$parent/smoke-id/probe'" >/dev/null 2>&1; then
+    pass "step 5: declared volume root is owned by uid $uid and writable"
+  else
+    fail "step 5: declared volume root not operator-owned/writable"
+  fi
+
+  # Step 6: publishing credentials (needs a host SSH agent and a scratch remote).
+  if [ -n "${SMOKE_PUSH_REMOTE:-}" ] && [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then
+    br="smoke-050-$$"
+    if ag "cd '$t' && git fetch '$SMOKE_PUSH_REMOTE' >/dev/null 2>&1 \
+      && git -c user.name=smoke -c user.email=smoke@example.invalid commit -q --allow-empty -m smoke \
+      && git push '$SMOKE_PUSH_REMOTE' HEAD:refs/heads/$br >/dev/null 2>&1 \
+      && git push '$SMOKE_PUSH_REMOTE' --delete $br >/dev/null 2>&1"; then
+      pass "step 6: git fetch and push of a scratch branch succeed inside the instance"
+    else
+      fail "step 6: git fetch/push failed inside the instance"
+    fi
+    if ag 'gh auth status' >/dev/null 2>&1; then
+      pass "step 6: gh auth status succeeds inside the instance"
+    else
+      skip "step 6: gh auth status failed (no host gh login or GH_TOKEN?)"
+    fi
+  else
+    skip "step 6: set SMOKE_PUSH_REMOTE and run with a host SSH agent to check fetch/push/gh"
+  fi
+  engine_teardown "$t" "$proj"
+
+  # Step 7: the prelude refuses root and non-numeric identities before changing anything.
+  for pair in "0 $gid" "$uid 0" "abc $gid"; do
+    set -- $pair
+    pout="$(docker run --rm --user 0:0 --network none --entrypoint /usr/local/bin/engine-identity.sh \
+      -e "AUTONOMOUS_ENGINE_UID=$1" -e "AUTONOMOUS_ENGINE_GID=$2" "$engine_ref" 2>&1)" && prc=0 || prc=$?
+    case "$pout" in
+      *"engine identity $1:$2 refused: "*) [ "$prc" = 1 ] && pass "step 7: prelude refuses $1:$2" || fail "step 7: $1:$2 refused with exit $prc" ;;
+      *) fail "step 7: prelude did not refuse $1:$2 (exit $prc): $pout" ;;
+    esac
+  done
+}
+
+# Feature 053: the target image build against a real engine (quickstart rows 1-2, 4-7, 9-10).
+# Needs the release image (scripts/autonomous build --release) and network access for the
+# fixture's `apt` and `mise` downloads. Not part of `all`. Rows 3, 8, 11 and 12 (session launch
+# env, a published image under another UID, two simultaneous starts, a shadowed python3) stay
+# by hand: see specs/053-target-image-build/quickstart.md.
+target_image() {
+  echo "== Target image build (feature 053) =="
+  AUTONOMOUS_SECRET_KEY_BASE="${AUTONOMOUS_SECRET_KEY_BASE:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+  export AUTONOMOUS_SECRET_KEY_BASE
+  XDG_CONFIG_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME
+  printf '%s\n' "$XDG_CONFIG_HOME" >>"$smoke_list"
+
+  t="$(make_target target-image)"
+  t="$(cd "$t" && pwd -P)"
+  seg="$(basename "$(instance_dir_of "$t")")"
+  proj="autonomous-$seg"
+  repo_name="autonomous-target-$seg"
+  commit_target() {
+    git -C "$t" add -A
+    git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "$1"
+  }
+  write_toml() { # write_toml <extra [image] lines>
+    printf 'version = 1\n\n[image]\napt = ["jq"]\n%s\n' "$1" >"$t/.autonomous.toml"
+    cat >>"$t/.autonomous.toml" <<'TOML'
+
+[[image.manager]]
+name = "mise"
+install = ["curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh"]
+files = ["mise.toml"]
+run = [
+  "mkdir -p /etc/mise && printf '[settings]\\ntrusted_config_paths = [\"/\"]\\n' > /etc/mise/config.toml",
+  "MISE_DATA_DIR=/opt/toolchain/mise mise install",
+]
+path = ["/opt/toolchain/mise/shims"]
+env = { MISE_GLOBAL_CONFIG_FILE = "/opt/autonomous/target/mise.toml", MISE_DATA_DIR = "/opt/toolchain/mise" }
+TOML
+  }
+  printf '[tools]\nnode = "20.18.1"\n' >"$t/mise.toml"
+  write_toml 'setup = ["jq --version"]'
+  commit_target "target image fixture"
+  port="$(free_port)"
+
+  # Row 1: first start builds, prints steps, console comes up.
+  out="$(scripts/autonomous release --target "$t" --port "$port" 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'building (first image of this segment)' \
+    && printf '%s' "$out" | grep -q 'autonomous: step ' && printf '%s' "$out" | grep -q ' built$'; then
+    pass "row 1: first start built the target image with step lines"
+  else
+    fail "row 1: start (exit $rc): $(printf '%s' "$out" | tail -n 4)"
+    engine_teardown "$t" "$proj"
+    return
+  fi
+
+  # Row 2: a tool from mise.toml runs with no install.
+  agent="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=release" | head -n1)"
+  if [ "$(docker exec "$agent" sh -c 'PATH="/opt/toolchain/mise/shims:$PATH" node --version' 2>/dev/null | tr -d '\r')" = v20.18.1 ]; then
+    pass "row 2: node v20.18.1 runs from the image"
+  else
+    fail "row 2: node --version did not print v20.18.1"
+  fi
+
+  # Row 4: restart reuses.
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q ' reused$' && ! printf '%s' "$out" | grep -q 'autonomous: step '; then
+    pass "row 4: second start reused the image"
+  else
+    fail "row 4: second start (exit $rc): $(printf '%s' "$out" | tail -n 3)"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # Row 5: comment and key order change nothing.
+  { printf '# a comment\n'; cat "$t/.autonomous.toml"; } >"$t/.autonomous.toml.new" && mv "$t/.autonomous.toml.new" "$t/.autonomous.toml"
+  commit_target "comment only"
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q ' reused$'; then
+    pass "row 5: a comment edit keeps the tag"
+  else
+    fail "row 5: comment edit rebuilt (exit $rc)"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # Row 6: a real change builds, names the change, and leaves one image.
+  printf '[tools]\nnode = "20.18.0"\n' >"$t/mise.toml"
+  commit_target "node 20.18.0"
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  n_images="$(docker image ls -q --filter "label=dev.autonomous.kind=target-image" --filter "label=dev.autonomous.segment=$seg" | sort -u | wc -l | tr -d ' ')"
+  if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'changed: manager files' && [ "$n_images" = 1 ]; then
+    pass "row 6: version change rebuilt, named manager files, one image left"
+  else
+    fail "row 6: exit $rc, images=$n_images: $(printf '%s' "$out" | grep 'autonomous: image' | tail -n 3)"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # Row 7: a failing setup command exits 84, names the step and starts nothing.
+  write_toml 'setup = ["false"]'
+  commit_target "failing setup"
+  before="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  after="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  if [ "$rc" = 84 ] && printf '%s' "$out" | grep -q 'failed at step: setup: false' \
+    && printf '%s' "$out" | grep -q 'full build log:' && [ "$before" = "$after" ]; then
+    pass "row 7: failed setup exited 84, named the step, created nothing"
+  else
+    fail "row 7: exit $rc, before=$before after=$after"
+  fi
+
+  # Row 9: build commands see no host path and no publishing credential.
+  write_toml 'setup = ["ls / /home; env"]'
+  commit_target "isolation probe"
+  scripts/autonomous release --target "$t" --port "$(free_port)" >/dev/null 2>&1
+  log="$(find "$HOME" "${XDG_STATE_HOME:-/nonexistent}" -path "*target-images/$seg/build.log" 2>/dev/null | head -n1)"
+  if [ -n "$log" ] && ! grep -qE "$t|SSH_AUTH_SOCK|GH_TOKEN|GITHUB_TOKEN|GH_CONFIG_DIR" "$log"; then
+    pass "row 9: build log holds no target path and no publishing variable"
+  else
+    fail "row 9: build log missing or leaks host data (${log:-no log})"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # Feature 054: declared environment reaches the VM boot capture, never a session; fixed per start.
+  write_toml 'setup = ["true"]'
+  sed -i 's|^env = {.*|env = { MISE_DATA_DIR = "/opt/toolchain/mise", PROBE_HOME = "$HOME/literal" }|' "$t/.autonomous.toml"
+  commit_target "declared environment probe"
+  if scripts/autonomous release --target "$t" --port "$(free_port)" >/dev/null 2>&1; then
+    os_env="$(rpc_val 'System.get_env("AUTONOMOUS_DECLARED_ENV")')"
+    captured="$(rpc_val 'Application.get_env(:autonomous, :declared_environment) |> is_binary()')"
+    if [ "$os_env" = nil ] && [ "$captured" = true ]; then
+      pass "054: VM boot captured the declared environment and removed it from the OS env"
+    else
+      fail "054: os_env=$os_env captured=$captured"
+    fi
+    literal="$(rpc_val 'Application.get_env(:autonomous, :declared_environment)')"
+    if printf '%s' "$literal" | grep -qF '$HOME/literal'; then
+      pass "054: manager env value with \$HOME arrived literally"
+    else
+      fail "054: \$HOME was interpolated or the value is missing"
+    fi
+    before_tag="$(rpc_val 'Autonomous.DeclaredEnvironment.current() |> elem(1) |> Map.get(:tag)')"
+    sed -i 's|^apt = .*|apt = ["jq", "tree"]|' "$t/.autonomous.toml"
+    after_tag="$(rpc_val 'Autonomous.DeclaredEnvironment.current() |> elem(1) |> Map.get(:tag)')"
+    if [ -n "$before_tag" ] && [ "$before_tag" = "$after_tag" ]; then
+      pass "054: editing .autonomous.toml after start leaves the declared environment unchanged"
+    else
+      fail "054: declared environment changed without a restart ($before_tag vs $after_tag)"
+    fi
+    scripts/autonomous stop --target "$t" >/dev/null 2>&1
+    commit_target "declared environment apt change"
+    scripts/autonomous release --target "$t" --port "$(free_port)" >/dev/null 2>&1
+    new_tag="$(rpc_val 'Autonomous.DeclaredEnvironment.current() |> elem(1) |> Map.get(:tag)')"
+    if [ -n "$new_tag" ] && [ "$new_tag" != "$before_tag" ]; then
+      pass "054: restart shows the new tag"
+    else
+      fail "054: restart kept tag $before_tag"
+    fi
+  else
+    fail "054: release start for the declared environment probe failed"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # Row 10: stop --purge removes every target image of the segment.
+  scripts/autonomous stop --target "$t" --purge >/dev/null 2>&1
+  if [ -z "$(docker image ls -q "$repo_name")" ]; then
+    pass "row 10: stop --purge removed the target images"
+  else
+    fail "row 10: target images remain after --purge"
+  fi
+  engine_teardown "$t" "$proj"
+}
+
+# Feature 055: capabilities in the target image against a real engine (quickstart table,
+# scenarios a-j). Needs the release image built WITHOUT
+# capability flags (`scripts/autonomous build --release`): scenario a checks absence on it.
+# Scenario b downloads three browsers (network access, a few hundred MB). Not part of `all`.
+# Feature 059: [run] defaults in the target file against a real container. Needs the release
+# image (scripts/autonomous build --release). No network beyond the image build. Not part of `all`.
+run_defaults() {
+  echo "== Run defaults in the target file (feature 059) =="
+  AUTONOMOUS_SECRET_KEY_BASE="${AUTONOMOUS_SECRET_KEY_BASE:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+  export AUTONOMOUS_SECRET_KEY_BASE
+  XDG_CONFIG_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME
+  printf '%s\n' "$XDG_CONFIG_HOME" >>"$smoke_list"
+
+  t="$(make_target run-defaults)"
+  t="$(cd "$t" && pwd -P)"
+  cat >"$t/.autonomous.toml" <<'TOML'
+version = 1
+
+[run]
+plan_stack = ["Python 3 (standard library only)"]
+
+[run.models]
+implement = "sonnet"
+
+[run.analyze]
+auto_remediation_threshold = "critical"
+TOML
+  git -C "$t" add -A
+  git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "run defaults"
+
+  # Row 1: valid [run] starts; file values apply inside the container.
+  port="$(free_port)"
+  out="$(scripts/autonomous release --target "$t" --port "$port" 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" != 0 ]; then
+    fail "row 1: start (exit $rc): $(printf '%s' "$out" | tail -n 4)"
+    purge_target "$t"
+    return
+  fi
+  applied="$(rpc_val '{Autonomous.Config.plan_stack(), Autonomous.Config.model_for(:implement)}')"
+  if [ "$applied" = '{["Python 3 (standard library only)"], "sonnet"}' ]; then
+    pass "row 1: plan_stack and implement model come from the file"
+  else
+    fail "row 1: applied values were: $applied"
+  fi
+
+  # Row 2: the snapshot is captured at boot and absent from the OS env (no session inherits it).
+  os_env="$(rpc_val 'System.get_env("AUTONOMOUS_RUN_DEFAULTS")')"
+  captured="$(rpc_val 'Application.get_env(:autonomous, :run_defaults) != nil')"
+  if [ "$os_env" = nil ] && [ "$captured" = true ]; then
+    pass "row 2: AUTONOMOUS_RUN_DEFAULTS captured and removed from the OS env"
+  else
+    fail "row 2: os_env=$os_env captured=$captured"
+  fi
+
+  # Row 3: Configuration labels the declared settings `file`, the rest `default`.
+  page="$(curl -fsS "http://127.0.0.1:$port/config" 2>/dev/null || true)"
+  n_file="$(printf '%s' "$page" | grep -o 'data-source="file"' | wc -l | tr -d ' ')"
+  if [ "$n_file" = 3 ]; then
+    pass "row 3: Configuration shows three settings sourced from the file"
+  else
+    fail "row 3: expected 3 data-source=\"file\" labels, saw $n_file"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # Row 4: an invalid value refuses the start (exit 2) and creates nothing.
+  printf 'version = 1\n[run.analyze]\nauto_remediation_threshold = "nope"\n' >"$t/.autonomous.toml"
+  git -C "$t" add -A
+  git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "invalid run defaults"
+  before="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  after="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  if [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'run.analyze.auto_remediation_threshold' \
+    && printf '%s' "$out" | grep -q 'nothing was started; fix .autonomous.toml and retry' && [ "$before" = "$after" ]; then
+    pass "row 4: invalid [run] exited 2, named the key, created nothing"
+  else
+    fail "row 4: exit $rc, before=$before after=$after"
+  fi
+  purge_target "$t"
+}
+
+# Feature 066: harness routing against a real container. Needs the release image (scripts/autonomous
+# build --release). No agent session is started. Not part of `all`.
+harness_routing() {
+  echo "== Harness routing (feature 066) =="
+  AUTONOMOUS_SECRET_KEY_BASE="${AUTONOMOUS_SECRET_KEY_BASE:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+  export AUTONOMOUS_SECRET_KEY_BASE
+  XDG_CONFIG_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME
+  printf '%s\n' "$XDG_CONFIG_HOME" >>"$smoke_list"
+
+  t="$(make_target harness-routing)"
+  t="$(cd "$t" && pwd -P)"
+  cat >"$t/.autonomous.toml" <<'TOML'
+version = 1
+
+[run.harness]
+default = "claude"
+implement = "claude"
+TOML
+  git -C "$t" add -A
+  git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "harness routes"
+
+  # Row 1: the catalog loads and the file's route is captured at boot.
+  port="$(free_port)"
+  out="$(scripts/autonomous release --target "$t" --port "$port" 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" != 0 ]; then
+    fail "row 1: start (exit $rc): $(printf '%s' "$out" | tail -n 4)"
+    purge_target "$t"
+    return
+  fi
+  applied="$(rpc_val 'inspect({Autonomous.HarnessCatalog.names(), Autonomous.Config.harness_default(), Autonomous.HarnessRoute.resolve(:implement, %{harness_routes: Autonomous.Config.harness_routes()})}, width: :infinity)')"
+  if [ "$applied" = '"{[\"claude\"], \"claude\", \"claude\"}"' ]; then
+    pass "row 1: catalog lists claude and the file route is applied"
+  else
+    fail "row 1: catalog/route values were: $applied"
+  fi
+
+  # Row 2: a harness with no usable credential refuses with the variable names, never a value.
+  refusal="$(rpc_val 'inspect(Autonomous.HarnessReadiness.check("claude", env: %{}, home: "/nonexistent", enforce?: true, status: fn _ -> {:ok, %{installed: true, compatible: true}} end), width: :infinity)')"
+  if printf '%s' "$refusal" | grep -q 'harness_credentials_missing' \
+    && printf '%s' "$refusal" | grep -q 'CLAUDE_CODE_OAUTH_TOKEN' \
+    && ! printf '%s' "$refusal" | grep -q 'sk-ant-'; then
+    pass "row 2: readiness refusal names the credential variables and no value"
+  else
+    fail "row 2: refusal was: $refusal"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # Row 3: an unknown harness refuses the start (exit 2) and creates nothing.
+  printf 'version = 1\n[run.harness]\nimplement = "nope"\n' >"$t/.autonomous.toml"
+  git -C "$t" add -A
+  git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "unknown harness"
+  before="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  after="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  if [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'run.harness.implement' \
+    && printf '%s' "$out" | grep -q 'nothing was started; fix .autonomous.toml and retry' && [ "$before" = "$after" ]; then
+    pass "row 3: unknown harness exited 2, named the key, created nothing"
+  else
+    fail "row 3: exit $rc, before=$before after=$after"
+  fi
+  purge_target "$t"
+}
+
+capabilities() {
+  echo "== Capabilities in the target image (feature 055) =="
+  AUTONOMOUS_SECRET_KEY_BASE="${AUTONOMOUS_SECRET_KEY_BASE:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+  export AUTONOMOUS_SECRET_KEY_BASE
+  XDG_CONFIG_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME
+  printf '%s\n' "$XDG_CONFIG_HOME" >>"$smoke_list"
+
+  # Since 064 the base never carries a capability; this asserts it, so scenario a's variables can
+  # only come from the target layers.
+  for base_ref in autonomous-dev:local autonomous-release:local; do
+    baked="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$base_ref" 2>/dev/null \
+      | grep -E '^(PLAYWRIGHT_|ANDROID_|NODE_PATH=)' | cut -d= -f1 | tr '\n' ' ')"
+    if [ -n "$baked" ]; then
+      fail "precondition: $base_ref was built with capability flags (carries: $baked); rebuild it with scripts/autonomous build --release (feature 064: the base carries no capability)"
+      return 0
+    fi
+  done
+
+  t="$(make_target capabilities)"
+  t="$(cd "$t" && pwd -P)"
+  seg="$(basename "$(instance_dir_of "$t")")"
+  repo_name="autonomous-target-$seg"
+  commit_target() {
+    git -C "$t" add -A
+    git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "$1"
+  }
+  write_caps() { # write_caps <[image.capabilities] lines>
+    printf 'version = 1\n\n[image.capabilities]\n%s\n' "$1" >"$t/.autonomous.toml"
+    commit_target "capabilities: $1"
+  }
+  target_image_ref() { docker image ls --format '{{.Repository}}:{{.Tag}}' "$repo_name" | head -n1; }
+  in_target_image() { # in_target_image <command>
+    docker run --rm --user "$(id -u):$(id -g)" --entrypoint sh "$(target_image_ref)" -c "$1"
+  }
+
+  # a: no capability -> no recipe variable and no browser directory from the target layers.
+  commit_target "start from the committed minimal file"
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" = 0 ] && [ -n "$(target_image_ref)" ] \
+    && [ -z "$(in_target_image 'env | grep -E "PLAYWRIGHT|ANDROID|NODE_PATH" || true')" ] \
+    && in_target_image 'test ! -e /opt/ms-playwright'; then
+    pass "a: no capability -> no PLAYWRIGHT/ANDROID/NODE_PATH variable, no /opt/ms-playwright"
+  else
+    fail "a: exit $rc: $(printf '%s' "$out" | tail -n 3)"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # b: web = { playwright = "1.49.1" } -> three browsers launch, version is 1.49.1.
+  write_caps 'web = { playwright = "1.49.1" }'
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  launched="$(in_target_image 'cd /tmp && node -e "
+    const p = require(\"playwright\");
+    (async () => { for (const n of [\"chromium\", \"firefox\", \"webkit\"]) {
+      const b = await p[n].launch(); await b.close(); console.log(n); } })()
+  " 2>&1' | tr '\n' ' ')"
+  version="$(in_target_image 'playwright --version' 2>/dev/null | tr -d '\r')"
+  if [ "$rc" = 0 ] && [ "$launched" = "chromium firefox webkit " ] && printf '%s' "$version" | grep -q '1.49.1' \
+    && printf '%s' "$out" | grep -q 'step     capability: web (playwright 1.49.1)'; then
+    pass "b: web = 1.49.1 -> chromium, firefox and webkit launch; playwright --version 1.49.1"
+  else
+    fail "b: exit $rc, launched='$launched', version='$version'"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # c: invalid declarations -> exit 2, both violations named, nothing started.
+  write_caps 'web = { playwright = "^1.49" }
+gpu = true'
+  before="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  out="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  after="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  if [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'image.capabilities.web.playwright: must be an exact version' \
+    && printf '%s' "$out" | grep -q 'image.capabilities.gpu: unknown key' && [ "$before" = "$after" ]; then
+    pass "c: invalid declarations exit 2, name both keys, create nothing"
+  else
+    fail "c: exit $rc, before=$before after=$after"
+  fi
+
+  # d: docker = true, no flag -> sidecar ready, a container runs inside the session; with
+  # the local engine image removed first the start builds it (FR-014a).
+  write_caps 'docker = true'
+  docker image rm autonomous-engine:local >/dev/null 2>&1 || true
+  out="$(scripts/autonomous console --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  ran="$(docker compose -p "autonomous-$seg" exec -T console docker run --rm hello-world 2>&1 | grep -c 'Hello from Docker' || true)"
+  if [ "$rc" = 0 ] && [ "$ran" -ge 1 ] \
+    && printf '%s' "$out" | grep -q 'image    autonomous-engine:local building'; then
+    pass "d: docker = true -> engine image built, sidecar ready, hello-world runs"
+  else
+    fail "d: exit $rc, hello-world matches=$ran: $(printf '%s' "$out" | tail -n 3)"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # e: docker = false -> no engine container.
+  write_caps 'docker = false'
+  out="$(scripts/autonomous console --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  engines="$(docker ps -q --filter "label=com.docker.compose.project=autonomous-$seg" \
+    --filter label=com.docker.compose.service=engine | wc -l | tr -d ' ')"
+  if [ "$rc" = 0 ] && [ "$engines" = 0 ]; then
+    pass "e: docker = false -> no engine container"
+  else
+    fail "e: exit $rc, engine containers=$engines"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # f: docker = true plus --docker -> retired refusal (exit 2) naming the key, nothing created.
+  write_caps 'docker = true'
+  before="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  out="$(scripts/autonomous console --target "$t" --port "$(free_port)" --docker 2>&1)" && rc=0 || rc=$?
+  after="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  if [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'retired option(s) --docker: declare image.capabilities.docker' \
+    && [ "$before" = "$after" ]; then
+    pass "f: docker = true plus --docker -> exit 2 naming image.capabilities.docker, nothing created"
+  else
+    fail "f: exit $rc, before=$before after=$after: $(printf '%s' "$out" | tail -n 2)"
+  fi
+
+  # g: --viewer without desktop = true -> exit 2, nothing new exists.
+  write_caps 'docker = false'
+  count_state() {
+    printf '%s|%s|%s|%s' "$(docker ps -aq | wc -l | tr -d ' ')" "$(docker network ls -q | wc -l | tr -d ' ')" \
+      "$(docker volume ls -q | wc -l | tr -d ' ')" "$(docker image ls -q "$repo_name" | wc -l | tr -d ' ')"
+  }
+  before="$(count_state)"
+  out="$(scripts/autonomous console --target "$t" --port "$(free_port)" --viewer 2>&1)" && rc=0 || rc=$?
+  after="$(count_state)"
+  if [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'image.capabilities.desktop' && [ "$before" = "$after" ]; then
+    pass "g: --viewer without desktop = true -> exit 2, nothing created"
+  else
+    fail "g: exit $rc, before=$before after=$after"
+  fi
+
+  # h: desktop = true with --viewer -> the noVNC URL answers.
+  write_caps 'desktop = true'
+  out="$(scripts/autonomous console --target "$t" --port "$(free_port)" --viewer 2>&1)" && rc=0 || rc=$?
+  viewer_url="$(scripts/autonomous viewer --target "$t" 2>/dev/null | grep -o 'http[^ ]*' | head -n1)"
+  if [ "$rc" = 0 ] && [ -n "$viewer_url" ] && curl -fsS -o /dev/null --max-time 10 "$viewer_url"; then
+    pass "h: desktop = true -> viewer URL $viewer_url answers"
+  else
+    fail "h: exit $rc, viewer='$viewer_url'"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+
+  # i: android = true -> /dev/kvm in the container on a KVM host; absent with android off.
+  if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    write_caps 'android = true'
+    out="$(scripts/autonomous console --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+    with_kvm="$(docker compose -p "autonomous-$seg" exec -T console sh -c 'test -c /dev/kvm && echo yes' 2>/dev/null || true)"
+    scripts/autonomous stop --target "$t" >/dev/null 2>&1
+    write_caps 'android = false'
+    scripts/autonomous console --target "$t" --port "$(free_port)" >/dev/null 2>&1 || true
+    without_kvm="$(docker compose -p "autonomous-$seg" exec -T console sh -c 'test -c /dev/kvm && echo yes' 2>/dev/null || true)"
+    if [ "$rc" = 0 ] && [ "$with_kvm" = yes ] && [ -z "$without_kvm" ]; then
+      pass "i: android = true -> /dev/kvm present; android = false -> absent"
+    else
+      fail "i: exit $rc, with='$with_kvm' without='$without_kvm'"
+    fi
+    scripts/autonomous stop --target "$t" >/dev/null 2>&1
+  else
+    echo "SKIP i: this host has no usable /dev/kvm (not run, not passed)"
+  fi
+
+  # j: a recipe edit rebuilds only a target that uses the recipe (changed: capabilities / reused).
+  write_caps 'web = { playwright = "1.49.1" }'
+  scripts/autonomous release --target "$t" --port "$(free_port)" >/dev/null 2>&1 || true
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+  web_sh=scripts/capabilities/web.sh
+  android_sh=scripts/capabilities/android.sh
+  smoke_tmp_web="$(mktemp)" && cp "$web_sh" "$smoke_tmp_web"
+  smoke_tmp_android="$(mktemp)" && cp "$android_sh" "$smoke_tmp_android"
+  restore_recipes() {
+    cp "$smoke_tmp_web" "$web_sh"
+    cp "$smoke_tmp_android" "$android_sh"
+    rm -f "$smoke_tmp_web" "$smoke_tmp_android"
+  }
+  trap 'restore_recipes; exit 130' EXIT INT TERM
+  printf '# smoke edit\n' >>"$web_sh"
+  out_web="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc_web=0 || rc_web=$?
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+  printf '# smoke edit\n' >>"$android_sh"
+  out_android="$(scripts/autonomous release --target "$t" --port "$(free_port)" 2>&1)" && rc_android=0 || rc_android=$?
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+  restore_recipes
+  trap - EXIT INT TERM
+  if [ "$rc_web" = 0 ] && printf '%s' "$out_web" | grep -q 'building (changed: capabilities)' \
+    && [ "$rc_android" = 0 ] && printf '%s' "$out_android" | grep -q 'image .*reused'; then
+    pass "j: web.sh edit -> building (changed: capabilities); android.sh edit with web only -> reused"
+  else
+    fail "j: web rc=$rc_web android rc=$rc_android: $(printf '%s' "$out_web$out_android" | grep 'image ' | tail -n 3)"
+  fi
+
+  scripts/autonomous stop --target "$t" --purge >/dev/null 2>&1
+  purge_target "$t"
+}
+
+registries() {
+  echo "== Private registries (feature 060) =="
+  AUTONOMOUS_SECRET_KEY_BASE="${AUTONOMOUS_SECRET_KEY_BASE:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+  export AUTONOMOUS_SECRET_KEY_BASE
+  XDG_CONFIG_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME
+  printf '%s\n' "$XDG_CONFIG_HOME" >>"$smoke_list"
+
+  token="smoke-token-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+  export AUTONOMOUS_REGISTRY_TOKEN_SMOKE="$token"
+  gw="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null)"
+  [ -n "$gw" ] || { skip "no docker bridge gateway"; return; }
+  rport="$(free_port)"
+  www="$(mktemp -d)"
+  printf '%s\n' "$www" >>"$smoke_list"
+  printf 'pkg-content\n' >"$www/pkg"
+  # Throwaway registry: serves ./pkg only with `Authorization: Bearer $token`.
+  TOKEN="$token" python3 - "$www" "$rport" <<'PY' &
+import http.server, os, sys
+os.chdir(sys.argv[1])
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Authorization") != "Bearer " + os.environ["TOKEN"]:
+            self.send_response(401); self.end_headers(); return
+        super().do_GET()
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("0.0.0.0", int(sys.argv[2])), H).serve_forever()
+PY
+  rpid=$!
+  sleep 1
+  trap 'kill "$rpid" 2>/dev/null; cleanup' EXIT
+
+  t="$(make_target registries)"
+  t="$(cd "$t" && pwd -P)"
+  seg="$(basename "$(instance_dir_of "$t")")"
+  repo_name="autonomous-target-$seg"
+  write_target() { # write_target <manager run line>
+    cat >"$t/.autonomous.toml" <<TOML
+version = 1
+
+[[registry]]
+name = "smoke"
+ecosystem = "npm"
+url = "http://$gw:$rport/"
+
+[[image.manager]]
+name = "fixture"
+install = ["mkdir -p /opt/toolchain/fixture"]
+run = [$1]
+TOML
+    git -C "$t" add -A
+    git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "registry fixture"
+  }
+  ensure() { python3 scripts/target_image.py ensure --repo "$t" --segment "$seg" --base "$IMAGE" --state-root "$HOME/.autonomous" 2>&1; }
+
+  # Row 1: refusal before anything exists (exit 85, no value printed).
+  before="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  write_target '"true"'
+  out="$(env -u AUTONOMOUS_REGISTRY_TOKEN_SMOKE scripts/autonomous console --target "$t" --port "$(free_port)" 2>&1)" && rc=0 || rc=$?
+  after="$(docker ps -aq | wc -l | tr -d ' ')|$(docker network ls -q | wc -l | tr -d ' ')|$(docker volume ls -q | wc -l | tr -d ' ')"
+  if [ "$rc" = 85 ] && printf '%s' "$out" | grep -q 'AUTONOMOUS_REGISTRY_TOKEN_SMOKE is not set' && [ "$before" = "$after" ]; then
+    pass "row 1: unset token refuses with exit 85 and creates nothing"
+  else
+    fail "row 1: exit $rc, resources $before -> $after"
+  fi
+
+  # Row 2: success build; masked log; zero layer hits.
+  write_target '"curl -fsS -H \"Authorization: Bearer $AUTONOMOUS_REGISTRY_TOKEN_SMOKE\" http://'"$gw:$rport"'/pkg -o /opt/toolchain/fixture/pkg && echo \"$AUTONOMOUS_REGISTRY_TOKEN_SMOKE\""'
+  out="$(ensure)" && rc=0 || rc=$?
+  tag="$(printf '%s' "$out" | tail -n1)"
+  log="$HOME/.autonomous/target-images/$seg/build.log"
+  hits="$(docker save "$tag" 2>/dev/null | grep -c -a "$token" || true)"
+  if [ "$rc" = 0 ] && ! grep -q "$token" "$log" && grep -q '\[masked:AUTONOMOUS_REGISTRY_TOKEN_SMOKE\]' "$log" \
+    && ! printf '%s' "$out" | grep -q "$token" && [ "$hits" = 0 ]; then
+    pass "row 2: build succeeded; log masked; 0 layer hits"
+  else
+    fail "row 2: exit $rc, layer hits $hits"
+  fi
+
+  # Row 3: a step that leaks the token into the image -> exit 84, image absent.
+  write_target '"printf \"//x/:_authToken=%s\\n\" \"$AUTONOMOUS_REGISTRY_TOKEN_SMOKE\" > /root/.npmrc"'
+  images_before="$(docker image ls -q "$repo_name" | sort | tr '\n' ' ')"
+  out="$(ensure)" && rc=0 || rc=$?
+  if [ "$rc" = 84 ] && printf '%s' "$out" | grep -q 'registry token check' && ! printf '%s' "$out" | grep -q "$token" \
+    && [ "$(docker image ls -q "$repo_name" | sort | tr '\n' ' ')" = "$images_before" ]; then
+    pass "row 3: layer leak refused with exit 84; image removed; no value printed"
+  else
+    fail "row 3: exit $rc"
+  fi
+
+  # Row 4: failing step that echoed the token -> masked tail and log.
+  write_target '"echo \"$AUTONOMOUS_REGISTRY_TOKEN_SMOKE\"; false"'
+  out="$(ensure)" && rc=0 || rc=$?
+  if [ "$rc" = 84 ] && ! printf '%s' "$out" | grep -q "$token" && ! grep -q "$token" "$log"; then
+    pass "row 4: failing build masked in tail and log"
+  else
+    fail "row 4: exit $rc"
+  fi
+
+  # Row 5: running instance: sessions get the token, sidecar does not, records stay masked.
+  write_target '"true"'
+  printf '\n[image.capabilities]\ndocker = true\n' >>"$t/.autonomous.toml"
+  git -C "$t" add -A
+  git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "enable docker"
+  port="$(free_port)"
+  out="$(scripts/autonomous release --target "$t" --port "$port" 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" != 0 ]; then
+    fail "row 5: start (exit $rc): $(printf '%s' "$out" | tail -n 4)"
+  else
+    has="$(rpc_val 'System.get_env("AUTONOMOUS_REGISTRY_TOKEN_SMOKE") != nil')"
+    declared="$(rpc_val 'Autonomous.DeclaredEnvironment.current() |> elem(1) |> Map.get(:registries) |> length()')"
+    page="$(curl -fsS "http://127.0.0.1:$port/config" 2>/dev/null || true)"
+    if [ "$has" = true ] && [ "$declared" = 1 ] && ! printf '%s' "$page" | grep -q "$token" \
+      && printf '%s' "$page" | grep -q 'data-declared-env-registry="smoke"'; then
+      pass "row 5: session env has the token; Configuration lists the registry without it"
+    else
+      fail "row 5: env=$has declared=$declared"
+    fi
+    leaked="$(docker ps -q --filter "label=com.docker.compose.service=engine" | while read -r c; do docker inspect "$c" --format '{{json .Config.Env}}'; done | grep -c REGISTRY_TOKEN || true)"
+    [ "$leaked" = 0 ] && pass "row 5: sidecar env has no registry token" || fail "row 5: sidecar env leaks"
+  fi
+  scripts/autonomous stop --target "$t" >/dev/null 2>&1
+  purge_target "$t"
+  kill "$rpid" 2>/dev/null
+}
+
+init_pr() {
+  echo "== init opens a pull request (feature 062) =="
+  repo="${AUTONOMOUS_INIT_PR_SMOKE_REPO:-}"
+  if [ -z "$repo" ] || [ "${SMOKE_AGENT:-0}" != 1 ]; then
+    skip "init-pr needs a disposable GitHub repo (AUTONOMOUS_INIT_PR_SMOKE_REPO=<owner/repo>) and SMOKE_AGENT=1"
+    return
+  fi
+  AUTONOMOUS_SECRET_KEY_BASE="${AUTONOMOUS_SECRET_KEY_BASE:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+  export AUTONOMOUS_SECRET_KEY_BASE
+  # Keep the host gh login visible: the wrapper resolves it from GH_CONFIG_DIR or XDG_CONFIG_HOME.
+  GH_CONFIG_DIR="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}"
+  export GH_CONFIG_DIR
+  XDG_CONFIG_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME
+  printf '%s\n' "$XDG_CONFIG_HOME" >>"$smoke_list"
+  work="$(mktemp -d)"
+  printf '%s\n' "$work" >>"$smoke_list"
+  t="$work/init-pr-target"
+  git clone -q "git@github.com:$repo.git" "$t" || { fail "clone $repo"; return; }
+  t="$(cd "$t" && pwd -P)"
+  main_before="$(git -C "$t" rev-parse main)"
+  head_before="$(git -C "$t" symbolic-ref HEAD)"
+
+  out="$(scripts/autonomous init --target "$t" ${SMOKE_LOGIN:-} 2>&1)" && rc=0 || rc=$?
+  [ "$rc" = 0 ] && pass "run 1 exits 0" || { fail "run 1 exit $rc: $(printf '%s' "$out" | tail -n 6)"; purge_target "$t"; return; }
+  url="$(printf '%s' "$out" | grep -oE 'https://github.com/[^ ]+/pull/[0-9]+' | head -n1)"
+  [ -n "$url" ] && pass "pull request printed ($url)" || { fail "no pull request URL"; purge_target "$t"; return; }
+  files="$(gh pr view "$url" --json files --jq '.files[].path')"
+  [ "$files" = ".autonomous.toml" ] && pass "only .autonomous.toml changed" || fail "files: $files"
+  body="$(gh pr view "$url" --json body --jq .body)"
+  # `Proof` always; `Managers` only when the file declares one (an undeclared section is omitted).
+  file="$(git -C "$t" show autonomous-init:.autonomous.toml 2>/dev/null)"
+  if printf '%s' "$file" | grep -q '^\[\[image.manager\]\]'; then
+    printf '%s' "$body" | grep -q 'Managers' && printf '%s' "$body" | grep -q 'Proof' \
+      && pass "body has Managers and Proof" || fail "body lacks Managers or Proof"
+  else
+    printf '%s' "$body" | grep -q 'Proof' && ! printf '%s' "$body" | grep -q 'Managers' \
+      && pass "body has Proof and no Managers section (the file declares no manager)" \
+      || fail "body lacks Proof or invents a Managers section"
+  fi
+
+  printf '%s' "$out" | grep -qE '^autonomous: cost +\$[0-9.]+ \((reported|estimate)\)' \
+    && pass "cost line printed" || fail "no cost line"
+
+  seg="$(AUTONOMOUS_REPO="$t" AUTONOMOUS_ROOT="$HOME/.autonomous" \
+    mise exec -- mix autonomous.instance --repo "$t" --root "$HOME/.autonomous" --format segment 2>/dev/null | tail -n1)"
+  tag="$(docker images --format '{{.Repository}}:{{.Tag}}' "autonomous-target-$seg" | head -n1)"
+  [ -n "$tag" ] && pass "target image exists ($tag)" || fail "no target image for $seg"
+
+  [ "$(git -C "$t" rev-parse main)" = "$main_before" ] && [ "$(git -C "$t" symbolic-ref HEAD)" = "$head_before" ] \
+    && [ -z "$(git -C "$t" status --porcelain)" ] \
+    && pass "operator checkout and main unchanged" || fail "checkout changed"
+
+  mn="$HOME/.autonomous/instances/$seg/mnesia"
+  if [ -d "$mn" ] && ls "$mn" 2>/dev/null | grep -q .; then
+    fail "instance mnesia dir exists: $mn"
+  else
+    pass "no run record (no store opened)"
+  fi
+
+  # Printed conversations exist, 0600, with a ## section per table in the last message. The
+  # conversation file is JSONL: a `##` heading sits after an escaped newline in a text body.
+  convs="$(printf '%s\n' "$out" | sed -n 's/^autonomous:   //p')"
+  [ -n "$convs" ] && ok=1 || ok=0
+  for c in $convs; do
+    [ -f "$c" ] && [ "$(stat -c %a "$c")" = 600 ] || ok=0
+  done
+  [ "$ok" = 1 ] && grep -qF '\n## ' $convs \
+    && pass "conversations exist, mode 0600, with ## sections" || fail "conversations: $convs"
+
+  out2="$(scripts/autonomous init --target "$t" ${SMOKE_LOGIN:-} 2>&1)" && rc=0 || rc=$?
+  [ "$rc" = 92 ] && printf '%s' "$out2" | grep -qF "$url" \
+    && pass "run 2 exits 92 naming the same URL" || fail "run 2 exit $rc"
+
+  gh pr close "$url" >/dev/null 2>&1
+  git -C "$t" branch -D autonomous-init >/dev/null 2>&1
+  out3="$(scripts/autonomous init --target "$t" ${SMOKE_LOGIN:-} 2>&1)" && rc=0 || rc=$?
+  [ "$rc" = 87 ] && printf '%s' "$out3" | grep -q 'origin/autonomous-init' \
+    && pass "run 3 exits 87 naming origin/autonomous-init" || fail "run 3 exit $rc"
+
+  git -C "$t" push -q origin --delete autonomous-init >/dev/null 2>&1
+  purge_target "$t"
+}
+
+init() {
+  echo "== init refuses a remote that is not on GitHub (features 061, 062) =="
+  # Since 062 `init` opens a pull request, so it needs a GitHub remote. A fixture whose `origin` is
+  # a local bare repository is refused at the pull request lookup with exit 88 (FR-013), before
+  # any worktree, branch, session or image exists. No agent session runs, so this costs nothing;
+  # the full flow (agent, commit, pull request) is `init-pr`.
+  AUTONOMOUS_SECRET_KEY_BASE="${AUTONOMOUS_SECRET_KEY_BASE:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
+  export AUTONOMOUS_SECRET_KEY_BASE
+  # Keep the host gh login visible (a missing login is exit 90, a different refusal).
+  GH_CONFIG_DIR="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}"
+  export GH_CONFIG_DIR
+  XDG_CONFIG_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME
+  printf '%s\n' "$XDG_CONFIG_HOME" >>"$smoke_list"
+
+  work="$(mktemp -d)"
+  printf '%s\n' "$work" >>"$smoke_list"
+  t="$work/init-target"
+  cp -r test/fixtures/init_target "$t"
+  git -C "$t" init -q -b main
+  # The remote must be reachable from the container, which mounts the target (and so its .git).
+  remote="$t/.git/smoke-remote.git"
+  git init -q --bare -b main "$remote"
+  git -C "$t" add -A
+  git -C "$t" -c user.name=smoke -c user.email=smoke@example.com commit -q -m "fixture"
+  git -C "$t" remote add origin "$remote"
+  git -C "$t" push -q origin main
+  t="$(cd "$t" && pwd -P)"
+  main_before="$(git -C "$t" rev-parse main)"
+  head_before="$(git -C "$t" symbolic-ref HEAD)"
+
+  out="$(scripts/autonomous init --target "$t" ${SMOKE_LOGIN:-} 2>&1)" && rc=0 || rc=$?
+  [ "$rc" = 88 ] && printf '%s' "$out" | grep -q 'origin' \
+    && pass "init exits 88 naming the remote" || fail "init exit $rc: $(printf '%s' "$out" | tail -n 3)"
+
+  [ -z "$(git -C "$t" branch --list autonomous-init)" ] && [ "$(git -C "$t" worktree list | wc -l)" = 1 ] \
+    && pass "no branch and no worktree were created" || fail "init left a branch or worktree"
+  [ "$(git -C "$t" rev-parse main)" = "$main_before" ] && [ "$(git -C "$t" symbolic-ref HEAD)" = "$head_before" ] \
+    && [ -z "$(git -C "$t" status --porcelain)" ] \
+    && pass "operator checkout and main unchanged" || fail "checkout changed"
+  printf '%s' "$out" | grep -q '^autonomous: conversations' \
+    && fail "a session ran" || pass "no session ran (no conversations line)"
+
+  seg="$(AUTONOMOUS_REPO="$t" AUTONOMOUS_ROOT="$HOME/.autonomous" \
+    mise exec -- mix autonomous.instance --repo "$t" --root "$HOME/.autonomous" --format segment 2>/dev/null | tail -n1)"
+  if [ -n "$(docker images --format '{{.Repository}}' "autonomous-target-$seg" 2>/dev/null)" ]; then
+    fail "a target image exists for $seg"
+  else
+    pass "no target image was built"
+  fi
+  mn="$HOME/.autonomous/instances/$seg/mnesia"
+  if [ -d "$mn" ] && ls "$mn" 2>/dev/null | grep -q .; then
+    fail "instance mnesia dir exists: $mn"
+  else
+    pass "no run record (no store opened)"
+  fi
+  purge_target "$t"
+}
+
+# Feature 064 (quickstart section 2, SC-001): every retired flag and the Playwright variable are
+# refused by the real wrapper with exit 2 and the right file key; nothing is created. No target
+# image or running instance is needed (the refusal precedes every docker call).
+retired_flags() {
+  echo "== Retired build flags (feature 064) =="
+  rf_t="$(make_target retired-flags)"
+  rf_state() {
+    { docker ps -aq; docker images -q; docker network ls -q; docker volume ls -q; } | sort | tr '\n' ' '
+  }
+  rf_before="$(rf_state)"
+  rf_case() { # rf_case <expected message fragment> <wrapper args...>
+    rf_want="$1"; shift
+    rf_out="$(scripts/autonomous "$@" 2>&1)" && rf_rc=0 || rf_rc=$?
+    if [ "$rf_rc" = 2 ] && printf '%s' "$rf_out" | grep -qF -- "$rf_want"; then
+      pass "$* -> exit 2, names $rf_want"
+    else
+      fail "$* -> exit $rf_rc: $(printf '%s' "$rf_out" | head -n 1)"
+    fi
+  }
+  rf_case 'image.capabilities.web' build --web
+  rf_case 'image.capabilities.desktop' build --desktop
+  rf_case 'image.capabilities.android' build --android
+  rf_case 'image.capabilities.docker' build --docker
+  rf_case 'image.apt' build --apt libpq-dev
+  rf_case 'image.apt' build --apt=libpq-dev
+  rf_case 'image.capabilities.docker' shell --target "$rf_t" --docker
+  rf_case 'image.capabilities.docker' console --target "$rf_t" --docker
+  rf_case 'image.capabilities.docker' release --target "$rf_t" --docker
+  rf_case 'image.capabilities.android' release --target "$rf_t" --published edge --android
+  rf_case 'image.apt' release --target "$rf_t" --published edge --apt x
+  rf_case 'image.capabilities.web, image.apt, image.capabilities.docker' build --web --apt x --docker
+  rf_out="$(PLAYWRIGHT_VERSION=1.49.1 scripts/autonomous build 2>&1)" && rf_rc=0 || rf_rc=$?
+  if [ "$rf_rc" = 2 ] && printf '%s' "$rf_out" | grep -qF 'image.capabilities.web = { playwright = "X.Y.Z" }'; then
+    pass "PLAYWRIGHT_VERSION=... build -> exit 2, names image.capabilities.web"
+  else
+    fail "PLAYWRIGHT_VERSION build -> exit $rf_rc: $(printf '%s' "$rf_out" | head -n 1)"
+  fi
+  rf_out="$(scripts/autonomous stop --target "$rf_t" --web 2>&1)" && rf_rc=0 || rf_rc=$?
+  if [ "$rf_rc" = 2 ] && printf '%s' "$rf_out" | grep -qF "unknown option '--web'"; then
+    pass "stop --web -> unknown option, exit 2"
+  else
+    fail "stop --web -> exit $rf_rc: $(printf '%s' "$rf_out" | head -n 1)"
+  fi
+  rf_after="$(rf_state)"
+  if [ "$rf_before" = "$rf_after" ]; then
+    pass "no container, image, network or volume was created or removed"
+  else
+    fail "docker state changed during the refusals"
+  fi
+}
+
 section="${1:-all}"
+published_ref="${2:-${SMOKE_PUBLISHED:-}}"
+published_args=""
+[ -z "$published_ref" ] || published_args="--published $published_ref"
 case "$section" in
   us1) us1 ;;
   us2) us2 ;;
@@ -1177,11 +2315,22 @@ case "$section" in
   secrets) secrets ;;
   trust) trust ;;
   sysdeps) sysdeps ;;
+  acp-adapter) acp_adapter ;;
   conversation) conversation ;;
   volumes) volumes ;;
   engine) engine ;;
-  all) us1; us2; us3; us4; us5; us6; secrets; trust; sysdeps; conversation; volumes; engine ;;
-  *) echo "usage: scripts/container-smoke.sh [us1|us2|us3|us4|us5|us6|secrets|trust|sysdeps|conversation|volumes|engine]" >&2; exit 2 ;;
+  publish-auth) publish_auth ;;
+  published-identity) published_identity ;;
+  target-image) target_image ;;
+  capabilities) capabilities ;;
+  retired-flags) retired_flags ;;
+  run-defaults) run_defaults ;;
+  harness-routing) harness_routing ;;
+  registries) registries ;;
+  init) init ;;
+  init-pr) init_pr ;;
+  all) us1; us2; us3; us4; us5; us6; secrets; trust; sysdeps; conversation; volumes; engine; publish_auth; retired_flags ;;
+  *) echo "usage: scripts/container-smoke.sh [us1|us2|us3|us4|us5|us6|secrets|trust|sysdeps|acp-adapter|conversation|volumes|engine|publish-auth|published-identity|target-image|capabilities|retired-flags|run-defaults|harness-routing|registries|init|init-pr] [<published ref>]" >&2; exit 2 ;;
 esac
 
 echo

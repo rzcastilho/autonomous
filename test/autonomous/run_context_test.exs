@@ -257,6 +257,74 @@ defmodule Autonomous.RunContextTest do
     end
   end
 
+  describe "merge_detailed/2 (059)" do
+    test "reports the keys taken from the record, separate from fell_back" do
+      recorded = %RunContext{auto_remediation_threshold: "high", clarify_max_rounds: 3}
+
+      {merged, fell_back, taken} =
+        RunContext.merge_detailed([clarify_max_rounds: 1], recorded)
+
+      assert taken == [:auto_remediation_threshold]
+      refute :clarify_max_rounds in taken
+      refute :clarify_max_rounds in fell_back
+      refute :auto_remediation_threshold in fell_back
+      assert Keyword.get(merged, :auto_remediation_threshold) == "high"
+      assert Keyword.get(merged, :clarify_max_rounds) == 1
+      # eleven recorded keys + the two harness keys (066), minus the two the record supplied
+      assert length(fell_back) == 11
+      assert :harness_routes in fell_back
+    end
+
+    test "merge/2 stays the first two elements of merge_detailed/2" do
+      recorded = %RunContext{pr_base: "trunk", plan_stack: ["a"]}
+      opts = [pr_remote: "up"]
+      {m, f, _t} = RunContext.merge_detailed(opts, recorded)
+      assert RunContext.merge(opts, recorded) == {m, f}
+    end
+  end
+
+  # option > recorded > file > default. The file tier is the app env a boot
+  # snapshot wrote (`RunDefaults.boot!/0`); `capture/1` reads it through Config.
+  describe "precedence with a file-declared default (059)" do
+    @file_value 4
+
+    setup do
+      Application.put_env(:autonomous, :auto_remediation_attempt_limit, @file_value)
+      :ok
+    end
+
+    test "option beats recorded and file" do
+      recorded = %RunContext{auto_remediation_attempt_limit: 2}
+      {merged, _f, _t} = RunContext.merge_detailed([auto_remediation_attempt_limit: 5], recorded)
+      assert RunContext.capture(merged).auto_remediation_attempt_limit == 5
+    end
+
+    test "recorded beats file" do
+      recorded = %RunContext{auto_remediation_attempt_limit: 2}
+      {merged, _f, taken} = RunContext.merge_detailed([], recorded)
+      assert :auto_remediation_attempt_limit in taken
+      assert RunContext.capture(merged).auto_remediation_attempt_limit == 2
+    end
+
+    test "a recorded nil falls through to the file value" do
+      {merged, fell_back, _t} = RunContext.merge_detailed([], %RunContext{})
+      assert :auto_remediation_attempt_limit in fell_back
+      assert RunContext.capture(merged).auto_remediation_attempt_limit == @file_value
+    end
+
+    test "with no file value a recorded nil falls through to the default" do
+      Application.delete_env(:autonomous, :auto_remediation_attempt_limit)
+      {merged, _f, _t} = RunContext.merge_detailed([], %RunContext{})
+
+      assert RunContext.capture(merged).auto_remediation_attempt_limit ==
+               Autonomous.Config.auto_remediation_attempt_limit()
+    end
+
+    test "a new run ignores an old run's record: capture/1 with no merge reads the file" do
+      assert RunContext.capture([]).auto_remediation_attempt_limit == @file_value
+    end
+  end
+
   describe "merge/2" do
     test "an opts-supplied key always wins over recorded" do
       recorded = %RunContext{pr_base: "trunk"}
@@ -288,7 +356,7 @@ defmodule Autonomous.RunContextTest do
 
       assert Keyword.fetch(merged, :pr_base) == :error
       assert :pr_base in fell_back
-      assert length(fell_back) == 11
+      assert length(fell_back) == 13
     end
 
     test "explicit opt > recorded > absent precedence holds for the auto-remediation fields too" do

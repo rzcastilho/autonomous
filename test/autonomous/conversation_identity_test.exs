@@ -29,6 +29,13 @@ defmodule Autonomous.ConversationIdentityTest do
     end
   end
 
+  test "accepts the :init kind (feature 061)" do
+    identity =
+      id(run_id: "init", feature_id: "20261125T120000Z", phase: :init, kind: :init, repo_id: nil)
+
+    assert {:ok, %I{kind: :init}} = I.validate(identity)
+  end
+
   test "non-identity" do
     assert {:error, {:bad_identity, :identity}} = I.validate(%{})
   end

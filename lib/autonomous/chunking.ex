@@ -118,7 +118,10 @@ defmodule Autonomous.Chunking do
           # (`PhaseResult.stranded_background/1`), lifted by `ChunkRunner`.
           optional(:backgrounded) => [String.t()],
           # 034 — the session died instead of finishing (`PhaseResult.session_died/1`).
-          optional(:session_died) => %{kind: :start_failed | :ended_early, excerpt: String.t()}
+          optional(:session_died) => %{kind: :start_failed | :ended_early, excerpt: String.t()},
+          # 063 — the session left an unresolved `## NEEDS HUMAN` section in
+          # `spec.md` (`NeedsHuman.Scan`), lifted by `ChunkRunner`.
+          optional(:missing_dependencies) => [String.t()]
         }
 
   @type reason ::
@@ -136,6 +139,7 @@ defmodule Autonomous.Chunking do
           | {:done, ChunkState.t()}
           | {:halted, :superseded, ChunkState.t()}
           | {:failed, reason(), ChunkState.t()}
+          | {:escalated, {:needs_human, {:missing_dependencies, [String.t()]}}, ChunkState.t()}
 
   @doc """
   Freeze the session ceiling (research R8) and build the initial loop state.
@@ -197,6 +201,14 @@ defmodule Autonomous.Chunking do
       # still bounds it.
       is_map(Map.get(signals, :session_died)) ->
         died_retry(state, Map.get(signals, :session_died), drain?)
+
+      # Row M (063) — the session named a missing dependency of the fixed
+      # environment in `spec.md`. Terminal and not retried: a fresh session would
+      # meet the same environment. After drift and session death, ahead of the
+      # background-wait and every outcome row.
+      is_list(Map.get(signals, :missing_dependencies)) ->
+        {:escalated,
+         {:needs_human, {:missing_dependencies, Map.get(signals, :missing_dependencies)}}, state}
 
       # Row B (032, US1) — the session ended on a command the CLI moved to the
       # background. Ahead of every outcome row: the session reported success (or

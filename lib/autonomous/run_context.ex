@@ -1,6 +1,6 @@
 defmodule Autonomous.RunContext do
   @moduledoc """
-  The eleven run-shaping settings captured at `run/1` time and reapplied on
+  The thirteen run-shaping settings captured at `run/1` time and reapplied on
   `resume/2`. Pure value object — no IO beyond reading `Config` in
   `capture/1`. Excludes secrets/credentials by construction (FR-011): only
   bool/number/string/list-of-string fields exist.
@@ -12,6 +12,11 @@ defmodule Autonomous.RunContext do
   and `specs/017-analyze-auto-remediation/contracts/checkpoint-analyze-remediation.md`.
   039: `budget_usd` and `containment_profile` are retired — a pre-039 record
   carrying either key still decodes; both are ignored.
+
+  066: `harness_default` and `harness_routes` (`run.harness.default`, `run.harness.<key>`) name the
+  harness each session runs on. Both stay `nil` when nothing routes (a pre-066 record decodes to
+  that, i.e. the built-in default harness: `Autonomous.HarnessRoute`). Unlike models, routes are
+  checkpointed: a resumed feature keeps its harness unless a run option overrides the key.
   """
 
   alias Autonomous.Config
@@ -26,7 +31,9 @@ defmodule Autonomous.RunContext do
             auto_remediation_exhaustion_policy: nil,
             interactive_clarify: nil,
             clarify_answer_timeout_s: nil,
-            clarify_max_rounds: nil
+            clarify_max_rounds: nil,
+            harness_default: nil,
+            harness_routes: nil
 
   @type t :: %__MODULE__{
           plan_stack: [String.t()] | nil,
@@ -39,7 +46,9 @@ defmodule Autonomous.RunContext do
           auto_remediation_exhaustion_policy: String.t() | nil,
           interactive_clarify: boolean() | nil,
           clarify_answer_timeout_s: pos_integer() | nil,
-          clarify_max_rounds: pos_integer() | nil
+          clarify_max_rounds: pos_integer() | nil,
+          harness_default: String.t() | nil,
+          harness_routes: %{String.t() => String.t()} | nil
         }
 
   @keys [
@@ -53,7 +62,9 @@ defmodule Autonomous.RunContext do
     :auto_remediation_exhaustion_policy,
     :interactive_clarify,
     :clarify_answer_timeout_s,
-    :clarify_max_rounds
+    :clarify_max_rounds,
+    :harness_default,
+    :harness_routes
   ]
 
   @doc "The recorded setting keys, in capture order — the console's allowlist (033)."
@@ -90,8 +101,19 @@ defmodule Autonomous.RunContext do
       interactive_clarify: Keyword.get(opts, :interactive_clarify, Config.interactive_clarify?()),
       clarify_answer_timeout_s:
         Keyword.get(opts, :clarify_answer_timeout_s, Config.clarify_answer_timeout_s()),
-      clarify_max_rounds: Keyword.get(opts, :clarify_max_rounds, Config.clarify_max_rounds())
+      clarify_max_rounds: Keyword.get(opts, :clarify_max_rounds, Config.clarify_max_rounds()),
+      harness_default: Keyword.get(opts, :harness_default, Config.harness_default()),
+      harness_routes: capture_routes(opts)
     }
+  end
+
+  # Per key: run option (or recorded value, merged in by `merge_detailed/2`) over the file's
+  # routes. `nil` when no key is routed, so a Claude-only run records nothing (066).
+  defp capture_routes(opts) do
+    case Map.merge(Config.harness_routes() || %{}, Keyword.get(opts, :harness_routes) || %{}) do
+      routes when map_size(routes) == 0 -> nil
+      routes -> routes
+    end
   end
 
   # The threshold is stored as a string (JSON-encoded into the manifest and
@@ -108,10 +130,14 @@ defmodule Autonomous.RunContext do
   defp stringify_policy(value) when is_binary(value), do: value
   defp stringify_policy(value) when is_atom(value), do: Atom.to_string(value)
 
-  @doc "JSON-ready, string-keyed map of exactly the recorded settings, for the checkpoint."
+  @doc """
+  JSON-ready, string-keyed map of exactly the recorded settings, for the checkpoint. The two
+  harness keys (066) are written only once something is routed, so a run that routes nothing
+  records the same eleven keys it always did.
+  """
   @spec to_map(t()) :: %{String.t() => term()}
   def to_map(%__MODULE__{} = ctx) do
-    %{
+    base = %{
       "plan_stack" => ctx.plan_stack,
       "pr_base" => ctx.pr_base,
       "pr_remote" => ctx.pr_remote,
@@ -124,6 +150,14 @@ defmodule Autonomous.RunContext do
       "clarify_answer_timeout_s" => ctx.clarify_answer_timeout_s,
       "clarify_max_rounds" => ctx.clarify_max_rounds
     }
+
+    for {key, value} <- [
+          {"harness_default", ctx.harness_default},
+          {"harness_routes", ctx.harness_routes}
+        ],
+        value != nil,
+        into: base,
+        do: {key, value}
   end
 
   @doc """
@@ -146,7 +180,9 @@ defmodule Autonomous.RunContext do
       auto_remediation_exhaustion_policy: Map.get(map, "auto_remediation_exhaustion_policy"),
       interactive_clarify: Map.get(map, "interactive_clarify"),
       clarify_answer_timeout_s: Map.get(map, "clarify_answer_timeout_s"),
-      clarify_max_rounds: Map.get(map, "clarify_max_rounds")
+      clarify_max_rounds: Map.get(map, "clarify_max_rounds"),
+      harness_default: Map.get(map, "harness_default"),
+      harness_routes: Map.get(map, "harness_routes")
     }
   end
 
@@ -159,20 +195,50 @@ defmodule Autonomous.RunContext do
   """
   @spec merge(keyword(), t()) :: {keyword(), [atom()]}
   def merge(opts, %__MODULE__{} = recorded) do
-    {merged, fell_back} =
-      Enum.reduce(@keys, {opts, []}, fn key, {acc_opts, fell_back} ->
+    {merged, fell_back, _taken} = merge_detailed(opts, recorded)
+    {merged, fell_back}
+  end
+
+  @doc """
+  `merge/2` plus the keys it took from the record (feature 059, `SettingSource`
+  needs them). Value semantics are identical: `{merged_opts, fell_back, taken}`,
+  `taken` being the keys absent from `opts` whose recorded value was non-nil.
+  """
+  @spec merge_detailed(keyword(), t()) :: {keyword(), [atom()], [atom()]}
+  def merge_detailed(opts, %__MODULE__{} = recorded) do
+    {merged, fell_back, taken} =
+      Enum.reduce(@keys, {opts, [], []}, fn key, {acc_opts, fell_back, taken} ->
         cond do
+          # 066: routes merge per key — a run option overrides the recorded routes it names,
+          # the other recorded routes stay.
+          key == :harness_routes ->
+            merge_routes(acc_opts, recorded, fell_back, taken)
+
           Keyword.has_key?(acc_opts, key) ->
-            {acc_opts, fell_back}
+            {acc_opts, fell_back, taken}
 
           not is_nil(Map.get(recorded, key)) ->
-            {Keyword.put(acc_opts, key, Map.get(recorded, key)), fell_back}
+            {Keyword.put(acc_opts, key, Map.get(recorded, key)), fell_back, [key | taken]}
 
           true ->
-            {acc_opts, [key | fell_back]}
+            {acc_opts, [key | fell_back], taken}
         end
       end)
 
-    {merged, Enum.reverse(fell_back)}
+    {merged, Enum.reverse(fell_back), Enum.reverse(taken)}
+  end
+
+  defp merge_routes(opts, recorded, fell_back, taken) do
+    given = Keyword.get(opts, :harness_routes) || %{}
+    kept = recorded.harness_routes || %{}
+
+    case Map.merge(kept, given) do
+      merged when map_size(merged) == 0 ->
+        {opts, [:harness_routes | fell_back], taken}
+
+      merged ->
+        taken = if map_size(kept) > 0, do: [:harness_routes | taken], else: taken
+        {Keyword.put(opts, :harness_routes, merged), fell_back, taken}
+    end
   end
 end

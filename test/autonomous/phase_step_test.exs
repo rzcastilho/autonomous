@@ -1,235 +1,76 @@
 defmodule Autonomous.PhaseStepTest do
-  # async: false — swaps the global :jido_claude sdk_module + a scenario flag.
+  # async: false — the fake ACP agent is installed through the global :jido_harness provider config.
   use ExUnit.Case, async: false
 
   alias Jido.{AgentServer, Signal}
-  alias Autonomous.{Config, Feature, FeatureAgent, PhaseResult, PhaseStep}
+  alias Autonomous.{Config, FakeAcp, Feature, FeatureAgent, PhaseResult, PhaseStep}
 
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(prompt, options) do
-      capture_prompt(prompt)
-
-      case Application.get_env(:autonomous, :phase_step_test_scenario, :happy) do
-        :transient_once ->
-          if first_call?(), do: transient_messages(), else: success_messages()
-
-        :transient_always ->
-          transient_messages()
-
-        :stranded_once ->
-          if first_call?(), do: stranded_messages(), else: success_messages()
-
-        :stranded_always ->
-          stranded_messages()
-
-        # 034: the SDK client dies (linked to the fold Task) before any event.
-        :died_once ->
-          if first_call?(), do: dying_stream(), else: success_messages()
-
-        :died_always ->
-          dying_stream()
-
-        # 032: success, but a Bash command was auto-backgrounded and never read back.
-        :background_once ->
-          if first_call?(), do: background_messages(), else: success_messages()
-
-        :background_always ->
-          background_messages()
-
-        # Strands only on a retry whose prompt carries no corrective note — used to
-        # prove the note is what reaches the model, not just that a retry happened.
-        :background_until_noted ->
-          if String.contains?(prompt, "Retry note"),
-            do: success_messages(),
-            else: background_messages()
-
-        # 036: a clean-looking session whose CLI said the workspace is untrusted.
-        :untrusted_always ->
-          options.stderr.(
-            ~s(Ignoring 2 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Set projects["/x/repo"].hasTrustDialogAccepted: true)
-          )
-
-          success_messages()
-
-        _ ->
-          success_messages()
-      end
-    end
-
-    # Stands in for the SDK `Client` that exited during initialize: a process
-    # linked to whoever pulls the stream, dying abnormally with the CLI's stderr.
-    defp dying_stream do
-      Stream.resource(
-        fn ->
-          spawn_link(fn ->
-            exit({:initialize_failed, {:channel_exit, %{status: 1, stderr: "corrupt config"}}})
-          end)
-        end,
-        fn pid ->
-          Process.sleep(20)
-          if Process.alive?(pid), do: {[], pid}, else: {:halt, pid}
-        end,
-        fn _ -> :ok end
-      )
-    end
-
-    defp success_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: "done", is_error: false, total_cost_usd: 0.10},
-          raw: %{}
+  # What the (fake) agent does per launched session; the last entry repeats. The scenarios
+  # that used to be counter-driven ("fails once, then succeeds") are now simply two sessions.
+  @ok %{steps: [%{text: "done"}, %{usage: %{cost: 0.10}}]}
+  @transient %{steps: [], prompt_error: "API Error: Server error mid-response."}
+  @stranded %{
+    steps: [
+      %{tool_call: %{id: "c1", name: "Read", kind: "read", input: %{}}},
+      %{tool_result: %{id: "c1", status: "completed", output: "ok"}},
+      %{tool_call: %{id: "c2", name: "Task", kind: "other", input: %{}}},
+      %{text: "waiting on agents"},
+      %{usage: %{cost: 0.10}}
+    ]
+  }
+  @background %{
+    steps: [
+      %{
+        tool_call: %{
+          id: "b1",
+          name: "Bash",
+          kind: "execute",
+          input: %{command: "npm run test:e2e"}
         }
-      ]
-    end
-
-    defp transient_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :error,
-          data: %{
-            session_id: "s",
-            result: "API Error: Server error mid-response.",
-            is_error: true,
-            total_cost_usd: nil
-          },
-          raw: %{}
+      },
+      %{
+        tool_result: %{
+          id: "b1",
+          status: "completed",
+          output:
+            "Command did not complete within its 600s timeout and was moved to the background (ID: bgx1). " <>
+              "Output is being written to: /tmp/bgx1.output"
         }
-      ]
-    end
+      },
+      %{text: "waiting"},
+      %{usage: %{cost: 0.10}}
+    ]
+  }
+  @died %{exit_before_init: true, steps: []}
 
-    # A session that reports success while a tool call it made never returned.
-    defp stranded_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{
-            message: %{
-              "content" => [
-                %{"type" => "tool_use", "id" => "c1", "name" => "Read", "input" => %{}}
-              ]
-            }
-          },
-          raw: %{}
-        },
-        %Message{
-          type: :user,
-          data: %{
-            message: %{
-              "content" => [
-                %{"type" => "tool_result", "tool_use_id" => "c1", "content" => "ok"}
-              ]
-            }
-          },
-          raw: %{}
-        },
-        %Message{
-          type: :assistant,
-          data: %{
-            message: %{
-              "content" => [
-                %{"type" => "tool_use", "id" => "c2", "name" => "Task", "input" => %{}}
-              ]
-            }
-          },
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "s",
-            result: "waiting on agents",
-            is_error: false,
-            total_cost_usd: 0.10
-          },
-          raw: %{}
-        }
-      ]
-    end
+  defp scenario(:happy), do: %{sessions: [@ok]}
+  defp scenario(:transient_once), do: %{sessions: [@transient, @ok]}
+  defp scenario(:transient_always), do: %{sessions: [@transient]}
+  defp scenario(:stranded_once), do: %{sessions: [@stranded, @ok]}
+  defp scenario(:stranded_always), do: %{sessions: [@stranded]}
+  defp scenario(:died_once), do: %{sessions: [@died, @ok]}
+  defp scenario(:died_always), do: %{sessions: [@died]}
+  defp scenario(:background_once), do: %{sessions: [@background, @ok]}
+  defp scenario(:background_always), do: %{sessions: [@background]}
 
-    defp background_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{
-            message: %{
-              "content" => [
-                %{
-                  "type" => "tool_use",
-                  "id" => "b1",
-                  "name" => "Bash",
-                  "input" => %{"command" => "npm run test:e2e"}
-                }
-              ]
-            }
-          },
-          raw: %{}
-        },
-        %Message{
-          type: :user,
-          data: %{
-            message: %{
-              "content" => [
-                %{
-                  "type" => "tool_result",
-                  "tool_use_id" => "b1",
-                  "content" =>
-                    "Command did not complete within its 600s timeout and was moved to the background (ID: bgx1). " <>
-                      "Output is being written to: /tmp/bgx1.output"
-                }
-              ]
-            }
-          },
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: "waiting", is_error: false, total_cost_usd: 0.10},
-          raw: %{}
-        }
-      ]
-    end
+  # Strands only on a retry whose prompt carries no corrective note — proves the note is what
+  # reaches the model, not just that a retry happened.
+  defp scenario(:background_until_noted),
+    do: %{sessions: [@background], rules: [Map.put(@ok, :match, "Retry note")]}
 
-    defp capture_prompt(prompt) do
-      case Application.get_env(:autonomous, :phase_step_test_prompts) do
-        nil -> :ok
-        agent -> Agent.update(agent, &[prompt | &1])
-      end
-    end
+  # 036: a clean-looking session whose CLI said the workspace is untrusted.
+  defp scenario(:untrusted_always) do
+    line =
+      ~s(Ignoring 2 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Set projects["/x/repo"].hasTrustDialogAccepted: true)
 
-    defp first_call? do
-      case Application.get_env(:autonomous, :phase_step_test_counter) do
-        nil -> false
-        agent -> Agent.get_and_update(agent, fn n -> {n == 0, n + 1} end)
-      end
-    end
+    %{sessions: [Map.put(@ok, :stderr, [line])]}
   end
 
+  defp use_scenario(name), do: FakeAcp.configure(scenario(name))
+
   setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
-    Application.put_env(:autonomous, :phase_step_test_scenario, :happy)
-
-    on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-
-      Application.delete_env(:autonomous, :phase_step_test_scenario)
-      Application.delete_env(:autonomous, :phase_step_test_counter)
-      Application.delete_env(:autonomous, :phase_step_test_prompts)
-    end)
-
+    use_scenario(:happy)
+    on_exit(&FakeAcp.reset/0)
     :ok
   end
 
@@ -307,20 +148,17 @@ defmodule Autonomous.PhaseStepTest do
   end
 
   test "retries a transient failure up to :retries times, then succeeds" do
-    {:ok, counter} = Agent.start_link(fn -> 0 end)
-    Application.put_env(:autonomous, :phase_step_test_counter, counter)
-    Application.put_env(:autonomous, :phase_step_test_scenario, :transient_once)
+    use_scenario(:transient_once)
 
     pid = start_agent!()
 
     agent = PhaseStep.run(pid, feature(), :specify, step: 1, timeout: 5_000, retries: 1)
 
     assert agent.state.last_outcome == :ok
-    Agent.stop(counter)
   end
 
   test "gives up after exhausting :retries on a persistent transient failure" do
-    Application.put_env(:autonomous, :phase_step_test_scenario, :transient_always)
+    use_scenario(:transient_always)
 
     pid = start_agent!()
 
@@ -330,7 +168,7 @@ defmodule Autonomous.PhaseStepTest do
   end
 
   test "default :retries falls back to Config.phase_max_retries/0" do
-    Application.put_env(:autonomous, :phase_step_test_scenario, :transient_always)
+    use_scenario(:transient_always)
     prev = Application.get_env(:autonomous, :phase_max_retries)
     Application.put_env(:autonomous, :phase_max_retries, 0)
 
@@ -382,19 +220,16 @@ defmodule Autonomous.PhaseStepTest do
     end
 
     test "retries a session that ended with work outstanding, then succeeds" do
-      {:ok, counter} = Agent.start_link(fn -> 0 end)
-      Application.put_env(:autonomous, :phase_step_test_counter, counter)
-      Application.put_env(:autonomous, :phase_step_test_scenario, :stranded_once)
+      use_scenario(:stranded_once)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
 
       assert agent.state.last_outcome == :ok
-      Agent.stop(counter)
     end
 
     test "gives up on a session that always ends with work outstanding" do
-      Application.put_env(:autonomous, :phase_step_test_scenario, :stranded_always)
+      use_scenario(:stranded_always)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
@@ -404,20 +239,17 @@ defmodule Autonomous.PhaseStepTest do
     end
 
     test "retries a session that ended on a backgrounded command, then succeeds (032)" do
-      {:ok, counter} = Agent.start_link(fn -> 0 end)
-      Application.put_env(:autonomous, :phase_step_test_counter, counter)
-      Application.put_env(:autonomous, :phase_step_test_scenario, :background_once)
+      use_scenario(:background_once)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
 
       assert agent.state.last_outcome == :ok
       assert length(agent.state.history) == 2
-      Agent.stop(counter)
     end
 
     test "gives up after one retry with the stranded command as a signal (032)" do
-      Application.put_env(:autonomous, :phase_step_test_scenario, :background_always)
+      use_scenario(:background_always)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
@@ -436,7 +268,7 @@ defmodule Autonomous.PhaseStepTest do
     end
 
     test "both gates firing (backgrounded + outstanding) is one retry, not two (032)" do
-      Application.put_env(:autonomous, :phase_step_test_scenario, :background_always)
+      use_scenario(:background_always)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 3)
@@ -447,34 +279,25 @@ defmodule Autonomous.PhaseStepTest do
     end
 
     test "the retry's prompt carries the corrective note; the first attempt does not (032, FR-002a)" do
-      {:ok, prompts} = Agent.start_link(fn -> [] end)
-      Application.put_env(:autonomous, :phase_step_test_prompts, prompts)
-      Application.put_env(:autonomous, :phase_step_test_scenario, :background_until_noted)
+      use_scenario(:background_until_noted)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :implement, step: 1, timeout: 5_000, retries: 1)
 
       assert agent.state.last_outcome == :ok
-      [first, second] = prompts |> Agent.get(& &1) |> Enum.reverse()
+      [first, second] = FakeAcp.prompts()
       refute first =~ "Retry note"
       assert second =~ "Retry note"
       assert second =~ "- npm run test:e2e"
-      Agent.stop(prompts)
     end
 
     test "a retry for another reason carries no corrective note (032, FR-002a)" do
-      {:ok, prompts} = Agent.start_link(fn -> [] end)
-      {:ok, counter} = Agent.start_link(fn -> 0 end)
-      Application.put_env(:autonomous, :phase_step_test_prompts, prompts)
-      Application.put_env(:autonomous, :phase_step_test_counter, counter)
-      Application.put_env(:autonomous, :phase_step_test_scenario, :stranded_once)
+      use_scenario(:stranded_once)
 
       PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
 
-      assert [_, _] = all = prompts |> Agent.get(& &1) |> Enum.reverse()
+      assert [_, _] = all = FakeAcp.prompts()
       refute Enum.any?(all, &(&1 =~ "Retry note"))
-      Agent.stop(prompts)
-      Agent.stop(counter)
     end
 
     test "retries an artifact left as an unfilled template" do
@@ -582,28 +405,27 @@ defmodule Autonomous.PhaseStepTest do
       do: Enum.filter(agent.state.history, &match?(%{error: {:session_died, _, _}}, &1))
 
     test "death -> retry -> success advances; the dead attempt stays visible (US1-2)" do
-      {:ok, counter} = Agent.start_link(fn -> 0 end)
-      Application.put_env(:autonomous, :phase_step_test_counter, counter)
-      Application.put_env(:autonomous, :phase_step_test_scenario, :died_once)
+      use_scenario(:died_once)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
 
       assert agent.state.last_outcome == :ok
       assert length(agent.state.history) == 2
-      assert [%{error: {:session_died, :start_failed, "corrupt config"}}] = died_entries(agent)
-      Agent.stop(counter)
+
+      assert [%{error: {:session_died, :start_failed, "ACP process failed"}}] =
+               died_entries(agent)
     end
 
     test "death -> retry -> death fails with the session_died reason" do
-      Application.put_env(:autonomous, :phase_step_test_scenario, :died_always)
+      use_scenario(:died_always)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
 
       assert agent.state.last_outcome == :error
 
-      assert %{session_died: %{kind: :start_failed, excerpt: "corrupt config"}} =
+      assert %{session_died: %{kind: :start_failed, excerpt: "ACP process failed"}} =
                agent.state.last_signals
 
       assert length(died_entries(agent)) == 2
@@ -615,7 +437,7 @@ defmodule Autonomous.PhaseStepTest do
     end
 
     test "the retry budget is phase_max_retries" do
-      Application.put_env(:autonomous, :phase_step_test_scenario, :died_always)
+      use_scenario(:died_always)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 2)
@@ -627,7 +449,7 @@ defmodule Autonomous.PhaseStepTest do
       me = self()
       :ets.insert(Autonomous.Workers.DrainRequests, {me, DateTime.utc_now()})
       on_exit(fn -> :ets.delete(Autonomous.Workers.DrainRequests, me) end)
-      Application.put_env(:autonomous, :phase_step_test_scenario, :died_always)
+      use_scenario(:died_always)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
@@ -637,7 +459,7 @@ defmodule Autonomous.PhaseStepTest do
     end
 
     test "a death is retried even though its excerpt is not scanned for transient markers" do
-      Application.put_env(:autonomous, :phase_step_test_scenario, :died_always)
+      use_scenario(:died_always)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 0)
@@ -647,23 +469,20 @@ defmodule Autonomous.PhaseStepTest do
     end
 
     test "retry_reason strings are logged for each kind" do
-      Application.put_env(:autonomous, :phase_step_test_scenario, :died_always)
+      use_scenario(:died_always)
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 1)
         end)
 
-      assert log =~ "failed to start (corrupt config) — retrying"
+      assert log =~ "failed to start (ACP process failed) — retrying"
     end
   end
 
   describe "untrusted workspace (039: warn-only)" do
     test "an untrusted workspace neither fails nor retries the phase" do
-      Application.put_env(:jido_claude, :sdk_module, Autonomous.SdkProxy)
-      Application.put_env(:autonomous, :sdk_proxy_inner, FakeSDK)
-      on_exit(fn -> Application.delete_env(:autonomous, :sdk_proxy_inner) end)
-      Application.put_env(:autonomous, :phase_step_test_scenario, :untrusted_always)
+      use_scenario(:untrusted_always)
 
       agent =
         PhaseStep.run(start_agent!(), feature(), :converge, step: 1, timeout: 5_000, retries: 2)
@@ -675,6 +494,61 @@ defmodule Autonomous.PhaseStepTest do
                workspace: "/x/repo",
                kinds: ["permissions.allow"]
              }
+    end
+  end
+
+  describe "missing dependency (063)" do
+    test "an implement session that left a ## NEEDS HUMAN section is never retried" do
+      tmp = Path.join(System.tmp_dir!(), "phase_step_md_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(Path.join(tmp, "specs/042-phase-step"))
+
+      File.write!(
+        Path.join(tmp, "specs/042-phase-step/spec.md"),
+        "# spec\n\n## NEEDS HUMAN\n\n- `libpq-dev` — headers\n"
+      )
+
+      System.cmd("git", ["init", "-b", "feature/042-phase-step"], cd: tmp)
+      File.write!(Path.join(tmp, "README.md"), "seed\n")
+      System.cmd("git", ["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], cd: tmp)
+
+      System.cmd("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "seed"],
+        cd: tmp
+      )
+
+      on_exit(fn -> File.rm_rf(tmp) end)
+
+      worktree = %Autonomous.Worktree{
+        path: tmp,
+        branch: "feature/042-phase-step",
+        repo: tmp,
+        feature_id: "042"
+      }
+
+      # A transient API error would normally be retried; the signal wins.
+      use_scenario(:transient_always)
+
+      {:ok, pid} =
+        AgentServer.start_link(
+          agent: FeatureAgent,
+          id: "phase-step-md-#{System.unique_integer([:positive])}",
+          register_global: false
+        )
+
+      {:ok, _} =
+        AgentServer.call(
+          pid,
+          Signal.new!(
+            "feature.init",
+            %{feature: feature(), phase: :implement, worktree: worktree},
+            source: "/test"
+          ),
+          5_000
+        )
+
+      agent = PhaseStep.run(pid, feature(), :implement, step: 6, timeout: 5_000, retries: 2)
+
+      assert agent.state.last_signals == %{missing_dependencies: ["libpq-dev"]}
+      assert length(agent.state.history) == 1
     end
   end
 end

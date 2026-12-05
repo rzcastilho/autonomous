@@ -1,6 +1,6 @@
 # Opt-in (feature 046): an isolated, rootless container engine in a sidecar.
-# Added by `scripts/autonomous ... --docker` (needs an image built with --docker,
-# `scripts/autonomous build --docker`). Needs Docker Compose >= 2.24.4 (`!reset`).
+# Added by `scripts/autonomous` when the target's `.autonomous.toml` declares
+# `image.capabilities.docker = true` (feature 064: no flag). Needs Docker Compose >= 2.24.4 (`!reset`).
 # Contract: specs/046-docker-sidecar/contracts/build-and-compose.md
 #
 # - ONLY `engine` is elevated (privileged: true — rootlesskit needs it for its user

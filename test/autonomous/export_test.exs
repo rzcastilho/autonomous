@@ -171,6 +171,49 @@ defmodule Autonomous.ExportTest do
     assert Base.decode64!(non_utf8["transcript"]["content"]) == @non_utf8
   end
 
+  test "the export names a from-tokens cost kind on the attempt and its cost entry (065)", %{
+    repo: repo,
+    repo_id: repo_id
+  } do
+    {:ok, run_id} =
+      Writer.open_run(repo_id, %{
+        features: [
+          %{
+            feature_id: "001",
+            slug: "f",
+            path: "specs/001",
+            number: 1,
+            group: :backlog,
+            created_at: nil
+          }
+        ],
+        settings: RunContext.to_map(%RunContext{}),
+        scope: :ad_hoc,
+        layout: %{}
+      })
+
+    base = phase_attempt("001", :specify, 1, "out")
+
+    :ok =
+      Writer.record_phase_attempt(
+        {repo_id, run_id},
+        %{
+          base
+          | attempt: %{base.attempt | cost_kind: :tokens, cost_usd: 0.07},
+            cost: %{amount_usd: 0.07, kind: :tokens}
+        }
+      )
+
+    out = out_path()
+    on_exit(fn -> File.rm(out) end)
+    assert {:ok, ^out} = Autonomous.export_run(run_id, out, repo: repo)
+
+    {:ok, doc} = out |> File.read!() |> Jason.decode()
+    assert [%{"kind" => "tokens"}] = doc["run"]["cost_entries"]
+    assert [feature] = doc["run"]["features"]
+    assert [%{"cost_kind" => "tokens"}] = feature["phase_attempts"]
+  end
+
   test "an unknown run_id returns {:error, :absent} without writing a file", %{repo: repo} do
     out = out_path()
     refute {:ok, out} == File.read(out)

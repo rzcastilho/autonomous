@@ -34,14 +34,25 @@ defmodule Autonomous.ConsoleProjectionResilienceTest do
     %{coord: name, stub: stub}
   end
 
+  # The projection attaches to the node-global telemetry events and rebuilds from
+  # the store, so a phase event from a runner another test left behind, or a run
+  # record still in the store, would add feed entries this test never sent.
+  # Rebuild from nothing, detach the global handler, then reset the model: the
+  # reset is processed in mailbox order, after any event that slipped in first.
   defp start_projection(coord) do
-    start_supervised!(
-      {ConsoleProjection,
-       name: :"proj_#{System.unique_integer([:positive])}",
-       coordinator: coord,
-       reconcile_ms: 20,
-       probe_timeout: 50}
-    )
+    pid =
+      start_supervised!(
+        {ConsoleProjection,
+         name: :"proj_#{System.unique_integer([:positive])}",
+         coordinator: coord,
+         reconcile_ms: 20,
+         probe_timeout: 50,
+         history: fn -> :none end}
+      )
+
+    :telemetry.detach({ConsoleProjection, pid})
+    :sys.replace_state(pid, &%{&1 | model: Autonomous.ConsoleReadModel.new()})
+    pid
   end
 
   defp phase_event(pid, id, phase) do

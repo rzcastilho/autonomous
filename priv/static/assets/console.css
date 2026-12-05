@@ -1282,11 +1282,28 @@ fieldset {
   border: 1px solid var(--border-strong);
   border-radius: var(--r-chip);
   padding: 4px var(--sp-8);
-  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
+/* Inline padding adds no line height, so a padded chip in a dense list overlapped the
+   rows above and below. Inline-block, no vertical padding: the chip fits its row. */
+.record-block-fields dd .run-context-chip {
+  display: inline-block;
+  padding: 0 var(--sp-6);
+  margin-left: var(--sp-6);
+  line-height: inherit;
+}
+
+.backlog-table .cell-empty {
+  color: var(--text-faint);
+}
+
+/* Values inside a chip keep their own line breaks (a multi-line publish-failure
+   description, 027). The chip itself wraps normally, so template indentation and
+   newlines never render as blank space. */
 .run-context-chip span {
   color: var(--text-secondary);
+  white-space: pre-wrap;
 }
 
 .clarify-block {
@@ -2229,7 +2246,7 @@ textarea {
 }
 
 .config-section-title {
-  margin-bottom: var(--sp-14);
+  margin-bottom: var(--sp-4);
 }
 
 .config-budget .console-input {
@@ -2269,34 +2286,125 @@ textarea {
 
 /* Model routing rows + button-style radio pairs */
 
+/* One routing table: index, phase, harness (+ source), model (+ source). */
 .model-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 3ch minmax(16ch, 1fr) minmax(0, 1.2fr) minmax(0, 1.6fr);
   align-items: center;
   gap: var(--sp-14);
   padding: var(--sp-8) 0;
   border-bottom: 1px solid var(--hairline);
 }
 
-.model-row:last-child {
-  border-bottom: none;
+/* Source chips sit beside the radio buttons: no border, so they never read as a third option. */
+.model-row .run-context-chip {
+  white-space: nowrap;
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+}
+
+.model-row-head {
+  font-family: var(--font-mono);
+  font-size: var(--fs-eyebrow);
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding-top: var(--sp-12);
 }
 
 .model-row-index {
   font-family: var(--font-mono);
   font-size: var(--fs-meta);
   color: var(--text-faint);
-  width: 20px;
 }
 
 .model-row-phase {
   font-family: var(--font-mono);
   font-size: var(--fs-section);
-  flex: 1;
+}
+
+.model-row-harness,
+.model-row-model {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-8);
+  min-width: 0;
+}
+
+.model-row-harness-label {
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
 }
 
 .model-row-options {
   display: flex;
-  gap: 6px;
+  gap: var(--sp-6);
+}
+
+.config-subsection-title {
+  font-family: var(--font-mono);
+  font-size: var(--fs-eyebrow);
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  margin-top: var(--sp-18);
+}
+
+/* Key/value list shared by the read-only Configuration groups. */
+.config-fields {
+  display: grid;
+  grid-template-columns: minmax(14ch, max-content) minmax(0, 1fr);
+  gap: var(--sp-8) var(--sp-18);
+  margin: var(--sp-14) 0 0;
+}
+
+.config-fields dt {
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+}
+
+.config-fields dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4) var(--sp-8);
+  margin: 0;
+  font-size: var(--fs-body);
+  color: var(--text-secondary);
+}
+
+.config-fields dd > div {
+  flex-basis: 100%;
+}
+
+.config-fields .run-context-chip {
+  padding: 0 var(--sp-6);
+}
+
+.form-panel .backlog-table {
+  margin-top: var(--sp-14);
+}
+
+.config-section-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-12);
+  margin: var(--sp-22) 0 var(--sp-18);
+  font-family: var(--font-mono);
+  font-size: var(--fs-eyebrow);
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.config-section-divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .model-option {
@@ -2350,7 +2458,7 @@ textarea {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: var(--sp-18);
-  margin-top: var(--sp-18) 0 0;
+  margin-top: var(--sp-18);
 }
 
 .config-pr-fields label {
@@ -2363,6 +2471,34 @@ textarea {
 
 .config-pr-fields input {
   width: 100%;
+  margin-top: var(--sp-6);
+}
+
+/* Narrow screens: routing rows stack phase over harness and model; the
+   read-only key/value lists drop to one column. */
+@media (max-width: 760px) {
+  .model-row {
+    grid-template-columns: 3ch minmax(0, 1fr);
+    row-gap: var(--sp-6);
+  }
+
+  .model-row-head {
+    display: none;
+  }
+
+  .model-row-harness,
+  .model-row-model {
+    grid-column: 2;
+  }
+
+  .config-fields,
+  .config-pr-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .config-fields dd {
+    margin-bottom: var(--sp-6);
+  }
 }
 
 /* Transcripts: feature sidebar + phase tabs */
@@ -3115,4 +3251,21 @@ a.live-session-link:hover {
 
 [data-attachments] .attachment-name {
   flex: 0 0 auto;
+}
+
+.issue-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-12);
+  font-size: var(--fs-meta);
+}
+
+.issue-number {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+}
+
+.issue-title {
+  font-family: var(--font-sans);
+  color: var(--text-secondary);
 }

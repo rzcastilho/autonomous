@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "name": "stub",
+  "label": "Stub Harness",
+  "provider": "opencode",
+  "integration": {
+    "dir": ".stub/skills",
+    "install": "stub-init --here"
+  },
+  "invocation": "$speckit-{command}",
+  "models": {
+    "accepted": ["fast", "deep"],
+    "pattern": "stub-[a-z0-9-]+",
+    "defaults": {
+      "specify": "fast",
+      "clarify": "deep",
+      "plan": "deep",
+      "tasks": "fast",
+      "analyze": "deep",
+      "implement": "stub-impl",
+      "converge": "fast",
+      "describe": "fast",
+      "auto_remediation": "deep",
+      "init": "deep"
+    },
+    "resolvable": ["fast", "deep"],
+    "resolve_env": "STUB_MODEL_{ALIAS}"
+  },
+  "approval": "permission_responder",
+  "headless_disallowed": ["spawn_agent"],
+  "credentials": {
+    "env": ["STUB_API_KEY"],
+    "login_files": [".stub/auth.json"]
+  },
+  "tools": {
+    "meta_key": null,
+    "native": {
+      "shell": "Bash",
+      "read_file": "Read"
+    }
+  },
+  "prompt_terms": {
+    "tool:Read": "read_file",
+    "tool:Write": "write_file",
+    "tool:Edit": "edit_file",
+    "tool:Bash": "shell",
+    "tool:Grep": "search",
+    "tool:Glob": "find_files",
+    "invoke:any": "$speckit-*",
+    "invoke:analyze": "$speckit-analyze"
+  },
+  "checks": []
+}

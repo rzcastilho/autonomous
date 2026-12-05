@@ -1,67 +1,58 @@
 defmodule Autonomous.PhaseSessionTest do
-  use ExUnit.Case, async: true
+  # Not async: the stall test counts agent OS processes.
+  use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
 
-  alias Jido.Harness.Event
-  alias Autonomous.{PhaseResult, PhaseSession}
+  alias Autonomous.{FakeAcp, PhaseResult, PhaseSession, SessionRequest}
 
-  defp ev(type, payload, session_id \\ nil) do
-    Event.new!(%{type: type, provider: :claude, session_id: session_id, payload: payload})
+  @moduletag :tmp_dir
+
+  setup do
+    on_exit(&FakeAcp.reset/0)
+    :ok
   end
 
   defp completed_events do
     [
-      ev(:session_started, %{}, "sess-1"),
-      ev(:output_text_delta, %{"text" => "hello"}),
-      ev(
-        :session_completed,
-        %{"result" => "hello", "num_turns" => 1, "is_error" => false},
-        "sess-1"
-      )
+      %{type: :session_started, payload: %{}, session_id: "sess-1"},
+      %{type: :output_text_delta, payload: %{"text" => "hello"}, session_id: "sess-1"},
+      %{
+        type: :session_completed,
+        payload: %{"result" => "hello", "num_turns" => 1, "is_error" => false},
+        session_id: "sess-1"
+      }
     ]
   end
 
-  # Stand-in for the SDK's transport GenServer: linked to the process that
-  # starts the stream (as `CoreTransport.start_link` is), reports to the test
-  # when `terminate/2` runs — the hook the real transport uses to kill the CLI.
-  defmodule FakeTransport do
-    use GenServer
-
-    def start_link(notify), do: GenServer.start_link(__MODULE__, notify)
-
-    @impl true
-    def init(notify), do: {:ok, notify}
-
-    @impl true
-    def terminate(reason, notify) do
-      send(notify, {:transport_terminated, self(), reason})
-      :ok
-    end
-  end
-
-  # A stream that emits `head` and then behaves like the SDK's `receive_next`
-  # on a quiet session: polls, never emits, and halts only once its transport
-  # is gone. `notify` receives the transport pid.
-  defp stuck_stream(head, notify) do
-    Stream.resource(
-      fn ->
-        {:ok, transport} = FakeTransport.start_link(notify)
-        send(notify, {:transport_started, transport})
-        {head, transport}
-      end,
-      fn
-        {[event | rest], transport} -> {[event], {rest, transport}}
-        {[], transport} = state -> poll(state, transport)
-      end,
-      fn _ -> :ok end
+  defp request(dir, deadline_ms) do
+    SessionRequest.new!(
+      prompt: "/speckit-plan go",
+      cwd: dir,
+      model: "sonnet",
+      env: %{},
+      deadline_ms: deadline_ms,
+      phase: :plan
     )
   end
 
-  defp poll(state, transport) do
-    receive do
-    after
-      20 -> if Process.alive?(transport), do: {[], state}, else: {:halt, state}
+  # Agent processes whose environment names this scenario file.
+  defp agent_pids(scenario_file) do
+    {out, _} = System.cmd("pgrep", ["-f", "fake_acp_agent.py"], stderr_to_stdout: true)
+
+    for line <- String.split(out, "\n", trim: true),
+        pid = String.trim(line),
+        match?({:ok, _}, File.read("/proc/#{pid}/environ")),
+        {:ok, env} = File.read("/proc/#{pid}/environ"),
+        String.contains?(env, scenario_file),
+        do: pid
+  end
+
+  defp await_gone(file, deadline) do
+    cond do
+      agent_pids(file) == [] -> :gone
+      System.monotonic_time(:millisecond) > deadline -> {:alive, agent_pids(file)}
+      true -> Process.sleep(100) && await_gone(file, deadline)
     end
   end
 
@@ -70,144 +61,54 @@ defmodule Autonomous.PhaseSessionTest do
              PhaseResult.reduce(completed_events())
   end
 
-  test "call_timeout/1 is strictly larger than the deadline it wraps" do
+  test "call_timeout/1 exceeds the deadline by more than the harness kill escalation" do
     assert PhaseSession.call_timeout(1_000) > 1_000
     assert PhaseSession.call_timeout(:timer.minutes(90)) > :timer.minutes(90)
+    # SIGINT + SIGTERM graces (3 s each, config :process_manager) must fit in the grace.
+    assert PhaseSession.call_grace_ms() >= 6_000 + 10_000
   end
 
-  test "a session past its deadline is cut: transport terminated, partial fold kept, classified exhausted" do
-    stream = stuck_stream([ev(:session_started, %{}, "sess-cut")], self())
+  test "a stalled session is cut at the deadline and no agent process outlives it (SC-002)",
+       %{tmp_dir: dir} do
+    file = FakeAcp.configure(FakeAcp.scenario(:stall))
+
+    result =
+      capture_log(fn ->
+        send(self(), {:result, PhaseSession.run(request(dir, 1_500), 1_500)})
+      end)
+
+    assert result =~ "exceeded"
+    assert_received {:result, %PhaseResult{} = result}
+
+    assert PhaseResult.deadline_exceeded?(result)
+    assert {:deadline_exceeded, 1_500} = result.error
+    assert PhaseResult.exhausted?(result)
+    refute PhaseResult.transient?(result)
+
+    assert :gone = await_gone(file, System.monotonic_time(:millisecond) + 15_000)
+  end
+
+  test "a session that completes leaves no agent process", %{tmp_dir: dir} do
+    file = FakeAcp.configure(FakeAcp.scenario(:default))
+
+    result = PhaseSession.run(request(dir, 20_000), 20_000)
+
+    assert result.status == :ok
+    assert :gone = await_gone(file, System.monotonic_time(:millisecond) + 15_000)
+  end
+
+  test "the deadline fires even when the stream never yields" do
+    stream = Stream.repeatedly(fn -> Process.sleep(20) end) |> Stream.reject(fn _ -> true end)
 
     result = PhaseSession.reduce(stream, 150)
 
-    assert_received {:transport_started, transport}
-    # The transport was stopped through GenServer.stop — terminate/2 ran (the
-    # real one kills the CLI there), not a bare link-propagated exit.
-    assert_received {:transport_terminated, ^transport, :normal}
-    refute Process.alive?(transport)
-
-    assert %PhaseResult{status: :error, error: {:deadline_exceeded, 150}} = result
-    assert PhaseResult.deadline_exceeded?(result)
-    # Same shape as a max-turns kill to the chunk loop: progress stands, the
-    # scope is re-dispatched or judged stuck — never retried as a server drop.
-    assert PhaseResult.exhausted?(result)
-    refute PhaseResult.transient?(result)
-    # What the cut stream had already produced is preserved for the Ledger and
-    # the transcript.
-    assert result.session_id == "sess-cut"
-    assert result.final_text =~ "cut at its 0 min deadline"
-  end
-
-  test "the deadline fires even when nothing has streamed at all" do
-    stream = stuck_stream([], self())
-
-    result = PhaseSession.reduce(stream, 100)
-
-    assert_received {:transport_terminated, _transport, :normal}
     assert PhaseResult.deadline_exceeded?(result)
     assert result.session_id == nil
-  end
-
-  # ---- session death (034) ------------------------------------------------
-
-  # Stand-in for the SDK client that died during initialize: linked to the
-  # process pulling the stream, stops abnormally with a ProcessExit-shaped term.
-  defmodule DyingClient do
-    use GenServer
-
-    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
-
-    @impl true
-    def init(opts) do
-      send(self(), :die)
-      {:ok, opts}
-    end
-
-    @impl true
-    def handle_info(:die, opts) do
-      Process.sleep(Keyword.get(opts, :after_ms, 0))
-
-      {:stop,
-       {:initialize_failed,
-        {:channel_exit, {:process_exit, %{status: 1, stderr: "Invalid JSON in ~/.claude.json\n"}}}},
-       opts}
-    end
-  end
-
-  defp dying_stream(head, opts \\ []) do
-    Stream.resource(
-      fn ->
-        {:ok, client} = DyingClient.start_link(opts)
-        {head, client}
-      end,
-      fn
-        {[event | rest], client} -> {[event], {rest, client}}
-        {[], client} = state -> poll(state, client)
-      end,
-      fn _ -> :ok end
-    )
-  end
-
-  test "a client dying before any event fails fast as :start_failed; the caller survives" do
-    log =
-      capture_log(fn ->
-        t0 = System.monotonic_time(:millisecond)
-        result = PhaseSession.reduce(dying_stream([]), :timer.seconds(60))
-        elapsed = System.monotonic_time(:millisecond) - t0
-
-        send(self(), {:result, result, elapsed})
-      end)
-
-    assert_received {:result, result, elapsed}
-    assert elapsed < 5_000
-
-    assert %PhaseResult{
-             status: :error,
-             error: {:session_died, :start_failed, "Invalid JSON in ~/.claude.json"}
-           } = result
-
-    refute PhaseResult.transient?(result)
-    refute PhaseResult.deadline_exceeded?(result)
-    assert Process.alive?(self())
-    # I4: one warning naming kind and excerpt
-    assert log =~ "start_failed"
-    assert log =~ "Invalid JSON in ~/.claude.json"
-    assert length(Regex.scan(~r/harness session died/, log)) == 1
-  end
-
-  test "a client dying after the first event is :ended_early and keeps the session id" do
-    stream = dying_stream([ev(:session_started, %{}, "sess-early")], after_ms: 50)
-
-    capture_log(fn ->
-      send(self(), {:result, PhaseSession.reduce(stream, :timer.seconds(60))})
-    end)
-
-    assert_received {:result, result}
-
-    assert %PhaseResult{error: {:session_died, :ended_early, _}, session_id: "sess-early"} =
-             result
-  end
-
-  test "caller death mid-fold stops the transport through terminate/2 (no orphan CLI)" do
-    test_pid = self()
-
-    caller =
-      spawn(fn ->
-        PhaseSession.reduce(stuck_stream([ev(:session_started, %{}, "s")], test_pid), 60_000)
-      end)
-
-    assert_receive {:transport_started, transport}, 2_000
-    Process.exit(caller, :kill)
-
-    assert_receive {:transport_terminated, ^transport, :normal}, 2_000
-    refute Process.alive?(transport)
   end
 
   test "a normal session leaves the SessionSup supervisor untouched" do
     sup = Process.whereis(Autonomous.SessionSup)
     PhaseSession.reduce(completed_events(), 5_000)
-    stream = stuck_stream([], self())
-    PhaseSession.reduce(stream, 100)
     assert Process.whereis(Autonomous.SessionSup) == sup
     assert Process.alive?(sup)
   end

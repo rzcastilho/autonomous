@@ -1,40 +1,10 @@
 defmodule Autonomous.RunSpecAttachmentsTest do
-  # async: false — swaps the global :jido_claude sdk_module and :autonomous app
+  # async: false — swaps the global fake ACP provider and :autonomous app
   # env (repo/worktree_root) and drives the fixed-name Coordinator.
   use Autonomous.StoreCase, async: false
 
   alias Autonomous.AttachmentFixtures, as: Fx
-  alias Autonomous.SingleSpec
-
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(prompt, opts) do
-      Autonomous.FakeArtifacts.write(prompt, opts)
-
-      text =
-        cond do
-          String.contains?(prompt, "clarify reviewer") -> "Clarified: no ambiguity remains."
-          String.contains?(prompt, "/speckit-analyze") -> ~s({"summary":"clean","findings":[]})
-          true -> "Phase completed."
-        end
-
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => text}},
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.05},
-          raw: %{}
-        }
-      ]
-    end
-  end
+  alias Autonomous.{FakeAcp, SingleSpec}
 
   defp git!(repo, args),
     do: {_, 0} = System.cmd("git", ["-C", repo | args], stderr_to_stdout: true)
@@ -51,7 +21,6 @@ defmodule Autonomous.RunSpecAttachmentsTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     if gitignore, do: File.write!(Path.join(repo, ".gitignore"), gitignore)
     git!(repo, ["add", "-A"])
     git!(repo, ["commit", "-q", "-m", "base"])
@@ -84,14 +53,24 @@ defmodule Autonomous.RunSpecAttachmentsTest do
   end
 
   setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
+    FakeAcp.configure(%{
+      sessions: [
+        %{
+          steps: [
+            %{phase_artifacts: true},
+            %{text: "Phase completed."},
+            %{usage: %{cost: 0.05}}
+          ],
+          stop_reason: "end_turn"
+        }
+      ],
+      rules: [
+        %{match: "clarify reviewer", steps: [%{text: "Clarified: no ambiguity remains."}]},
+        %{match: "/speckit-analyze", steps: [%{text: ~s({"summary":"clean","findings":[]})}]}
+      ]
+    })
 
-    on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-    end)
+    on_exit(&FakeAcp.reset/0)
 
     dir = Path.join(System.tmp_dir!(), "rsa_files_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)

@@ -7,15 +7,14 @@ defmodule Autonomous.ConfigTest do
     assert Config.repo() == "."
     assert Config.breakdown_dir() == "docs/breakdown"
     assert Config.worktree_root() == "../.speckit-worktrees"
-    assert Config.implement_max_turns() == 200
     assert Config.implement_no_progress_limit() == 3
 
     # Empty by default: plan derives the stack from the target's own
-    # constitution/manifest. Set per-target via AUTONOMOUS_PLAN_STACK — a stack that
+    # constitution/manifest. Set per-target via run.plan_stack in .autonomous.toml — a stack that
     # contradicts the target makes plan refuse and ask an unanswerable question.
     assert Config.plan_stack() == []
 
-    assert Config.speckit_version() == "v0.12.11"
+    assert Config.speckit_version() == "v1.4.2"
     assert is_map(Config.models())
   end
 
@@ -48,6 +47,42 @@ defmodule Autonomous.ConfigTest do
           assert_raise ArgumentError, ~r/must be a positive integer/, fn ->
             apply(Config, fun, [])
           end
+        end
+      end
+    end
+  end
+
+  describe "issue limits (051)" do
+    @issue_keys [:issue_body_max_bytes, :issue_read_timeout_ms]
+
+    setup do
+      prior = for k <- @issue_keys, do: {k, Application.fetch_env(:autonomous, k)}
+
+      on_exit(fn ->
+        for {k, v} <- prior do
+          case v do
+            {:ok, val} -> Application.put_env(:autonomous, k, val)
+            :error -> Application.delete_env(:autonomous, k)
+          end
+        end
+      end)
+
+      for k <- @issue_keys, do: Application.delete_env(:autonomous, k)
+      :ok
+    end
+
+    test "defaults, override and bad value" do
+      assert Config.issue_body_max_bytes() == 65_536
+      assert Config.issue_read_timeout_ms() == 15_000
+
+      Application.put_env(:autonomous, :issue_body_max_bytes, 100)
+      assert Config.issue_body_max_bytes() == 100
+
+      for k <- @issue_keys, bad <- [0, -1, "10", nil] do
+        Application.put_env(:autonomous, k, bad)
+
+        assert_raise ArgumentError, ~r/#{k}.*must be a positive integer/, fn ->
+          apply(Config, k, [])
         end
       end
     end
@@ -98,18 +133,17 @@ defmodule Autonomous.ConfigTest do
       end
     end
 
-    test "session_max_line_bytes derives from the per-file limit" do
-      # 6 MB -> 8 MB of base64, twice, plus 512 KiB: just under the 16 MiB ceiling
-      assert Config.session_max_line_bytes() == 2 * 8_000_000 + 524_288
-      assert Config.session_max_line_bytes() < 16_777_216
-
-      Application.put_env(:autonomous, :attachment_max_file_bytes, 3_000)
-      assert Config.session_max_line_bytes() == 2 * 4_000 + 524_288
+    test "acp_frame_bytes reads the harness frame limit" do
+      assert Config.acp_frame_bytes() == 16_777_216
     end
 
-    test "session_max_line_bytes never exceeds the transport's 16 MiB line ceiling" do
+    test "per-file maximum derives from the frame limit and clamps (065, R10)" do
+      # floor((16 MiB - 512 KiB) / 2 * 3/4)
+      assert Autonomous.Attachments.Limits.max_file_bytes(16_777_216) == 6_094_848
+      assert Config.attachment_max_file_bytes() == 6_000_000
+
       Application.put_env(:autonomous, :attachment_max_file_bytes, 10_000_000)
-      assert Config.session_max_line_bytes() == 16_777_216
+      assert Config.attachment_max_file_bytes() == 6_094_848
     end
   end
 
@@ -121,6 +155,49 @@ defmodule Autonomous.ConfigTest do
   test "model_for/1 raises on an unconfigured phase" do
     assert_raise ArgumentError, ~r/no model configured for phase :bogus/, fn ->
       Config.model_for(:bogus)
+    end
+  end
+
+  describe ":init route (feature 061)" do
+    setup do
+      prior_models = Application.fetch_env(:autonomous, :models)
+      prior_costs = Application.fetch_env(:autonomous, :cost_estimates)
+
+      on_exit(fn ->
+        restore(:models, prior_models)
+        restore(:cost_estimates, prior_costs)
+      end)
+    end
+
+    defp restore(key, {:ok, v}), do: Application.put_env(:autonomous, key, v)
+    defp restore(key, :error), do: Application.delete_env(:autonomous, key)
+
+    test "model_for(:init) defaults to opus and follows a configured route" do
+      assert Config.model_for(:init) == "opus"
+
+      Application.put_env(:autonomous, :models, Map.put(Config.models(), :init, "sonnet"))
+      assert Config.model_for(:init) == "sonnet"
+    end
+
+    test "cost_estimate(:init) defaults to 0.60 and follows a configured value" do
+      assert Config.cost_estimate(:init) == 0.60
+
+      Application.put_env(
+        :autonomous,
+        :cost_estimates,
+        Map.put(Application.fetch_env!(:autonomous, :cost_estimates), :init, 1.25)
+      )
+
+      assert Config.cost_estimate(:init) == 1.25
+    end
+
+    test "the shared models map has no :init key by default" do
+      refute Map.has_key?(Config.models(), :init)
+    end
+
+    test "Cost.for_phase(:init, …) falls back to the :init estimate" do
+      assert Autonomous.Cost.for_phase(:init, %Autonomous.PhaseResult{cost_usd: nil}) ==
+               {0.60, :estimate}
     end
   end
 

@@ -36,7 +36,9 @@ defmodule Autonomous.CoordinatorProbeTest do
   test "exit mid-call is :down" do
     {:ok, pid} = Stub.start_link(:crash)
     Process.flag(:trap_exit, true)
-    capture_log(fn -> assert {:error, :down} = CoordinatorProbe.status(pid, 200) end)
+    # The crash is immediate; the timeout only has to outlast a loaded scheduler
+    # (200 ms came back `{:error, :timeout}` under the async full suite).
+    capture_log(fn -> assert {:error, :down} = CoordinatorProbe.status(pid, 5_000) end)
   end
 
   test "dead pid is :none" do

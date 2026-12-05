@@ -66,7 +66,6 @@ defmodule AutonomousTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["init", "-q", "-b", "main"])
     git!(repo, ["config", "user.email", "t@e.com"])
     git!(repo, ["config", "user.name", "T"])
@@ -80,7 +79,12 @@ defmodule AutonomousTest do
   defp with_broken_harness do
     original = Application.get_env(:jido_harness, :providers)
     Application.put_env(:jido_harness, :providers, %{})
-    on_exit(fn -> Application.put_env(:jido_harness, :providers, original) end)
+
+    on_exit(fn ->
+      if original == nil,
+        do: Application.delete_env(:jido_harness, :providers),
+        else: Application.put_env(:jido_harness, :providers, original)
+    end)
   end
 
   defp point_config_at(repo, root) do

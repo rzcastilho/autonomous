@@ -790,4 +790,61 @@ defmodule Autonomous.ChunkingTest do
                Chunking.next(state, %{outcome: :ok})
     end
   end
+
+  describe "row M — missing dependency (063)" do
+    @missing ["libpq-dev"]
+    @reason {:needs_human, {:missing_dependencies, ["libpq-dev"]}}
+
+    defp dispatched_first_m do
+      {:dispatch, _scope, state1} = Chunking.next(Chunking.start(five_phase_plan()), %{})
+      state1
+    end
+
+    test "escalates and does not dispatch another session" do
+      state1 = dispatched_first_m()
+
+      assert {:escalated, @reason, state2} =
+               Chunking.next(state1, %{outcome: :ok, missing_dependencies: @missing})
+
+      assert state2.sessions_used == state1.sessions_used
+    end
+
+    test "wins over the background-wait and outcome rows" do
+      state1 = dispatched_first_m()
+
+      assert {:escalated, @reason, _} =
+               Chunking.next(state1, %{
+                 outcome: :error,
+                 missing_dependencies: @missing,
+                 backgrounded: ["mix test"]
+               })
+
+      assert {:escalated, @reason, _} =
+               Chunking.next(state1, %{
+                 outcome: :exhausted,
+                 missing_dependencies: @missing
+               })
+    end
+
+    test "loses to branch drift and session death" do
+      state1 = dispatched_first_m()
+      d = %{expected: "feature/001-s", observed: "other"}
+
+      assert {:failed, {:branch_drift, :implement, ^d}, _} =
+               Chunking.next(state1, %{
+                 outcome: :error,
+                 branch_drift: d,
+                 missing_dependencies: @missing
+               })
+
+      died = %{kind: :start_failed, excerpt: "corrupt config"}
+
+      assert {:dispatch, _, _} =
+               Chunking.next(state1, %{
+                 outcome: :error,
+                 session_died: died,
+                 missing_dependencies: @missing
+               })
+    end
+  end
 end

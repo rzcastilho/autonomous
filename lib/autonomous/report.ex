@@ -4,7 +4,7 @@ defmodule Autonomous.Report do
   surface. Pure — takes the snapshot map, returns a string.
   """
 
-  alias Autonomous.PublishOutcome
+  alias Autonomous.{Config, HarnessNote, PublishOutcome}
 
   @doc "Format a `Coordinator.status/0` snapshot as a table."
   @spec format_status(map()) :: String.t()
@@ -26,8 +26,9 @@ defmodule Autonomous.Report do
       table([["FEATURE", "SPEC", "STATUS", "ELAPSED"] | rows]),
       "",
       "totals: #{format_totals(Map.get(snapshot, :totals, %{}))}",
-      "spend:  $#{fmt_spend(Map.get(snapshot, :spend, 0.0))}",
+      "spend:  $#{fmt_spend(Map.get(snapshot, :spend, 0.0))}#{spend_suffix(snapshot)}",
       advanced_line(snapshot),
+      harnesses_lines(snapshot),
       awaiting_line(snapshot),
       clarify_line(snapshot),
       stopped_line(snapshot),
@@ -59,6 +60,20 @@ defmodule Autonomous.Report do
     |> Enum.map_join("  ", fn {status, n} -> "#{status}=#{n}" end)
   end
 
+  # 065: the share of the spend that is not a reported figure, when there is one. Absent
+  # when everything was reported (the pre-065 line, byte for byte).
+  defp spend_suffix(snapshot) do
+    kinds = Map.get(snapshot, :spend_kinds) || %{}
+
+    parts =
+      for {kind, label} <- [estimate: "estimated", tokens: "from tokens"],
+          amount = Map.get(kinds, kind, 0),
+          amount > 0,
+          do: "#{label} $#{fmt_spend(amount * 1.0)}"
+
+    if parts == [], do: "", else: " (#{Enum.join(parts, ", ")})"
+  end
+
   defp fmt_spend(n) when is_float(n), do: :erlang.float_to_binary(n, decimals: 2)
   defp fmt_spend(n), do: to_string(n)
 
@@ -68,6 +83,22 @@ defmodule Autonomous.Report do
     case Map.get(snapshot, :report) do
       %{advanced_with_findings: [_ | _] = ids} ->
         "advanced: #{Enum.join(ids, ", ")}   (proceeded past unresolved findings)"
+
+      _ ->
+        nil
+    end
+  end
+
+  # 066 (FR-010): one `harnesses:` line per feature that ran any attempt on a harness other than
+  # the default; absent otherwise, so a Claude-only report is the pre-066 text byte for byte.
+  defp harnesses_lines(snapshot) do
+    case Map.get(snapshot, :report) do
+      %{harnesses: %{} = by_feature} when map_size(by_feature) > 0 ->
+        by_feature
+        |> Enum.sort_by(fn {id, _} -> id end)
+        |> Enum.map_join("\n", fn {id, attempts} ->
+          "harnesses: " <> HarnessNote.report_line(id, attempts)
+        end)
 
       _ ->
         nil
@@ -113,6 +144,14 @@ defmodule Autonomous.Report do
   def format_reason({:needs_human, :restart}),
     do: "needs human — orchestrator restarted while awaiting answers"
 
+  # 063: a session named what the fixed environment lacks; `[]` when the
+  # section held no parseable bullet.
+  def format_reason({:needs_human, {:missing_dependencies, [_ | _] = names}}),
+    do: "needs human — missing dependencies: " <> Enum.join(names, ", ")
+
+  def format_reason({:needs_human, {:missing_dependencies, []}}),
+    do: "needs human — see ## NEEDS HUMAN in spec.md"
+
   def format_reason({:empty_checkpoint, phase}), do: "#{phase} committed no change"
 
   # 032: a session that ended waiting on a command the CLI moved to the background.
@@ -150,6 +189,58 @@ defmodule Autonomous.Report do
       "from the committed pack; #{tail}. Trust it, then resume/2."
   end
 
+  # 066 (FR-007, FR-008): a routed harness the target or the container cannot serve. Refused at
+  # start, before anything is created.
+  def format_reason({:harness_integration_missing, harness, dir, hint}),
+    do:
+      "harness #{harness_label(harness)}: #{dir} missing in the target; install it with: #{hint}"
+
+  def format_reason({:harness_credentials_missing, harness, names}),
+    do:
+      "harness #{harness_label(harness)}: no usable credentials " <>
+        "(set one of #{Enum.join(names_env(names), ", ")}" <>
+        "#{login_hint(names)})"
+
+  def format_reason({:harness_not_installed, harness, _why}),
+    do: "harness #{harness_label(harness)}: the CLI is not installed or is not compatible"
+
+  def format_reason({:init_harness_unready, problem}),
+    do: format_reason(problem) <> "\ninit needs its harness ready; nothing was started"
+
+  # 066: the `harness:` run option names something the catalog or a routed model rule refuses
+  # (contracts/target-file-run-harness.md). Same per-key text as the file validator; nothing was
+  # created.
+  def format_reason({:run_harness_invalid, violations}) do
+    lines =
+      Enum.map(violations, fn
+        {key, _value, :unknown_key} -> "  #{key}: unknown key"
+        {key, value, reason} -> "  #{key}: #{inspect(value)} #{reason}"
+      end)
+
+    Enum.join(
+      ["autonomous: the harness option is invalid; nothing was started"] ++
+        lines ++ ["fix the harness option and retry"],
+      "\n"
+    )
+  end
+
+  # 059: the `[run]` snapshot handed to the container carries a value the orchestrator rejects
+  # (contracts/run-defaults-json.md Boot). Every violation is listed; boot stops.
+  def format_reason({:run_defaults_invalid, violations}) do
+    lines =
+      Enum.map(violations, fn
+        {key, _value, :unknown_key} -> "  #{key}: unknown key"
+        {key, value, :malformed} -> "  #{key}: #{inspect(value)} is not a run-defaults document"
+        {key, value, reason} -> "  #{key}: #{inspect(value)} #{reason}"
+      end)
+
+    Enum.join(
+      ["autonomous: the [run] snapshot from .autonomous.toml is invalid; nothing was started"] ++
+        lines ++ ["fix .autonomous.toml and restart the container"],
+      "\n"
+    )
+  end
+
   # 039: a refused start/continue names the retired key and why it is gone
   # (contracts/run-start.md § 1).
   def format_reason({:retired_option, :budget_usd}),
@@ -174,10 +265,89 @@ defmodule Autonomous.Report do
       "attachments changed since the run started: " <>
         Enum.join(names, ", ") <> " (resume with the original files)"
 
+  # 051: start from a GitHub issue. Each refusal names the cause and the remedy.
+  def format_reason({:issue, {:malformed, input}}),
+    do: "issue #{inspect(input)} is not an issue reference — use 42, #42 or the issue URL"
+
+  def format_reason({:issue, {:pull_request, n}}),
+    do: "##{n} is a pull request, not an issue — name an issue with the :issue option"
+
+  def format_reason({:issue, {:other_repository, given, target}}),
+    do:
+      "issue belongs to #{issue_repo(given)}, not the target #{issue_repo(target)} — " <>
+        "use an issue of #{issue_repo(target)}"
+
+  def format_reason({:issue, {:unsupported_remote, url}}),
+    do:
+      "the pr_remote URL #{inspect(mask_issue(url))} is not a GitHub repository URL — " <>
+        "set pr_remote to the GitHub remote"
+
+  def format_reason({:issue, {:not_found, n}}),
+    do: "issue ##{n} was not found in the target repository — check the number"
+
+  def format_reason({:issue, {:closed, n}}),
+    do: "issue ##{n} is closed — reopen it or pick an open issue"
+
+  def format_reason({:issue, {:unreadable, detail}}),
+    do:
+      "could not read the issue: #{issue_detail(detail)} — " <>
+        "check the gh login (GH_TOKEN or the host gh login) and the network"
+
+  def format_reason({:issue, {:already_started, %{} = info}}) do
+    pr = if info[:pr_url], do: " (PR #{info.pr_url})", else: ""
+
+    "issue already started: feature #{info.feature_id} in run #{info.run_id} is " <>
+      "#{info.status}#{pr} — continue_run/1 or end_run/1 that run, or merge/close its pull request"
+  end
+
+  def format_reason({:issue, {:leftover_worktree, %{} = info}}) do
+    "issue has a leftover worktree from feature #{info.feature_id} (run #{info.run_id}, " <>
+      "#{info.status}): #{info.path} — a new start would collide with it. Inspect it, then free it " <>
+      "with Autonomous.resolve(#{inspect(info.feature_id)}) or " <>
+      "`git worktree remove #{info.path}` (and delete its branch to start clean)"
+  end
+
+  def format_reason({:issue, other}),
+    do: "issue start refused: #{mask_issue(inspect(other))}"
+
   def format_reason({:preflight, problems}) when is_list(problems),
     do: "preflight failed: " <> Enum.map_join(problems, "; ", &format_reason/1)
 
-  # 044: target-pack refusals (preflight and supply).
+  # 048: publishing credentials. The term stays a 3-tuple; the text names the
+  # `pr_remote` config key rather than embedding the remote URL.
+  def format_reason({:publish_credential_missing, :push, :no_agent}),
+    do:
+      "push has no credential: no SSH agent forwarded " <>
+        "(start an agent and ssh-add a key on the host, or set GH_TOKEN in .env)"
+
+  def format_reason({:publish_credential_missing, :push, :agent_no_keys}),
+    do:
+      "push has no credential: the SSH agent holds no keys " <>
+        "(ssh-add on the host, or set GH_TOKEN in .env)"
+
+  def format_reason({:publish_credential_missing, :push, :agent_unreachable}),
+    do:
+      "push has no credential: the SSH agent socket is not reachable " <>
+        "(restart the container, or set GH_TOKEN in .env)"
+
+  def format_reason({:publish_credential_missing, :push, :https_remote_no_token}),
+    do:
+      "push has no credential: the pr_remote URL is HTTPS and GH_TOKEN is unset " <>
+        "(set GH_TOKEN in .env, or switch the remote to SSH)"
+
+  def format_reason({:publish_credential_missing, :pr, :no_login}),
+    do:
+      "PR creation has no credential: no gh login " <>
+        "(gh auth login on the host, or set GH_TOKEN in .env)"
+
+  def format_reason({:publish_credential_missing, :pr, :keyring_only}),
+    do:
+      "PR creation has no credential: the host gh login is in the OS keyring " <>
+        "(set GH_TOKEN in .env)"
+
+  # Target-pack refusals from earlier releases (the pack marker, its contract
+  # and the legacy hook/deny checks are gone). Nothing produces these any more;
+  # they render older records.
   def format_reason({:pack_outdated, rel, hint}), do: "#{rel}: #{hint}"
   def format_reason({:pack_local_tracked, rel, hint}), do: "#{rel} is tracked: #{hint}"
 
@@ -209,6 +379,84 @@ defmodule Autonomous.Report do
   def format_reason(:deadline_exceeded), do: "deadline exceeded"
   def format_reason(:exhausted), do: "turn budget exhausted"
   def format_reason(:incomplete_session), do: "session ended with work outstanding"
+
+  # 061: `init` preparation failures that are not refusals (the worktree or a state file
+  # could not be written). Each ends with the next action.
+  def format_reason({:init_worktree_add, output}),
+    do:
+      "could not create the init worktree: #{output}; " <>
+        "nothing was committed; fix the cause and run init again"
+
+  def format_reason({:init_state_write, {path, posix}}),
+    do:
+      "could not write #{path}: #{posix_text(posix)}; " <>
+        "nothing was committed; fix the cause and run init again"
+
+  def format_reason({:init_state_write, reason}),
+    do:
+      "could not write the init state: #{posix_text(reason)}; " <>
+        "nothing was committed; fix the cause and run init again"
+
+  # 061: `init` refusals before any session (contracts/init-session.md). Each ends with the
+  # next action; the repository is the instance's target checkout.
+  def format_reason({:init_fetch_failed, remote, tail}) do
+    secs = max(div(Config.refresh_base_timeout_ms(), 1000), 1)
+
+    "could not fetch #{remote} within #{secs}s: #{tail}; " <>
+      "check the remote and its credentials, then run init again"
+  end
+
+  def format_reason({:init_base_missing, remote_ref}),
+    do:
+      "#{remote_ref} does not exist after the fetch; " <>
+        "push the base branch or set the PR base, then run init again"
+
+  def format_reason({:init_file_exists, remote_ref}) do
+    repo = init_repo()
+
+    "#{remote_ref} already has .autonomous.toml; pull it into #{repo} " <>
+      "and start with: scripts/autonomous console --target #{repo}"
+  end
+
+  # Feature 062 (contracts/init-preflight.md "Rendered lines"). One line per credential problem
+  # (the feature-run wording), then the closing line; multi-line by design.
+  def format_reason({:init_publish_credential, problems}) when is_list(problems) do
+    Enum.map_join(
+      problems,
+      "\n",
+      &format_reason/1
+    ) <> "\ninit needs both credentials to open its pull request; nothing was started"
+  end
+
+  def format_reason({:init_pr_open, urls}) when is_list(urls) do
+    Enum.map_join(urls, "\n", fn url ->
+      "pull request #{url} from autonomous-init is still open; review or close it, then run init again"
+    end)
+  end
+
+  def format_reason({:init_lookup_failed, remote, :pull_request, tail}),
+    do:
+      "could not look up pull requests from autonomous-init on #{remote}: #{tail}; " <>
+        "check the remote and the gh login, then run init again"
+
+  def format_reason({:init_lookup_failed, remote, :remote_branch, tail}),
+    do:
+      "could not look up branch autonomous-init on #{remote}: #{tail}; " <>
+        "check the remote and its credentials, then run init again"
+
+  def format_reason({:init_leftover, :remote_branch, %{remote: remote, repo: repo, base: base}}),
+    do:
+      "branch #{remote}/autonomous-init exists with no open pull request; " <>
+        "open one with: cd #{repo} && gh pr create --head autonomous-init --base #{base} --fill, " <>
+        "or delete it with: git -C #{repo} push #{remote} --delete autonomous-init"
+
+  def format_reason({:init_leftover, kind, name}) when kind in [:branch, :worktree] do
+    repo = init_repo()
+
+    "#{kind} #{name} is left from a previous init; review it, or remove it with: " <>
+      "git -C #{repo} worktree remove #{leftover_worktree(kind, name)} && " <>
+      "git -C #{repo} branch -D autonomous-init"
+  end
 
   def format_reason({:session_died, kind}) when kind in [:start_failed, :ended_early],
     do: "session #{died_phrase(kind)}"
@@ -326,4 +574,59 @@ defmodule Autonomous.Report do
   defp attachment_commit_reason({:missing_payload, name}), do: "no content for #{name}"
   defp attachment_commit_reason({:git_failed, code, out}), do: "git exited #{code}: #{out}"
   defp attachment_commit_reason(other), do: format_reason(other)
+
+  defp issue_repo(%{host: _, owner: _, repo: _} = r), do: Autonomous.IssueRef.format_repo(r)
+  defp issue_repo(other) when is_binary(other), do: other
+  defp issue_repo(other), do: inspect(other)
+
+  defp issue_detail(:timeout), do: "timed out"
+  defp issue_detail(:busy), do: "another start of this issue is in progress — try again shortly"
+  defp issue_detail(:bad_response), do: "unexpected response from GitHub"
+  defp issue_detail(:no_default_branch), do: "the repository has no default branch"
+
+  defp issue_detail({:gh_failed, code, excerpt}),
+    do: "gh exited #{code}: #{mask_issue(excerpt)}"
+
+  defp issue_detail({:api, messages}) when is_list(messages),
+    do: "GitHub said: " <> mask_issue(Enum.join(messages, "; "))
+
+  defp issue_detail({:pr_state, reason}),
+    do:
+      "could not read the state of the issue's earlier pull request (#{mask_issue(inspect(reason))})"
+
+  defp issue_detail(other), do: mask_issue(inspect(other))
+
+  defp mask_issue(text) when is_binary(text),
+    do: Autonomous.CredentialMask.mask(text, Autonomous.CredentialMask.pairs())
+
+  defp init_repo, do: Config.repo() |> Path.expand()
+
+  # The worktree path to remove: the named one, else the init worktree of this instance.
+  defp leftover_worktree(:worktree, path), do: path
+
+  defp leftover_worktree(:branch, _) do
+    identity = Autonomous.Instance.current()
+    Autonomous.Init.Prepare.worktree_path(Config.autonomous_root(), identity.segment)
+  end
+
+  # The label a description gives its harness, falling back to the name (a harness that left the
+  # catalog since the record was written still renders).
+  defp harness_label(name) do
+    case Autonomous.HarnessCatalog.fetch(name) do
+      {:ok, d} -> d.label
+      :error -> name
+    end
+  end
+
+  # `credentials.env ++ credentials.login_files`: variable names (upper case, no `/` or `.`)
+  # first, login files after.
+  defp names_env(names), do: Enum.filter(names, &env_name?/1)
+  defp env_name?(name), do: name =~ ~r/^[A-Z][A-Z0-9_]*$/
+
+  defp login_hint(names) do
+    case Enum.reject(names, &env_name?/1) do
+      [] -> ""
+      files -> ", or log in: #{Enum.join(files, ", ")}"
+    end
+  end
 end

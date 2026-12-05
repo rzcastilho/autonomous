@@ -3,25 +3,22 @@ defmodule Autonomous.Config do
   Typed accessors over `config :autonomous` (see `config/config.exs`).
 
   All reads go through `Application.get_env/3` so tests can override values with
-  `Application.put_env/3`. Model values are full model strings (not CLI aliases)
-  for reproducibility.
+  `Application.put_env/3`. Model values are the routed harness's own names (for Claude
+  Code the CLI aliases `opus`/`sonnet`, not full model strings); defaults come from the
+  harness descriptions (feature 066) and reproducibility from each harness's
+  `models.resolve_env` variables.
   """
+
+  alias Autonomous.{HarnessCatalog, HarnessDescription}
 
   @app :autonomous
 
-  # Aliases, not full strings — the pinned ClaudeAgentSDK catalog validates
-  # against these (see config/config.exs). Pin reproducibility via
-  # ANTHROPIC_DEFAULT_*_MODEL env vars.
-  @default_models %{
-    specify: "sonnet",
-    clarify: "opus",
-    plan: "opus",
-    tasks: "sonnet",
-    analyze: "opus",
-    implement: "sonnet",
-    converge: "sonnet",
-    describe: "sonnet"
-  }
+  # The routed phases `models/0` reports (feature 065 routing; `init` is outside on purpose:
+  # `models/0` feeds RunDefaults, LiveConfig and every recorded run setting, none of which may
+  # gain an `init` entry). Defaults live in the harness descriptions (066), not here.
+  @routed_phases ~w(specify clarify plan tasks analyze implement converge describe)a
+
+  @default_init_cost_estimate 0.60
 
   @doc "Path to the target Spec Kit repo the orchestrator drives."
   @spec repo() :: String.t()
@@ -65,48 +62,78 @@ defmodule Autonomous.Config do
   @spec specs_root() :: String.t()
   def specs_root, do: get(:specs_root, "specs/autonomous")
 
-  @doc "Full per-phase model routing map."
-  @spec models() :: %{atom() => String.t()}
-  def models, do: get(:models, @default_models)
+  @doc """
+  The explicitly chosen models (`config :autonomous, :models`): what a run option, a live edit or
+  `[run.models]` set. Defaults are not in it — they belong to the harness each phase routes to
+  (`HarnessDescription.models.defaults`, feature 066), so a default of one harness can never
+  reach another.
+  """
+  @spec explicit_models() :: %{atom() => String.t()}
+  def explicit_models, do: get(:models, %{})
 
   @doc """
-  Full model string for a phase. Raises if the phase has no configured model —
-  a missing route is a config bug, not a silent fallback.
+  Per-phase model map for a run on the default harness: the explicit choice, else that
+  harness's default, for each routed phase. (`init` is not part of it.)
   """
-  @spec model_for(atom()) :: String.t()
-  def model_for(phase) when is_atom(phase) do
-    case Map.fetch(models(), phase) do
+  @spec models() :: %{atom() => String.t()}
+  def models do
+    Map.new(@routed_phases, fn phase -> {phase, model_for(phase)} end)
+    |> Map.merge(Map.drop(explicit_models(), [:init]))
+  end
+
+  @doc """
+  Model for a phase or session key on `harness` (default: the built-in default harness): the
+  explicit choice, else that harness's default for `phase`. Raises if there is neither — a
+  missing route is a config bug, not a silent fallback.
+  """
+  @spec model_for(atom(), String.t() | nil) :: String.t()
+  def model_for(phase, harness \\ nil) when is_atom(phase) do
+    case Map.fetch(explicit_models(), phase) do
       {:ok, model} ->
         model
 
       :error ->
-        raise ArgumentError,
-              "no model configured for phase #{inspect(phase)}; " <>
-                "known phases: #{inspect(Map.keys(models()))}"
+        default_model(harness || HarnessCatalog.default_name(), phase) ||
+          raise ArgumentError,
+                "no model configured for phase #{inspect(phase)}; " <>
+                  "known phases: #{inspect(@routed_phases ++ [:init])}"
     end
   end
 
-  @valid_models ~w(opus sonnet)
+  @doc "The default model of `harness` for `phase` (a `models.defaults` key), or `nil`."
+  @spec default_model(String.t(), atom()) :: String.t() | nil
+  def default_model(harness, phase),
+    do:
+      harness
+      |> HarnessCatalog.fetch!()
+      |> Map.fetch!(:models)
+      |> Map.fetch!(:defaults)
+      |> Map.get(phase)
 
-  @doc "The CLI model aliases accepted by `remediation_model/2`'s `override` arg."
-  @spec valid_models() :: [String.t()]
-  def valid_models, do: @valid_models
+  @doc "The model names `harness` (default: the built-in default) accepts by list."
+  @spec valid_models(String.t() | nil) :: [String.t()]
+  def valid_models(harness \\ nil),
+    do: HarnessCatalog.fetch!(harness || HarnessCatalog.default_name()).models.accepted
 
   @doc """
-  Resolve the model for a pre-phase remediation step: an explicit `override`
-  alias wins; `nil` defaults to `model_for(target_phase)` (FR-011). An unknown
-  override alias is rejected loudly rather than silently defaulted (Principle
-  II) — the pinned SDK catalog only accepts `opus`/`sonnet`.
+  Resolve the model for a pre-phase remediation step: an explicit `override` wins when the
+  harness accepts it; `nil` defaults to `model_for(target_phase)` (FR-011). An unacceptable
+  override is rejected loudly rather than silently defaulted (Principle II).
   """
-  @spec remediation_model(atom(), String.t() | nil) ::
+  @spec remediation_model(atom(), String.t() | nil, String.t() | nil) ::
           {:ok, String.t()} | {:error, {:unknown_model, String.t()}}
-  def remediation_model(target_phase, nil) when is_atom(target_phase),
-    do: {:ok, model_for(target_phase)}
+  def remediation_model(target_phase, override, harness \\ nil)
 
-  def remediation_model(_target_phase, override) when override in @valid_models,
-    do: {:ok, override}
+  def remediation_model(target_phase, nil, harness) when is_atom(target_phase),
+    do: {:ok, model_for(target_phase, harness)}
 
-  def remediation_model(_target_phase, override), do: {:error, {:unknown_model, override}}
+  def remediation_model(_target_phase, override, harness) do
+    d = HarnessCatalog.fetch!(harness || HarnessCatalog.default_name())
+
+    if HarnessDescription.accepts_model?(d, override),
+      do: {:ok, override},
+      else: {:error, {:unknown_model, override}}
+  end
 
   @doc "Ordered plan stack passed to the plan phase."
   @spec plan_stack() :: [String.t()]
@@ -115,6 +142,14 @@ defmodule Autonomous.Config do
   @doc "Root base branch for the first feature's PR in the stacked workflow."
   @spec pr_base() :: String.t()
   def pr_base, do: get(:pr_base, "main")
+
+  @doc "Whether a fresh feature forks from the freshly fetched remote base (051)."
+  @spec refresh_base?() :: boolean()
+  def refresh_base?, do: get(:refresh_base, true)
+
+  @doc "Upper bound (ms) on the fetch behind `Worktree.refresh_base/2`."
+  @spec refresh_base_timeout_ms() :: pos_integer()
+  def refresh_base_timeout_ms, do: get(:refresh_base_timeout_ms, 30_000)
 
   @doc "Git remote to push feature branches to (and preflight) in the PR workflow."
   @spec pr_remote() :: String.t()
@@ -150,38 +185,48 @@ defmodule Autonomous.Config do
   def attachment_max_files, do: positive!(:attachment_max_files, 10)
 
   @doc """
-  Maximum size in bytes of one attachment (feature 047). The default is the largest
-  size whose `Read` still fits the transport's line ceiling (see
-  `session_max_line_bytes/0`): a base64 line past 16 MiB ends the session silently,
-  which a live probe showed at 6.4 MB and above. Raising it past about 6.2 MB with
-  `AUTONOMOUS_ATTACHMENT_MAX_FILE_BYTES` accepts files a session cannot read.
+  Maximum size in bytes of one attachment (feature 047). Default 6 MB; a configured
+  value above what a `Read` can return within the ACP frame limit is clamped to
+  `Attachments.Limits.max_file_bytes(acp_frame_bytes())` (feature 065, FR-014): a base64
+  line past the frame limit ends the session silently.
   """
   @spec attachment_max_file_bytes() :: pos_integer()
-  def attachment_max_file_bytes, do: positive!(:attachment_max_file_bytes, 6_000_000)
+  def attachment_max_file_bytes,
+    do:
+      min(
+        positive!(:attachment_max_file_bytes, 6_000_000),
+        Autonomous.Attachments.Limits.max_file_bytes(acp_frame_bytes())
+      )
 
   @doc "Maximum combined size in bytes of one run's attachments (feature 047)."
   @spec attachment_max_total_bytes() :: pos_integer()
   def attachment_max_total_bytes, do: positive!(:attachment_max_total_bytes, 25_000_000)
 
-  # `external_runtime_transport` fails a stdout line past this size no matter what
-  # `max_buffer_size` says (its `max_recoverable_line_bytes` default, not exposed by
-  # `ClaudeAgentSDK`): the stream just ends after the tool call. Probed live: a
-  # ~14 MiB line passes, a ~16.3 MiB one does not.
-  @transport_line_ceiling 16_777_216
+  @doc "Maximum bytes of a GitHub issue body copied into a single-spec seed (feature 051)."
+  @spec issue_body_max_bytes() :: pos_integer()
+  def issue_body_max_bytes, do: positive!(:issue_body_max_bytes, 65_536)
+
+  @doc "Bound, in ms, on one GitHub issue / PR-state read through `gh` (feature 051)."
+  @spec issue_read_timeout_ms() :: pos_integer()
+  def issue_read_timeout_ms, do: positive!(:issue_read_timeout_ms, 15_000)
 
   @doc """
-  Longest stdout line, in bytes, a session transport accepts (feature 047, R3).
-  A `Read` of a binary file puts its base64 on one line twice, so the limit is
-  twice the encoded size of the largest attachment plus 512 KiB of headroom,
-  clamped to the transport's own 16 MiB ceiling (a larger value changes nothing).
+  Largest ACP frame, in bytes, the harness accepts (feature 065, FR-014): a frame past
+  it ends the session. Read from `config :jido_harness, :acp_max_frame_bytes`
+  (default 16 MiB). The attachment per-file maximum derives from it
+  (`Autonomous.Attachments.Limits.max_file_bytes/1`).
   """
-  @spec session_max_line_bytes() :: pos_integer()
-  def session_max_line_bytes,
-    do:
-      min(
-        2 * ceil(attachment_max_file_bytes() * 4 / 3) + 524_288,
-        @transport_line_ceiling
-      )
+  @spec acp_frame_bytes() :: pos_integer()
+  def acp_frame_bytes do
+    case Application.get_env(:jido_harness, :acp_max_frame_bytes, 16_777_216) do
+      n when is_integer(n) and n > 0 ->
+        n
+
+      other ->
+        raise ArgumentError,
+              "acp_max_frame_bytes must be a positive integer, got: #{inspect(other)}"
+    end
+  end
 
   @doc "Stderr lines kept from the start of a session's conversation record (feature 043)."
   @spec conversation_stderr_head() :: pos_integer()
@@ -198,10 +243,6 @@ defmodule Autonomous.Config do
   @spec implement_chunk_timeout_per_task() :: pos_integer()
   def implement_chunk_timeout_per_task,
     do: get(:implement_chunk_timeout_per_task, :timer.minutes(4))
-
-  @doc "Turn cap for the long-running implement phase."
-  @spec implement_max_turns() :: pos_integer()
-  def implement_max_turns, do: get(:implement_max_turns, 200)
 
   @doc """
   How many times to retry a phase that fails **transiently** (a server/API drop —
@@ -233,7 +274,7 @@ defmodule Autonomous.Config do
 
   @doc "Pinned Spec Kit CLI tag (drift diagnosis)."
   @spec speckit_version() :: String.t()
-  def speckit_version, do: get(:speckit_version, "v0.12.11")
+  def speckit_version, do: get(:speckit_version, "v1.4.2")
 
   @doc "Default: whether the analyze auto-remediation loop runs at all (FR-002/FR-010)."
   @spec auto_remediation?() :: boolean()
@@ -246,6 +287,14 @@ defmodule Autonomous.Config do
   @doc "Default per-run attempt limit (1..5) for the auto-remediation loop."
   @spec auto_remediation_attempt_limit() :: pos_integer()
   def auto_remediation_attempt_limit, do: get(:auto_remediation_attempt_limit, 2)
+
+  @doc "The `run.harness.default` declared in the target file (`nil` = none; 066)."
+  @spec harness_default() :: String.t() | nil
+  def harness_default, do: get(:harness_default, nil)
+
+  @doc "The per-key routes (`run.harness.<key>`, string keys) declared in the target file, or `nil` (066)."
+  @spec harness_routes() :: %{String.t() => String.t()} | nil
+  def harness_routes, do: get(:harness_routes, nil)
 
   @doc "Default model alias override for the auto-remediation step (`nil` = analyze's model)."
   @spec auto_remediation_model() :: String.t() | nil
@@ -267,8 +316,40 @@ defmodule Autonomous.Config do
     remediation: 0.30
   }
 
+  @price_classes [:input, :output, :cache_read, :cache_write]
+
+  @doc """
+  The full model id behind a routed model value (065, per harness since 066). An alias the
+  harness lists as resolvable goes through its `resolve_env` template, read at call time; `nil`
+  when that variable is unset or blank (the CLI then picks the model, so no id is known). Any
+  other string is taken as already a full id.
+  """
+  @spec model_id(String.t() | nil, String.t() | nil) :: String.t() | nil
+  def model_id(model, harness \\ nil),
+    do: HarnessCatalog.model_id(harness || HarnessCatalog.default_name(), model)
+
+  @doc """
+  The configured price (`%{input:, output:, cache_read:, cache_write:}`, USD per million
+  tokens) for `model` (alias or full id), or `nil` when the model has no price or the price
+  lacks a class — a partial price never yields a partial figure (`Cost`).
+  """
+  @spec model_price(String.t() | nil, String.t() | nil) :: %{atom() => number()} | nil
+  def model_price(model, harness \\ nil) do
+    with id when is_binary(id) <- model_id(model, harness),
+         %{} = price <- get(:model_prices, %{}) |> Map.get(id),
+         true <- Enum.all?(@price_classes, &is_number(Map.get(price, &1))) do
+      Map.take(price, @price_classes)
+    else
+      _ -> nil
+    end
+  end
+
   @doc "Fallback per-phase USD cost estimate (used when the run surfaces no cost)."
   @spec cost_estimate(atom()) :: number()
+  def cost_estimate(:init) do
+    get(:cost_estimates, @default_cost_estimates) |> Map.get(:init, @default_init_cost_estimate)
+  end
+
   def cost_estimate(phase) when is_atom(phase) do
     get(:cost_estimates, @default_cost_estimates) |> Map.get(phase, 0.0)
   end

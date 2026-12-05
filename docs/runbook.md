@@ -1,11 +1,12 @@
 # Operator runbook
 
 How to run the orchestrator, watch a run, unblock it, and verify what it
-produced. The operator surface is `iex` plus
-`Autonomous.{run, status, print_status, resolve}`.
+produced. The operator surface is `iex` inside the container
+(`Autonomous.{run, run_spec, status, print_status, resolve, resume,
+continue_run, end_run}`) plus the LiveView console served by the same
+instance. New here? Start with `QUICKSTART.md`.
 
-Everything here was validated against the LedgerLite Phase 7 target — see
-`docs/phase7-ledgerlite-runbook.md` for the validation protocol and traps.
+Everything here was first validated against the LedgerLite greenfield target.
 
 ---
 
@@ -30,7 +31,7 @@ scripts/autonomous shell --target /path/to/target-repo
 and the console address. Use `Autonomous.*` exactly as in the sections below.
 
 **The container is the boundary (039).** Every orchestrator session runs with
-full tool access (`bypass_permissions`) and no in-tree deny list — there is no
+full tool access (every permission request approved but `Agent`/`Task`/`ScheduleWakeup`/`Monitor`) and no in-tree deny list — there is no
 containment profile and no scope-guard hook. If a run is started where the boot
 guard was deliberately disabled (host development, test), `run/1`,
 `run_spec/2`, `resume/2` and `continue_run/1` log a multi-line warning that the
@@ -47,9 +48,9 @@ shows the same warning line.
   absolute path inside and outside the container, so `git worktree` paths resolve
   from both sides. `git -C <target> worktree list` works from the host.
 - **Credentials** come from `.env` at run time, never from the image:
-  `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for the agent, `GH_TOKEN` for
-  push and `gh pr create`, optional `GIT_AUTHOR_*` / `GIT_COMMITTER_*` for the
-  commit identity, and `ANTHROPIC_DEFAULT_OPUS_MODEL` /
+  `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for the agent, host SSH agent (push) and
+  host `gh` login (PRs) forwarded by the wrapper, optional `GH_TOKEN` fallback, required `GIT_AUTHOR_*` / `GIT_COMMITTER_*` (name and email; never
+  blank) for the commit identity, and `ANTHROPIC_DEFAULT_OPUS_MODEL` /
   `ANTHROPIC_DEFAULT_SONNET_MODEL` to pin the model aliases (the entrypoint warns
   when they are unset). `--with-login` mounts the host `~/.claude` and
   `~/.claude.json` instead (opt-in; a token in `.env` still wins).
@@ -68,7 +69,10 @@ shows the same warning line.
 - **Spend is per instance.** Each instance reports its own spend; total spend
   is the sum across running instances.
 - `scripts/autonomous stop --target <repo>` removes the containers (state root
-  untouched); `--purge` also removes that target's build volumes.
+  untouched); `--purge` also removes that target's build volumes, its declared
+  volumes (041), its engine storage volume (046) and its target images (053).
+- `console` and `release` wait up to `AUTONOMOUS_START_TIMEOUT` seconds (default 900,
+  which covers a first target-image build) for the console to answer.
 - `scripts/autonomous test [args]` runs `mix test` inside the image.
 
 ### Release image (self-contained)
@@ -79,38 +83,43 @@ For a long-lived instance with no toolchain at runtime:
 openssl rand -base64 48                  # put the output in .env as AUTONOMOUS_SECRET_KEY_BASE
 scripts/autonomous build --release       # autonomous-release:local (and the dev image)
 scripts/autonomous release --target /path/to/target-repo   # detached; prints the console address
-scripts/autonomous remote  --target /path/to/target-repo   # remote iex into the running release
+scripts/autonomous remote  --target /path/to/target-repo   # remote iex into the running release (terminal only)
+scripts/autonomous rpc     --target /path/to/target-repo 'Autonomous.print_status()'   # one expression, for scripts
 scripts/autonomous stop    --target /path/to/target-repo
 ```
+
+Never pipe into `remote`: when its input ends, the remote shell halts the release node
+(and any run in flight). The wrapper refuses `remote` without a terminal (exit 2); use
+`rpc` from scripts.
 
 The release refuses to start without `AUTONOMOUS_SECRET_KEY_BASE` (at least 64 bytes),
 naming the variable. History is kept under `~/.autonomous/instances/<segment>/`, so
 `docker compose -p autonomous-<segment> restart release` keeps it. Details:
 [container.md](container.md).
 
-Host use is limited to `mise exec -- mix compile` and `mise exec -- mix test`.
+On the host, the orchestrator itself runs only `mise exec -- mix compile` and
+`mise exec -- mix test`; the wrapper needs `python3` >= 3.11 and `flock`.
 
 ---
 
 ## Prerequisites
 
-(Host run path — compile/test only since 031; the image provides all of this.)
+The image provides the toolchain and the Claude Code CLI; the host needs only
+Docker + Compose v2, `python3` >= 3.11, `flock`, and a filled `.env` (see
+"Run in the container" above). Two things still matter on the host:
 
-1. **Toolchain.** Elixir 1.20.2 / OTP 28 — run every command through mise
-   (`mise exec -- mix …`); the bare PATH is a stale global Elixir.
-2. **Claude Code CLI**, installed and authenticated. A stored interactive login
-   (`claude` logged in) is sufficient — no env key is required if the CLI is
-   logged in. Alternatively set one of `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`.
-   Verify: `claude --version`.
-3. **Model-pin env vars (required for reproducibility).** Per-phase routing uses
-   CLI **aliases** (`opus`/`sonnet`); the pinned catalog rejects full model
-   strings. Pin the alias → full-model mapping in the run environment, or every
-   run silently floats to the CLI's current defaults:
-   ```bash
-   export ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-8
-   export ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5
+1. **Model pins (required for reproducibility).** Per-phase routing uses CLI
+   **aliases** (`opus`/`sonnet`); the pinned catalog rejects full model
+   strings. Pin the alias → full-model mapping in `.env`, or every run silently
+   floats to the CLI's current defaults:
+   ```dotenv
+   ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-8
+   ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5
    ```
-4. **`specify` CLI** at the pinned tag (implementation-plan §2).
+2. **Host development (compile/test only).** Elixir 1.20.2 / OTP 28.5.0.6 via
+   mise — run every command through `mise exec -- mix …`; the bare PATH is a
+   stale global Elixir. The `specify` CLI at the pinned tag (`v1.4.2`) is
+   needed on the host only to bootstrap a target repo (step 1 below).
 
 ---
 
@@ -123,12 +132,13 @@ scope** (a breakdown package slug, or the literal `ad-hoc`):
 
 ```text
 ~/.autonomous/                                  # config :autonomous_root (machine-global; default ~/.autonomous)
-├── worktrees/<repo-name>-<shorthash>/<feature_id>-<slug>/   # per-feature git worktrees
-└── mnesia/                                      # config :store_dir — the ONE durable record (018)
-                                                   # runs, features, phase attempts, checkpoints,
-                                                   # escalations, remediation attempts, transcripts —
-                                                   # everything the old run.json/checkpoint.json/
-                                                   # NN-<phase>.md/pr.json files used to hold
+├── worktrees/<segment>/<feature_id>-<slug>/     # per-feature git worktrees (segment = <repo-name>-<shorthash>)
+├── transcripts/<segment>/<scope>/conversations/… # live-conversation files (040), owner-only
+└── instances/<segment>/                         # one per served target (031)
+    ├── mnesia/                                  # config :store_dir — the ONE durable record (018)
+    │                                            # runs, features, phase attempts, checkpoints,
+    │                                            # escalations, remediation attempts, transcripts
+    └── instance.lock, instance.json, cookie     # instance identity + flock
 
 <target_repo>/specs/autonomous/                 # config :specs_root (in-repo, committed)
 ├── breakdown/<breakdown-slug>/NNN-slug.md       # feature files, one dir per package (§3)
@@ -137,8 +147,8 @@ scope** (a breakdown package slug, or the literal `ad-hoc`):
 
 **Nothing durable lives on disk under a feature id or a phase name anymore.**
 Every phase attempt, checkpoint, escalation, remediation attempt, and
-transcript is a row in the Mnesia store at `store_dir` (default
-`~/.autonomous/mnesia`) — read it through
+transcript is a row in the Mnesia store at `store_dir` (in the container
+`~/.autonomous/instances/<segment>/mnesia`) — read it through
 `Autonomous.{run_history/1, run_detail/1, transcript/1}` or the
 console's `/runs` and `/runs/:run_id` views (see "Run history & detail" below),
 never by grepping a file. The worktree itself still exists on disk (kept for a
@@ -174,30 +184,24 @@ orchestrator never reads them.
 ### 1. Bootstrap the target repo (once)
 
 The orchestrator drives a **separate** target repo. Bootstrap it with the Spec
-Kit scaffold + the enforcement pack, then a real constitution.
+Kit scaffold, a real constitution, and a `.autonomous.toml`.
 
 ```bash
 # Fresh target repo (a sibling dir, not inside the orchestrator repo)
-cd /path/to/parent
-specify init my-target --integration claude --script sh --ignore-agent-tools
-cd my-target && git init -q
-
+mkdir -p /path/to/my-target && cd /path/to/my-target && git init -q
+specify init . --integration claude
+# (an existing repo: run the same `specify init .` in its checkout — never in a worktree)
 ```
 
 `specify init` provides `.specify/` (templates + `.specify/scripts/*.sh`) and the
-Spec Kit skills under `.claude/skills/`. **No orchestrator file is committed**
-(feature 044): the orchestrator supplies the pack into every feature worktree
-itself — `.claude/settings.local.json` (the pack settings: it **must allow
-`Bash`**, because the Spec Kit phase scripts run under Bash; no hooks, no
-`permissions.deny`; the `env` shell timeouts of feature 032) and the contract
-marker `.claude/autonomous-pack.json` (`{"contract": 6}`) — untracked, via a
-marked block in the target's `info/exclude`. If the target has its own
-`.claude/settings.json`, it is left untouched and its `env` keys win over the
-pack's. `TargetPack.install/2` is optional now: it lays the same two files into
-the directory you give it, only useful for sessions you drive yourself in the
-target checkout (it never writes `settings.json`). A tracked `settings.json` that
-is not a JSON object is refused as `{:invalid_settings, ".claude/settings.json"}`
-— fix or remove it, commit, then re-run.
+Spec Kit skills under `.claude/skills/`. **No orchestrator file is committed, and
+none is written into a worktree**: a session's permissions (the orchestrator's permission
+responder) and its Bash timeouts (`BASH_DEFAULT_TIMEOUT_MS` / `BASH_MAX_TIMEOUT_MS`,
+derived per session from its deadline) travel on the session request itself, in
+the request env (065: no inline `--settings`). A settings file is therefore not a way
+to customize an orchestrator session. If the target has its own
+`.claude/settings.json`, it is left untouched and never read. There is no
+install step (`TargetPack.install/2` is gone).
 
 ### 2. Write a real constitution
 
@@ -210,43 +214,50 @@ floating-point money forbidden"). Vague principles cannot gate anything.
 
 Put `NNN-slug.md` files in the target under `specs/autonomous/breakdown/<slug>/`
 — `<slug>` is the package directory name (`run/1` selects a package by this
-slug; see "Run directory layout" above). Each needs a `## Prerequisites`
-section (drives the DAG). **A breakdown that delegates a decision the sources
+slug; see "Run directory layout" above). The filename's `NNN` is the only
+ordering input (019); a `## Prerequisites` section is inert prose — see
+`docs/breakdown-format.md`. **A breakdown that delegates a decision the sources
 can't answer will stall `plan`/`clarify` — see "Decide the tech stack" below.**
 
 ### 4. Commit the target and preflight
 
 ```bash
-cd /path/to/my-target && git add .specify .claude/skills && git commit -m "spec kit"
+cd /path/to/my-target && git add .specify .claude/skills specs && git commit -m "spec kit"
+git push -u origin main
+scripts/autonomous init --target /path/to/my-target   # opens a PR adding .autonomous.toml; merge it, then pull
 ```
 ```elixir
 # preflight must be :ok before a run
-Autonomous.TargetPack.verify("/path/to/my-target")   # => :ok
+Autonomous.TargetPreflight.verify("/path/to/my-target")   # => :ok
 ```
 `verify` fails while the template constitution marker is present, if the
-constitution is uncommitted, or if a *committed* pack is older than contract 6
-(see "Outdated target pack" below). A target with no pack files passes. It runs on every `run/1`, `run_spec/2`,
+constitution is uncommitted, if `.claude/skills` is missing, or if the push
+remote is absent. Nothing else
+under `.claude/` is inspected. It runs on every `run/1`, `run_spec/2`,
 `resume/2` and `continue_run/1`.
 
 ### 5. Point the orchestrator at the target + decide the tech stack
 
-In `config/runtime.exs` (or via the `AUTONOMOUS_REPO` env var, which wins):
-```elixir
-config :autonomous, repo: "/path/to/my-target"
-```
+The target is the `--target` you pass to `scripts/autonomous`; the wrapper
+exports it as `AUTONOMOUS_REPO` (a value in `.env` is ignored with a warning).
 
 **Decide the tech stack (critical).** If the spec delegates language/format to
 `plan` (most do), `plan` cannot proceed without one — with `plan_stack: []` it
-stalls and the run false-greens (see Troubleshooting). Set it:
-```elixir
-config :autonomous,
-  plan_stack: ["Python 3 (standard library only: argparse, unittest; no deps)"]
+stalls and the run false-greens (see Troubleshooting). Declare it in the target file:
+```toml
+# <target>/.autonomous.toml
+[run]
+plan_stack = ["Python 3 (standard library only: argparse, unittest; no deps)"]
 ```
+(feature 059; or `config :autonomous, plan_stack: [...]` in `config/config.exs`). The file is read at
+container start: edits apply after a restart. An invalid `[run]` value refuses the start (exit 2, every
+violation listed). Run Detail and Configuration label each setting `run_option`, `recorded`, `file` or
+`default`; a model edited live in the console shows `live edit`.
 
 ### 6. Start the run
 
 ```bash
-AUTONOMOUS_REPO=../ledgerlite iex -S mix
+scripts/autonomous shell --target /path/to/my-target
 ```
 
 ```elixir
@@ -254,22 +265,25 @@ iex> Autonomous.Telemetry.attach_default_logger()   # log phase transitions
 iex> {:ok, _coord} = Autonomous.run()
 ```
 
-`run/0` loads the backlog, validates the DAG (raises on cycles / dangling
-prereqs), and releases the first wave. Features run in dependency-and-cap waves
-(`config :max_concurrency`). The caller receives `{:run_complete, report}` when
-the run drains.
+`run/0` loads the backlog (raises only on numerically duplicate numbers) and
+releases the first feature. Features run **one at a time**, in ascending
+`NNN` order, each stacked on the previous feature's branch with a PR per
+feature (019). The caller receives `{:run_complete, report}` when the run
+drains.
 
 **Environment variables** (`config/runtime.exs`) are read at boot in every env
-except `:test`, so they steer a plain `iex -S mix` as well as a release:
+except `:test`; in the container they come from `.env` and the wrapper:
 
 | Variable | Effect |
 |----------|--------|
-| `AUTONOMOUS_REPO` | Target repo. Required in `:prod` (raises at boot if unset); elsewhere overrides the `repo: "."` default. **Unset means the orchestrator points at itself and finds no backlog** — the console's package pickers then render empty. |
-| `AUTONOMOUS_PR_WORKFLOW` | `true` → stacked sequential PR run: cap 1, remote preflight, one stacked PR per feature on `:done`. |
+| `AUTONOMOUS_REPO` | Target repo, set by the wrapper from `--target`. Required in `:prod` (raises at boot if unset). **Unset means the orchestrator points at itself and finds no backlog** — the console's package pickers then render empty. |
 | `AUTONOMOUS_PR_BASE` / `AUTONOMOUS_PR_REMOTE` | Root base branch / remote for the PR stack (default `main` / `origin`). |
-| `AUTONOMOUS_MAX_CONCURRENCY` | Wave cap. Ignored under the PR workflow, which pins 1. |
-| `AUTONOMOUS_PLAN_STACK` | Preferred stack handed to `plan` (see step 5). |
+| `AUTONOMOUS_RUN_DEFAULTS` | Set by the wrapper from `[run]` in the target's `.autonomous.toml` (059); captured at boot and removed from the OS env. Do not set by hand. |
 
+`AUTONOMOUS_PR_WORKFLOW` and `AUTONOMOUS_MAX_CONCURRENCY` are retired (019):
+every run is stacked and sequential, so setting either, to any value, makes
+boot raise naming the variable. `AUTONOMOUS_PLAN_STACK` is retired too (059): declare
+`run.plan_stack` in `.autonomous.toml`; setting the variable, empty included, raises at boot.
 `AUTONOMOUS_BUDGET_USD` and `AUTONOMOUS_CONTAINMENT_PROFILE` are retired (039):
 setting either, to any value, makes boot raise naming the variable. Unset them.
 Likewise `config :autonomous, budget_usd:`/`containment_profile:` raise at
@@ -299,46 +313,19 @@ The console's Trigger Run page supplies this from its package picker.
 
 ---
 
-## Outdated target pack (039, 044)
+## Target file refusals (052)
 
-**Symptom.** `run/1`, `run_spec/2`, `resume/2` or `continue_run/1` refuses to
-start (the console flashes the same cause):
-
-```elixir
-iex> Autonomous.run()
-{:error, {:preflight, [{:pack_outdated, ".claude/autonomous-pack.json",
-  "pack is older than contract 6 — either update the tracked file to contract 6 and commit it, or remove the pack files from version control (`git rm --cached <file>`, commit) so the orchestrator supplies them"}]}}
-```
-
-**Cause.** The target **commits** a pack file that does not meet contract 6: the
-`.claude/autonomous-pack.json` marker is below 6 or unreadable, `settings.json`
-still registers the `scope_guard.py` hook or carries a `permissions.deny`, or
-`.claude/hooks/scope_guard.py` is still committed. Two sibling refusals:
-`{:pack_local_tracked, ".claude/settings.local.json", hint}` (the orchestrator
-owns that file — it must not be tracked) and `{:invalid_settings, path}` (tracked
-`settings.json` is not a JSON object). The path names the offending file. An
-uncommitted change does not count — worktrees are built from the committed tree.
-A target that commits **no** pack file is never refused for it.
-
-**Fix** — either remedy, then commit in the target:
-
-1. **Let the orchestrator supply it** (preferred):
-   `git -C /path/to/target rm --cached .claude/autonomous-pack.json` (and the
-   other pack file the refusal names; delete a stale `scope_guard.py`; for a
-   `settings.json` that holds your own settings, drop its scope-guard hook entry
-   and `permissions.deny` instead of untracking it). For `settings.local.json`:
-   `git rm --cached .claude/settings.local.json`.
-2. **Keep it committed**: update the tracked file to contract 6 (marker
-   `{"contract": 6}`, no hook, no deny).
-
-Then retry the call that was refused. A refused `continue_run/1` left the run
-`:parked`, unchanged (035) — just call it again. Runs started before 044 resume
-unchanged: `Worktree.restore/1` supplies the pack into an old worktree, and
-nothing tracked is modified.
-
-**Configuration → target pack.** The Instance panel shows where the pack comes
-from for the served repository: `supplied by the orchestrator — contract 6`,
-`committed in the target — contract N`, or the refusal text above.
+- **Exit 83** — `autonomous: <target> has no .autonomous.toml`. The target checkout (not a
+  worktree) lacks the file. Run `scripts/autonomous init --target <repo>` (see "Generate the first
+  `.autonomous.toml`" below) or write it by hand with `version = 1` and commit it. Nothing was
+  created; retry the start.
+- **Exit 2, violations listed** — the wrapper prints every violation (key and reason), then
+  `nothing was started; fix .autonomous.toml and retry`. Fix all of them, commit, retry. Also exit 2:
+  `python3` missing or < 3.11 (`.autonomous.toml needs python3 >= 3.11 (tomllib)`).
+- **Warning `.autonomous.toml differs from its committed version; using the working tree`** — the
+  start proceeds with the checkout's working-tree file. Commit it (or discard the edit) so a
+  worktree-based run and the checkout agree. A manager `files` entry that differs warns the same way.
+- Only the operator's `--target` checkout is read; an edit inside a feature worktree is ignored.
 
 ## Single-spec run (no backlog required)
 
@@ -348,7 +335,7 @@ prerequisites to declare — use
 `Autonomous.run_spec/2` instead of `run/1`:
 
 ```elixir
-iex -S mix
+# inside `scripts/autonomous shell --target <repo>`
 iex> {:ok, _coord} = Autonomous.run_spec("""
 ...> Add a health-check endpoint that returns service status and version.
 ...> """)
@@ -359,16 +346,16 @@ iex> Autonomous.print_status()
 breakdown id or `feature/NNN-*` branch) and derives a kebab-case slug from the
 description, materializes it as a one-off breakdown seed inside the feature's
 own worktree so the existing `specify` phase reads it unchanged, and runs the
-feature as a wave of one through the same `Coordinator` a backlog run uses — so
+feature through the same `Coordinator` a backlog run uses — so
 every guarantee (clarify escalation, analyze halt, supersession drain-not-kill,
-the pack preflight, durable transcripts, worktree retention on a
+the target preflight, durable transcripts, worktree retention on a
 non-`:done` outcome) applies identically. An empty or whitespace-only
 description is rejected immediately with `{:error, :empty_description}` and
 starts nothing.
 
-The optional stacked PR workflow works too — `run_spec(description,
-pr_workflow: true)` preflights the remote/pack, then pushes the branch and
-opens a PR on `:done`, exactly like `run/1`.
+Like `run/1`, it preflights the target and the publishing credentials, then pushes the branch and opens a
+PR on `:done`. An ad-hoc feature branches from `pr_base` and is never a link in
+the backlog chain.
 
 ### Attachments (047)
 
@@ -399,7 +386,54 @@ Autonomous.run_spec("Build the screen in the mockup", attachments: ["~/mock.png"
   content not recorded]` text block. Sessions' stream line limit is raised
   (`Config.session_max_line_bytes/0`) so a large PDF read does not kill the session.
 
-Store schema v9 (manifest on the feature). See `specs/047-multimodal-single-spec/`.
+See `specs/047-multimodal-single-spec/`.
+
+### Start from a GitHub issue (051)
+
+`run_spec/2` and the console single-spec form accept an issue of the **target repository**:
+
+```elixir
+Autonomous.run_spec("", issue: 42)        # also "#42" or the issue URL
+```
+
+- Description may be blank when `:issue` is set. The feature slug comes from the issue title
+  (number fallback for a blank title). The seed carries the issue URL, title, labels and the
+  capped, fenced body, then the operator text under `## Operator notes`. Every session gets a
+  prompt block marking the issue content as third-party data.
+- Read-only: one `gh api graphql` call (issue + default branch), orchestrator-side, with the
+  boot-captured `gh` login (the PR credential; the push credential is not needed). Never run
+  in a session; the orchestrator never comments on or edits the issue.
+- Refusals leave nothing behind (no branch, worktree or run):
+
+  | Cause | Refusal |
+  |---|---|
+  | not `42` / `#42` / issue URL | malformed reference |
+  | other repository than `pr_remote` | names both repositories |
+  | pull request number | not an issue |
+  | closed issue | reopen or pick an open one |
+  | unknown number | not found |
+  | issue already started (unfinished feature, or `:done` with open/unknown PR) | names feature and run |
+  | earlier non-done feature of this issue still has its kept worktree on disk | names the path; free it with `resolve/1` or `git worktree remove` (+ delete the branch) |
+  | no `gh` login / `GH_TOKEN` | existing PR-credential remedy |
+  | `gh` timeout or bad response | could not read the issue (detail masked) |
+
+- PR body ends with `Closes #N` when the PR base is the repository default branch recorded at
+  start; otherwise `Refs #N` plus a note to close the issue manually.
+- `:issue` is refused on `run/1`, `resume/2`, `continue_run/1`, `resume_run/1`
+  (`{:unsupported_option, :issue}`); resume/continue keep the recorded link.
+- Run Detail shows an `issue` row linking to the issue.
+
+See `specs/051-issue-single-spec/`.
+
+### Fresh base (051)
+
+A fresh feature (ad-hoc or first of a backlog) forks from `<pr_remote>/<base>`, not from the
+target's local `<base>`, which nothing pulls and which can lag what merged upstream. `Worktree.refresh_base/2` fetches `pr_remote`
+(bounded by `:refresh_base_timeout_ms`, default 30 s, via
+coreutils `timeout`) and uses the remote-tracking ref when the local base is its ancestor or absent; a
+failed fetch, a missing remote ref, or a local base with commits the remote lacks keeps the local base.
+The spec number is allocated from that refreshed ref too. Disable with `config :autonomous,
+refresh_base: false`.
 
 See `specs/001-single-spec-run/quickstart.md` for the full validation walkthrough
 (including the guarantee checks) and `specs/001-single-spec-run/contracts/run_spec.md`
@@ -407,18 +441,18 @@ for the interface contract.
 
 ---
 
-## Stacked sequential PR workflow (opt-in)
+## Stacked sequential PR workflow (always on)
 
-An alternative to the default parallel-wave run that builds features **one at a
-time** and opens a **pull request per feature**. Enable it with
-`config :autonomous, pr_workflow: true` (or per-run
-`Autonomous.run(pr_workflow: true)`). When on, it enforces three things:
+Every run (019) builds features **one at a time** and opens a **pull request
+per feature**. There is no switch and no concurrency knob — `:pr_workflow` and
+`:max_concurrency` are retired and refused
+(`{:error, {:preflight, [{:retired_option, key}]}}`). Three things hold:
 
-1. **Sequential** — concurrency is forced to 1; features build strictly in
-   dependency/id order, one at a time.
+1. **Sequential** — features build strictly in ascending `NNN` order, one at a
+   time; `Release.next/3` never releases while another feature is running.
 2. **Remote required** — `run/1` preflights that the target repo has the
    configured remote (`:pr_remote`, default `origin`) and refuses to start with
-   `{:error, {:preflight, problems}}` if it is missing (or the pack/constitution
+   `{:error, {:preflight, problems}}` if it is missing (or the constitution
    preflight otherwise fails).
 3. **PR per feature** — when a feature reaches `:done`, its branch is pushed and a
    PR is opened. PRs are **stacked**: feature N branches from feature N-1's branch
@@ -426,30 +460,39 @@ time** and opens a **pull request per feature**. Enable it with
    `003 → feature/002`). Each PR carries a clean diff on top of its prerequisite;
    **you merge them bottom-up**.
 
-Config knobs (`config :autonomous`):
+Config knobs (`config :autonomous`, or `AUTONOMOUS_PR_BASE` / `AUTONOMOUS_PR_REMOTE`):
 
-- `pr_workflow: false` — the master switch.
 - `pr_base: "main"` — base branch for the first feature's PR.
 - `pr_remote: "origin"` — remote to push to and preflight.
 
-Extra prerequisites for this mode:
+Prerequisites:
 
 - The target repo has a remote (`git -C <repo> remote add origin <url>`); its base
-  branch (`pr_base`) is pushed. Preflight: `TargetPack.verify(repo,
+  branch (`pr_base`) is pushed. Preflight: `TargetPreflight.verify(repo,
   check_remote: true)` must return `:ok`.
-- The **`gh` CLI** is installed and authenticated on the run host (PRs are opened
-  with `gh pr create`; it infers the repository from `origin`).
+- Publishing credentials (feature 048): a usable SSH agent with a key (push over SSH) and a host
+  `gh auth login` stored in `hosts.yml` (PRs), or `GH_TOKEN` as fallback. Preflight refuses with a
+  `{:publish_credential_missing, :push | :pr, reason}` message (`no_agent`, `agent_no_keys`,
+  `agent_unreachable`, `https_remote_no_token`, `no_login`, `keyring_only`); a refused
+  `continue_run/1` leaves the run parked. Check the start-time `publishing:` line first;
+  `--no-ssh-agent` skips both overlays. Keyring-only gh login cannot be mounted: use `GH_TOKEN`.
+  Sessions never inherit these credentials. PRs are opened with `gh pr create`, which infers the
+  repository from `origin`.
 
 Notes:
 
-- Push/PR are **best-effort** — a failure is logged and never fails the run; the
-  local branch still exists, so the next feature stacks on it regardless. Reopen a
-  missed PR by hand if needed.
+- **Publish failure parks the run (027).** For a backlog feature, an empty
+  branch, a failed `git push` or a failed `gh pr create` is normalised to
+  `{:publish_failed, kind, detail}` and stops the chain exactly like any other
+  non-`:done` terminal (`stopped_by` names the feature; nothing stacks on it).
+  `continue_run/1` or `resume/2` on that feature is a publish-only route — no
+  phase re-runs. An ad-hoc feature's publish failure only logs and finishes
+  `:done`.
 - A PR is opened **only on `:done`**. Escalated/halted/failed features keep their
   worktree/branch for you to resolve (see "Respond to an escalation"); the PR
   opens after you resolve and the feature reaches `:done` on a re-run.
-- Only the facade path changes; the DAG, gates, and transcripts behave
-  exactly as documented elsewhere.
+- Only the facade path changes; the gates and transcripts behave exactly as
+  documented elsewhere.
 
 ---
 
@@ -531,8 +574,8 @@ or open `/runs/:run_id` in the console and expand the feature's `plan` attempt.
 ## Respond to an escalation
 
 A feature that emits the `## NEEDS HUMAN` heading at `clarify` ends `:escalated`;
-its worktree is **kept**. The report lists it under `escalated` and its
-dependents under `blocked`.
+its worktree is **kept**. The report lists it under `escalated`; a backlog run
+parks there, and no later feature starts until you decide (see "Parked runs").
 
 **Escalations can span multiple rounds** — answering one round's questions can
 expose the next round's second-order questions (e.g. deciding a date sort key
@@ -546,8 +589,7 @@ failure.
 2. **Answer in the BREAKDOWN, not just the spec.** A re-run's `specify`
    regenerates `spec.md` from the breakdown, so spec-only edits are discarded.
    Put the decisions in `specs/autonomous/breakdown/<slug>/NNN-slug.md` under a `## Decisions`
-   section (the parser ignores everything but `## Prerequisites`, so this is
-   safe). Make each decision specific and testable.
+   section (the parser reads only the filename and title, so this is safe). Make each decision specific and testable.
 3. **Commit on the feature branch** (`feature/NNN-slug`) — the kept worktree is
    already on it:
    ```bash
@@ -555,13 +597,15 @@ failure.
    ```
 4. **Free the worktree** (the branch commit is preserved):
    ```elixir
-   iex> Autonomous.resolve("NNN")
+   iex> Autonomous.resolve("NNN", decision: :continue)
    ```
-5. **Re-run** `Autonomous.run()`. The feature reuses its branch and
-   re-runs from the start. For a targeted restart at the checkpointed phase
+   With a parked run the `:decision` is required (`:continue` re-runs the
+   feature in the same run, `:end` closes the run). With no parked run,
+   `resolve("NNN")` only frees the worktree; then call `Autonomous.run()`.
+5. **Re-run.** The feature reuses its branch and re-runs from the start. For a targeted restart at the checkpointed phase
    instead, see "Resume a halted/escalated feature (mid-pipeline)" below.
    With the decisions now in the breakdown, `clarify` should default/resolve
-   and its dependents unblock. If a **new** round of questions appears, repeat
+   and the run continues with the next feature. If a **new** round of questions appears, repeat
    1–5.
 
 ---
@@ -701,6 +745,45 @@ launch re-reads the configured default).
 
 ---
 
+## Harness routing per phase (066)
+
+Each session runs on a *harness* (a coding-agent CLI behind `jido_harness`). Everything the orchestrator knows
+about one harness is one description file under `priv/harnesses/<name>.json` (only `claude.json` ships; test-only
+extras live in `test/support/harnesses/`). `AUTONOMOUS_HARNESS_DIRS` adds directories for the host validator.
+
+Route keys: `specify clarify plan tasks analyze implement converge describe remediation auto_remediation`
+(`init` is chosen by `scripts/autonomous init --harness`, never by the file).
+
+```toml
+[run.harness]
+default = "claude"      # optional; every key without its own route
+implement = "claude"    # optional, any routable key
+
+[run.models]
+implement = "sonnet"    # validated against the harness that implement routes to
+```
+
+- **Precedence** per key: run option `harness: [default: "...", implement: "..."]` (`run/1`, `run_spec/2`,
+  `resume/2`, `continue_run/1`) > recorded checkpoint > file > `claude`. Unlike models, routes are
+  checkpointed: a file edit does not move a resumed feature to another harness; a resume run option does.
+- **Refusals** happen before anything is created: an unknown harness, a model the routed harness does not accept,
+  `run.harness.init`, a routed harness whose integration directory is missing from the target
+  (`harness <label>: <dir> missing in the target; install it with: <hint>`), or without usable credentials
+  (`harness <label>: no usable credentials`; a host run warns instead, because a keychain login is invisible to a
+  file check). `continue_run/1` refused after a new route leaves the run parked and unchanged.
+- **Where to look.** Run Detail shows the harness of every attempt next to its model (an attempt recorded before
+  066 reads `Claude Code`); Configuration lists every route with its source (`file` or `default`) and offers the
+  routed harness's own models (free text checked against its pattern when it lists none). The run report gets a
+  `harnesses:` line per feature, and the PR body a `## Harnesses` section, only when some attempt ran on a
+  harness other than `claude`.
+- **`:models` defaults moved.** The per-phase model defaults are now each harness's own
+  (`models.defaults` in its description), no longer in `config/config.exs`. An app-env `:models` override is an
+  explicit choice and is validated against the harness each phase routes to.
+- `run.harness` never enters the image plan hash: a routing-only edit reuses the image. Store schema v12 records
+  the harness per attempt.
+
+Smoke: `scripts/container-smoke.sh harness-routing`. See `specs/066-harness-routing-per-phase/`, `docs/harness-contract.md`.
+
 ## Resume a halted/escalated feature (mid-pipeline)
 
 `Autonomous.resume/2` restarts a previously-escalated or halted
@@ -742,29 +825,29 @@ or a working `load_backlog/0`) still works and takes precedence over
 checkpoint identity when both name the same id — kept for backward
 compatibility, not required for a normal resume.
 
-All other options (`:runner`, `:owner`, `:max_concurrency`, …) pass through
-unchanged to `run/1`; a caller-supplied `:runner`/`:executor` wins over the
-injected resume runner/executor.
+All other options (`:runner`, `:owner`, …) pass through unchanged to `run/1`;
+a caller-supplied `:runner`/`:executor` wins over the injected resume
+runner/executor. Retired options (`:pr_workflow`, `:max_concurrency`,
+`:budget_usd`, `:containment_profile`) are refused here too.
 
 ### Run context reapply
 
 The checkpoint also records the run-shaping settings in effect when the
-feature was originally started — `pr_workflow`, `max_concurrency`,
-`plan_stack`, `pr_base`, `pr_remote` — and `resume/2` reapplies
-them, so a resumed run re-executes under its original shape even if the live
-environment/Config has since changed (e.g. `pr_workflow` was on for the
-original run but is off by default now). Precedence, fixed:
+feature was originally started — `plan_stack`, `pr_base`, `pr_remote`, the
+five `auto_remediation*` keys and the interactive-clarify keys — and
+`resume/2` reapplies them, so a resumed run re-executes under its original
+shape even if the live environment/Config has since changed (e.g. the run was
+started with a `plan_stack` that `.autonomous.toml` no longer declares). Precedence, fixed:
 
 **explicit `resume/2` option > recorded checkpoint context > live Config/default**
 
 ```elixir
-# Checkpoint recorded pr_workflow: true — resume routes through the stacked
-# PR-workflow executor (cap 1, stacking, PR-on-:done) even if the live
-# Config default is off:
+# Checkpoint recorded plan_stack: ["Python 3 (standard library only)"] — resume
+# hands plan the same stack even if run.plan_stack is now removed from the file:
 iex> Autonomous.resume("003")
 
 # Override deliberately — explicit opt beats the recorded value:
-iex> Autonomous.resume("003", pr_workflow: false)
+iex> Autonomous.resume("003", plan_stack: ["Go 1.26"])
 ```
 
 A setting missing from the checkpoint (old checkpoint written before this
@@ -772,7 +855,7 @@ feature, or a partial record) falls back to live `Config` and logs which
 settings fell back:
 
 ```text
-feature 003 resume: no recorded context for [:max_concurrency, :plan_stack, :pr_base, :pr_remote] — falling back to live Config
+feature 003 resume: no recorded context for [:plan_stack, :pr_base, :pr_remote] — falling back to live Config
 ```
 
 A pre-039 record's `budget_usd`/`containment_profile` settings still load;
@@ -849,7 +932,7 @@ trail.
    This reconstructs `{features, statuses}` from the store's run record —
    `:done` and gate-diverted features are kept as-is and never re-run;
    `:running` (interrupted) and `:pending` (never released) features reset to
-   `:pending` and release in the normal dependency-and-cap order. A
+   `:pending` and release in the normal ascending-`NNN` order, one at a time. A
    checkpointed feature resumes at the phase after its
    `last_completed_phase` (reusing `resume/2`'s machinery internally,
    including `Worktree.restore/1` to discard any uncommitted partial output
@@ -861,8 +944,8 @@ trail.
    (FR-012) — never from zero — so the reported spend covers the whole run.
    The figure is informational; it never stops the resumed run.
 4. **Run-shaping context.** The resumed run re-executes under the store's
-   recorded `pr_workflow`/`max_concurrency`/`plan_stack`/
-   `pr_base`/`pr_remote` (captured once at `open_run`, in `speckit_run_settings`
+   recorded `plan_stack`/`pr_base`/`pr_remote`/`auto_remediation*`/
+   interactive-clarify settings (captured once at `open_run`, in `speckit_run_settings`
    — not re-recorded on every checkpoint), not live `Config` defaults — same
    explicit-opt > recorded > live-Config precedence as `resume/2` (FR-007).
 5. **Guard against clobbering a live run.** If a `Coordinator` is already
@@ -997,12 +1080,13 @@ iex> Autonomous.run()
    ```
    Accepts the same per-feature options as `resume/2` (`:prompt`, `:from`,
    `:remediation_prompt`, `:remediation_model`, `:from_task_phase`, `:force`),
-   plus every `run/1` option except the two retired ones. If the stopping
+   plus every `run/1` option except the four retired ones (`:pr_workflow`,
+   `:max_concurrency`, `:budget_usd`, `:containment_profile`). If the stopping
    feature breaks again, the run parks a second time with the new reason
    recorded distinctly from the first.
    **A refused continue changes nothing (035).** The `:parked -> :in_flight`
    flip happens only after every refusal check has passed (guard, capacity,
-   resume checks, pack preflight), immediately before the stack tracker and
+   resume checks, target preflight), immediately before the stack tracker and
    Coordinator start. Any `{:error, reason}` before that leaves the run
    `:parked` with the same `stopped_by`/`stopped_reason`, nothing running, and
    the reason is the same term as before. Fix the cause and call
@@ -1117,26 +1201,6 @@ generated branch name instead of reusing the checked-out one — see the
 targets carrying that extension), then `resolve/1` the feature and re-run
 from the drifted phase.
 
-### Store reset procedure (schema v1 -> v2)
-
-019 bumps the store schema `1 -> 2` as a **clean break** — a v1 directory
-aborts startup naming the incompatibility rather than being migrated (there is
-no compatibility path). Before upgrading:
-
-```bash
-# 1. Export anything worth keeping from the v1 store, BEFORE upgrading.
-mise exec -- iex -S mix
-iex> Autonomous.export_run("r000007", "/tmp/r000007.json")
-
-# 2. Upgrade, then remove the v1 store directory.
-rm -rf ~/.autonomous/mnesia
-
-# 3. Start. A fresh v2 schema is created; the next run is run number one.
-```
-
-See `specs/019-stacked-sequential-only/contracts/store-schema-v2.md` § 6 for
-the full contract.
-
 ### "unmigrated_schema" — recompiled under a running node
 
 ```
@@ -1180,14 +1244,6 @@ needs this: `Worktree.push/2` prunes deleted remote branches and replaces its
 own stale branch with `--force-with-lease`. It still refuses — loudly, as
 `{:remote_branch_moved, branch, sha}` — when the remote branch moved outside
 this repo, since that is someone else's commit.
-
-### Schema v3 — no reset needed
-
-v3 appends `feature_run.pr_url` so a `:done` feature's drawer can link to the
-PR that was opened for its branch. A **v2 directory migrates in place at
-boot** — nothing to export, nothing to remove. Rows written before the upgrade
-keep `pr_url: nil` and their drawer shows "No PR recorded" rather than a link;
-features published after it link straight to the PR.
 
 ---
 
@@ -1303,11 +1359,20 @@ only accumulates each phase's cost for the run.
   figure; `Autonomous.print_status/0` prints a `spend:` line; the final report
   carries `spend`, and the closed run record stores it (`spend_usd`), which Run
   History and Run Detail show.
-- **Actual vs estimate.** A phase's cost is the CLI's reported
-  `total_cost_usd` when the session surfaced one; otherwise it falls back to the
-  per-phase estimate in `config :autonomous, cost_estimates:` (`Cost.for_phase/2`
-  returns `{amount, :actual | :estimate}`). A session that failed to start costs
-  $0. Treat the figure as approximate when estimates were used.
+- **Reported, from tokens, estimate (065).** A phase's cost is, in order: the figure the
+  provider reported (kind `:actual`, label `reported`); else token counts × the model's price in
+  `config :autonomous, :model_prices` (`:tokens`, `from tokens`); else the per-phase estimate in
+  `cost_estimates` (`:estimate`, `estimate`). `Cost.for_phase/3` returns `{amount, kind}`.
+  Prices are keyed by the **full** model id; an alias (`opus`, `sonnet`) resolves through
+  `ANTHROPIC_DEFAULT_<ALIAS>_MODEL`, and with that unset there is no price and the figure is an
+  estimate. A model without all four price classes is never partly priced. claude-agent-acp
+  0.70.0 reports a cost but no per-class tokens, so today a non-reported figure is an estimate.
+  A session that failed to start costs `0.0` and is labelled `estimate`. The implement roll-up
+  carries the weakest kind of its chunks. The final report's `spend:` line lists the estimated
+  and from-tokens shares when there are any; Run Detail marks the attempt's cost cell
+  (`data-cost-kind`) and appends `(estimate)` / `(from tokens)`; the export writes the kind name;
+  `init`'s `result.json` `cost_source` is the weakest of its sessions. Treat the figure as
+  approximate when it is not `reported`.
 - **Resume.** `resume_run/1` restores the run's recorded spend before releasing
   anything, so the figure stays cumulative across a crash.
 - **Legacy records.** Runs recorded before 039 may carry a
@@ -1320,7 +1385,7 @@ only accumulates each phase's cost for the run.
 ## When a feature fails
 
 `:failed` means a phase errored, the runner crashed/timed out, or the worktree
-couldn't be created (missing scaffold — run `TargetPack.verify/1`). The worktree
+couldn't be created (missing scaffold — run `TargetPreflight.verify/1`). The worktree
 is kept and its generated artifacts are committed to the branch. Inspect the
 feature's phase attempts and transcripts via `run_detail/1`/`transcript/1` (or
 the console's `/runs/:run_id`), fix the cause, and re-run (`resolve/1` first
@@ -1343,9 +1408,6 @@ Common `:failed` / no-output causes seen in practice:
   orphaned the CLI and silently re-ran the whole phase; see the comment in
   `config/config.exs`. If a dense task-phase legitimately needs longer,
   raise `implement_chunk_timeout_per_task`.
-- **Bash script denied.** The Spec Kit phase scripts run under Bash; the target
-  pack's `settings.json` must allow `Bash`, and the phase must pre-approve it
-  (specify/plan/tasks/implement/converge do — analyze is read-only by design).
 - **A phase refused and asked a question.** See the artifact gate below.
 
 ---
@@ -1398,12 +1460,13 @@ finding now (`:escalated`, reason `:high_findings`); `critical` still halts.
 **The most common trigger — a contradictory `plan_stack`.** If the stack handed
 to `plan` conflicts with the target's own constitution/manifest (e.g. a Python
 stack against a Phoenix repo), plan will refuse and ask which to use, then write
-no `plan.md`. Leave `AUTONOMOUS_PLAN_STACK` **unset** so plan derives the stack from
+no `plan.md`. Leave `run.plan_stack` **undeclared** so plan derives the stack from
 the target itself; set it only for a target whose spec deliberately leaves the
 stack open:
 
-```bash
-export AUTONOMOUS_PLAN_STACK="Python 3 (standard library only: argparse, unittest)"
+```toml
+[run]
+plan_stack = ["Python 3 (standard library only: argparse, unittest)"]
 ```
 
 Read the feature's `plan` transcript (`transcript/1`, or `/runs/:run_id` in the
@@ -1448,10 +1511,7 @@ note, and then fails with `{:backgrounded_command, where, commands}`.
 1. Read the named command in the transcript. If it is a long verification gate,
    check the session's shell timeouts were derived from its deadline
    (`ShellTimeouts`, max = min(45, deadline − 5) min).
-2. Make sure the target's committed pack carries the `env` shell timeouts —
-   any contract 6 pack does; an older one is refused at preflight anyway (see
-   "Outdated target pack").
-3. `Autonomous.resume/2` the failed feature.
+2. `Autonomous.resume/2` the failed feature.
 
 ---
 
@@ -1510,10 +1570,11 @@ resume) — is never failed by this check.
 ## Untrusted workspace (036)
 
 **Symptom.** The log shows
-`untrusted workspace <path>: CLI ignored <kinds> from the committed pack; continuing`.
+`untrusted workspace <path>: CLI ignored <kinds> from the committed pack; continuing`
+(the log text still says "pack": it means the target's committed `.claude/` settings).
 Since 039 this is a warning only — the phase is never failed for it.
 
-**Cause.** The `claude` CLI ignored the committed `.claude/settings.json` pack because the
+**Cause.** The `claude` CLI ignored the committed `.claude/settings.json` because the
 repo has no trust record. Containers get one automatically at startup (see
 `docs/container.md`); on the host it is missing until you accept the trust dialog.
 
@@ -1526,25 +1587,31 @@ A pre-039 record may show a feature failed with `{:untrusted_workspace, phase, o
 it still renders (`untrusted_workspace in <phase> — … Trust it, then resume/2.`) and
 `Autonomous.resume/2` from that phase works as before.
 
-## Tests not run: missing system package (037)
+## Tests not run: missing system package (037, 063)
 
 **Symptom.** An implement/converge summary says tests could not be built or run because an
-OS package is missing (`pkg-config`, `libasound2-dev`, a `-dev` header…).
+OS package is missing (`pkg-config`, `libasound2-dev`, a `-dev` header…), or a feature is
+escalated with `needs human — missing dependencies: <names>`.
+
+Sessions cannot install anything (feature 063; agent root and `--agent-root` are retired,
+`scripts/autonomous` exits 2 on the flag). A session that lacks a dependency stops and writes
+`## NEEDS HUMAN` in **this feature's** `spec.md`, one bullet per dependency; the orchestrator
+escalates the feature and parks a backlog run. It never edits `spec.md`.
 
 **Fix.**
 
-1. Rebuild with the packages declared: `scripts/autonomous build --apt "libasound2-dev pkg-config"`
-   (add `--release` for the release image). Or build once with `--agent-root` so sessions
-   can install what they need themselves.
-2. Restart the instance (`scripts/autonomous stop`, then start again).
-3. `Autonomous.resume/2` the feature from the phase that gave up.
+1. Declare the dependency in the target's `.autonomous.toml`: `image.apt` for OS packages,
+   `image.setup` or `image.manager` for toolchains. Merge that change to the base the run
+   builds from. (`build --apt` is retired, feature 064; a package most targets need belongs in
+   `scripts/apt/base-packages`.)
+2. Restart the instance (`scripts/autonomous stop`, then start again) so the image rebuilds.
+3. `Autonomous.continue_run/1` or `Autonomous.resume/2` the feature. The resumed session checks
+   each named dependency, deletes the `## NEEDS HUMAN` section when all are present, and
+   continues; if one is still missing it leaves the section and the feature escalates again with
+   the same names.
 
-With `--agent-root`, sessions get passwordless `sudo`; since 039 no hook restricts which
-commands they run (the prompt asks them only to install, never remove, purge, or upgrade —
-guidance, not enforcement). The container remains the boundary.
-
-Packages an agent installed are logged as `agent root: feature <n> (<phase>) installed
-system packages: …`; they vanish with the container, so add them to `--apt` to persist.
+A pull request that changes `.autonomous.toml` or a declared manager file carries an
+"Environment change" note: the change takes effect only after merge and a container restart.
 See `docs/container.md` (System packages) and `docs/enforcement.md`.
 
 ## Console shows "live status delayed" (038)
@@ -1623,7 +1690,7 @@ The live and saved views classify what a session records instead of listing ever
   arrives; nothing is shown for a value that is not known.
 - Re-measure on your own transcripts: `AUTONOMOUS_CENSUS_DIR=<dir> mise exec -- mix test --only census test/autonomous/web/census_test.exs`.
 
-### Recorder gaps closed: errors, stderr, tokens, attribution (043)
+### Errors, stderr, tokens, attribution (043)
 
 - **Failed sessions read as failed.** An SDK-synthetic or error result is stored with
   `is_error: true` and its text; the marker reads `result · error_during_execution — <reason>`
@@ -1639,24 +1706,26 @@ The live and saved views classify what a session records instead of listing ever
   Cost still appears only once the result reports it. Files without usage show no figure.
 - **Attribution.** Entries from subagent frames store `parent_tool_use_id`; views are unchanged.
 - **File format v2.** New files carry header `version: 2`; v1 files still open and render
-  identically; a version above 2 is refused by name (`{:unsupported_version, v}`). Store schema
-  stays v8.
+  identically; a version above 2 is refused by name (`{:unsupported_version, v}`).
 
 ## Persistent volumes for a target (041)
 
 Use when a target re-downloads toolchains or rebuilds from scratch every restart
 (incident `r000003`). Reference: `docs/container.md` "User-defined volumes".
 
-1. `scripts/autonomous volumes --target ../repo --init` — writes the commented starter
-   (refuses if it exists). Edit it (one `[[volume]]` per cache; see the worked examples).
+1. Add one `[[volume]]` per cache to the target's `.autonomous.toml` (see the worked examples in
+   `docs/container.md`) and commit it. Migrating from the retired host `volumes.toml`: move its entries
+   unchanged and delete the host file; while it exists, a start exits 2 naming it. `volumes --init`
+   is retired (exit 2).
 2. `scripts/autonomous volumes --target ../repo` — dry check: entries, `absent`/`present`,
-   `declaration valid (N volumes)` or every violation (exit 2).
+   `declaration valid (N volumes)` or every violation (exit 2). `volumes` and `reset-cache` read only
+   the `[[volume]]` table.
 3. Start as usual (`console`/`shell`/`release`). The start prints `autonomous: volumes <file>`,
    one line per volume and a notice per overridden image variable. A bad declaration starts
-   nothing (exit 2, `nothing was started; fix the declaration and retry`).
+   nothing (exit 2, `nothing was started; fix .autonomous.toml and retry`).
 4. Configuration (`/config`) shows the "declared volumes" group *as applied at start* with
    space used (measured in the background; `unknown (reason)`, never `0`, when it cannot be
-   measured). Editing `volumes.toml` needs a restart to take effect.
+   measured). Editing `[[volume]]` in `.autonomous.toml` needs a restart to take effect (the image is not rebuilt).
 5. Verify persistence: write under a declared variable's path, `stop`, start, the data is
    there; `git status` in the worktree/target shows no new build output.
 6. Reset: `stop`, then `reset-cache --target ../repo [--volume name]...` (exit 75 while the
@@ -1668,17 +1737,19 @@ Three-target walkthrough (Rust `mod-player`, Node+pnpm `fretboard-master`, Elixi
 `autonomous`), rejection table and smoke: `specs/041-user-defined-volumes/quickstart.md`,
 `scripts/container-smoke.sh volumes`.
 
-## Mission Control polish (045)
+## Mission Control layout (045)
 
 - **Telemetry feed hide/show.** The feed column has a *hide* control; hidden, the main panel takes the full width and a *show telemetry* button sits beside the status strip. Events keep accumulating while hidden and reappear on show. The choice is per browser (`localStorage` key `autonomous.mc.telemetry`, via the `TelemetryPref` hook); storage unavailable ⇒ feed simply starts shown. The "live status delayed" line stays visible in both states.
 - **Compact live panel.** The embedded panel on `/` shows the badge, header, status footer and an *open full view* button only; rows, follow and frames toggles live on `/live/<id>` (unchanged). The panel still auto-switches to the next session.
 - **Backlog table.** Long slugs ellipsize (full slug in the `title`); the table scrolls inside its own container instead of sliding under the feed. The inline `live session` link in running rows is gone — use the panel button or Run Detail.
-- No store, schema or control-plane change. See `specs/045-mission-control-polish/`.
+- See `specs/045-mission-control-polish/`.
 
 ## Container engine sidecar (046)
 
-Start with `scripts/autonomous console --target <repo> --docker` (image built with
-`build --docker`). Architecture and limits: `docs/container.md`.
+Declare `docker = true` under `[image.capabilities]` in the target's `.autonomous.toml` and start with
+`scripts/autonomous console --target <repo>`; a missing `autonomous-engine:local` is built by the start.
+**Retired (feature 064):** `build --docker` and `--docker` on a start are refused with exit 2 naming
+`image.capabilities.docker`. Architecture and limits: `docs/container.md`.
 
 **Refusals (nothing is left running).**
 
@@ -1686,21 +1757,286 @@ Start with `scripts/autonomous console --target <repo> --docker` (image built wi
 |---|---|---|
 | 77 | Sidecar could not start; message names the cause (usually the host refused a privileged container) | Use Docker Engine on Linux or Docker Desktop with privileged containers allowed |
 | 78 | Engine not ready within `AUTONOMOUS_ENGINE_TIMEOUT` (default 60 s), at the wrapper or the entrypoint probe | Read the last engine log lines in the message; check host disk; `reset-cache --target <repo> --engine` if storage is corrupt; raise the bound on a cold host |
-| 5 | Image built without `--docker`, or `autonomous-engine:local` missing | `scripts/autonomous build --docker` (add `--release`) |
+| 5 | The agent image has no docker client, or a published engine image is missing | Declare `image.capabilities.docker = true` in `.autonomous.toml` and restart (the target image is rebuilt) |
 | 3 | Compose older than 2.24.4 | Upgrade Compose |
 
 **Cleanup residue.** At each phase boundary the orchestrator removes all containers,
 networks and volumes from the engine (never images). If that fails or times out it logs a
 residue line naming what remained and the phase outcome is unchanged. Remove leftovers by
-hand from `shell --docker` (`docker rm -f $(docker ps -aq)`, `docker network prune -f`,
+hand from `shell` (`docker rm -f $(docker ps -aq)`, `docker network prune -f`,
 `docker volume prune -f`) or restart the instance (the entrypoint sweeps on start).
 
 **Storage.** Pulled images persist across `stop`. `stop --purge` removes them with the
 declared volumes; `reset-cache --engine` removes only the engine storage (refused with 75
 while the instance is up).
 
-**Configuration row "container engine"** (shown only when `--docker` was requested):
+**Configuration row "container engine"** (shown only when the engine sidecar was requested through `docker = true`):
 `checking…` while probing; `available — engine <version>`; `unreachable — <cause>` (reload
-to re-probe; the engine container may have stopped). No row without `--docker`.
+to re-probe; the engine container may have stopped). No row without `docker = true`.
 
-No store or schema change. See `specs/046-docker-sidecar/`.
+See `specs/046-docker-sidecar/`.
+
+## Target image build (053)
+
+**Reading the start output.** `autonomous: image <tag> reused` means the inputs are unchanged: no
+build, no step lines. `building (changed: …)` names what differs from the segment's newest other
+image (`base`, `packages`, `manager files`, `setup`, `capabilities`, `image recipe`); `(first image of this segment)`
+means there is none. `waiting for another start of this target to build its image` means another
+start holds the segment lock; after it finishes this one reuses the image and, for console/release,
+is refused with 75 because that start is now serving the target.
+
+**A failed build (exit 84).** The block names the step (`setup: make bootstrap`, `mise: mise install`,
+`packages: …`, `permissions: <entry>: <file>`, `agent CLI check`), prints the last 40 lines and the
+log path `~/.autonomous/target-images/<segment>/build.log` (the previous build's log is replaced).
+Nothing was started and no image was removed. Fix `.autonomous.toml` (or the manager file it copies),
+commit, start again. `permissions:` means a file a manager installed on its `path` is not executable
+by an arbitrary non-root UID; `agent CLI check` means the build broke `/usr/bin/claude`.
+
+**Purging.** Old images are removed automatically after a successful build, except one a container
+uses. `scripts/autonomous stop --target <repo> --purge` removes every target image of the segment
+(and the volumes it already removed). If automatic cleanup warns `could not remove <ref>`, stop the
+container that uses it, then `stop --purge`.
+
+## Capabilities in the target image (055)
+
+**Reading the start output.** `step     capability: web (playwright 1.49.1)` lines appear before `packages:`
+when `[image.capabilities]` turns something on. `building (changed: capabilities)` means a declaration or a
+recipe in use changed; editing the recipe of a capability that is off changes nothing (`reused`).
+
+**Refusals.** `--viewer` without `desktop = true` exits 2 with
+`--viewer needs image.capabilities.desktop = true in .autonomous.toml`. A `web.playwright` that is not an
+exact `MAJOR.MINOR.PATCH` (`^1.49`, `latest`, `1.50.0-beta.1`) or an unknown key under
+`[image.capabilities]` exits 2 with every violation and `nothing was started`. A manager or volume `env`
+entry that names a variable a capability sets (`PLAYWRIGHT_BROWSERS_PATH`, `NODE_PATH`, `ANDROID_HOME`, …)
+exits 2: drop it or turn the capability off.
+
+**A failed recipe (exit 84).** The block names `capability: <name>`; for `web` the version is in the label,
+so a `404` from `npm` means a version that does not exist. `docker = true` with no local engine image builds
+`autonomous-engine:local` first (`image    autonomous-engine:local building`); a failure there names
+`engine image`. A published start pulls the published engine image instead.
+
+**Android.** `android = true` needs a usable `/dev/kvm` for the emulator; without one the start prints the
+same warning and continues without the device. Configuration shows the capabilities in the
+"declared environment" group (`capabilities` row).
+
+**Retired build flags (064).** `--web`, `--desktop`, `--android`, `--docker` and `--apt` are refused on
+`build`, `shell`, `console` and `release` with exit 2, naming `image.capabilities.<name>` or `image.apt`
+(`PLAYWRIGHT_VERSION` is refused by `build` the same way); nothing is started. The base images
+(`autonomous-dev:local`, `autonomous-release:local`) carry no capability or extra package.
+To move a capability off a retired flag, declare it in the target's `.autonomous.toml` and restart.
+See `specs/064-retire-build-flags/`.
+
+## Private package registries (060)
+
+Declare a registry in `.autonomous.toml` (`[[registry]]`: `name`, `ecosystem`, `url`, optional `scope`);
+the secret never goes in the file. The token comes from the host env variable
+`AUTONOMOUS_REGISTRY_TOKEN_<NAME>`, where `<NAME>` is the registry `name` upper-cased with every
+non-alphanumeric character turned into `_` (`internal-npm` ⇒ `AUTONOMOUS_REGISTRY_TOKEN_INTERNAL_NPM`).
+
+- **Exit 85** (before any container, network, volume or pull): a declared registry's variable is unset,
+  empty or shorter than 8 characters. The message names the variable and registry, never a value.
+  Export the variable in the shell that runs `scripts/autonomous` and start again.
+- **Exit 84, `registry token check`**: the build finished but a token was found in an image layer; the
+  image is removed. A manager `run`/`setup` step must *reference* the variable
+  (`$AUTONOMOUS_REGISTRY_TOKEN_X`), never write its value into a file the image keeps (`.npmrc`,
+  `pip.conf`, a copied settings file). Delete the file in the same step, or pass the token per command.
+- **Build and sessions.** The token reaches build steps as a build secret (exported only for that step's
+  process); build output and the saved log are masked (`[masked:<VARIABLE>]`). Agent sessions inherit the
+  variable so `npm install` and similar work; conversation files, the store and the console mask it.
+  The engine sidecar never receives it. Configuration shows each registry's name, ecosystem and URL only.
+- **Reuse.** `[[registry]]` is not an image input: editing a URL or scope reuses the image.
+- **Known limit.** A token a session writes into a worktree file is committed and pushed undetected;
+  this slice has no pre-push scan.
+
+## CI fixture target image (056)
+
+**Reading a failure.** The `images` job fails in one of three places. `Validate fixture target file`: the
+fixture `.autonomous.toml` has violations (listed by the validator); nothing was built. `Fixture target image
+- build`: a step failed (`FAIL build fixture`, step name and last 40 lines; `capability: web` points at a
+recipe or a base package it needs). `Runtime check fixture - <check>`: the image built but a tool is missing
+(`manager`: not on the session `PATH` / not executable; `package`: not installed; `docker`: names the failing
+component). `Runtime check fixture - stop` always runs and removes the container, the run's target images and
+the state. Android is not covered in CI; use `scripts/container-smoke.sh capabilities`.
+
+## Declared environment in the console (054)
+
+Configuration shows what the container was built from: image tag, `apt` packages, managers (files,
+`PATH` dirs, masked variables) and the setup step count, as of this start. `declared environment
+unavailable: <reason>` means the instance was not started through `scripts/autonomous`, or the delivered
+JSON is malformed or of an unknown version; the rest of the console is unaffected. The group never
+follows later edits to `.autonomous.toml`: stop and start again to see them. Check from outside with
+`scripts/autonomous rpc --target <repo> 'Autonomous.DeclaredEnvironment.current()'`.
+
+## CI/CD pipeline and image releases (049)
+
+**What runs.** `.github/workflows/ci.yml` runs four checks on every pull request to `main`
+and every push to `main` or a `vX.Y.Z` tag, all on the toolchain pinned in `mise.toml`:
+`compile` (`mix compile --warnings-as-errors`), `format` (`mix format --check-formatted`),
+`test` (`mix test`, default suite only: no `--include`, no paid or live runs) and `images`
+(builds the dev, release and engine images from `docker-bake.hcl` with UID/GID 1000, then
+runs the headless runtime check `scripts/ci/image-runtime-check.sh` on dev and release with
+`--network none`; on the release image the `minimal` step checks that the minimal base carries no
+browser, display stack, Android SDK, container client, `sudo` or `mise` (057); finally it builds the
+fixture target image from `test/fixtures/ci_target/` and checks it, see "CI fixture target image"). Since feature 050 the release image is checked twice: as 1000:1000 (`release`) and as a
+different non-root identity (`release-any`, default `1003:1004`, override with
+`AUTONOMOUS_CHECK_ANY_IDENTITY`), each with the extra `identity` (account lookups) and
+`worktree` (git worktree add/commit/remove; files owned by the identity) steps.
+`images` pushes nothing and uses no secret. A second push to the same
+pull request cancels the running one; pushes to `main` and tags never cancel.
+
+**Required checks (manual, once).** In *Settings → Branches → `main`*, require `compile`,
+`format`, `test` and `images`.
+
+**Cut a release.**
+
+1. Bump `version:` in `mix.exs` and merge it to `main`.
+2. Push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z` (the tag must equal `mix.exs`;
+   a mismatch fails the `publish` job before anything is built).
+3. Read the job summary: published references and image sizes (for the release notes);
+   it lists no variants.
+
+**Tags.** `main` publishes `edge` and `sha-<12 hex>`; `vX.Y.Z` publishes `X.Y.Z`,
+`sha-<12 hex>` and `latest`, for `ghcr.io/rzcastilho/autonomous-release` and
+`autonomous-engine` only (the dev image is never published). `X.Y.Z` and `sha-…` are
+immutable: the publisher refuses to overwrite one (`refused` in the summary, job fails;
+bump the version instead). Re-running a job for the same commit keeps the existing
+`sha-…` tag when its `org.opencontainers.image.revision` matches (`kept`). `edge` and
+`latest` move; they are pushed only after every immutable tag succeeded.
+
+**Retention.** `.github/workflows/retention.yml` runs daily (03:17 UTC) and deletes
+package versions whose tags are *all* `sha-<12 hex>` and older than 30 days. Versions
+carrying a release version, `edge` or `latest`, and untagged versions, are never deleted.
+Manual run: *Actions → retention → Run workflow*; `dry_run` defaults to `true` and only
+prints the report (deleted / protected / young / untagged). The scheduled run applies.
+
+**Reading a failure.** Each job names its gate. `images` failures are one line per step and
+kind, with the identity the container ran as (`FAIL entrypoint release-any (1003:1004): …`,
+`FAIL minimal release (1000:1000): …`, `FAIL identity …`, `FAIL worktree …`, and on the
+fixture image `FAIL browsers …`, `FAIL display …`, `FAIL viewer …`). A failure that appears only under `release-any` means a path
+that is writable for UID 1000 only (home, `/app/tmp`, a root-owned file). The
+entrypoint step also prints the container exit code and the last 30 log lines. A
+dependency fetch failure in `compile`/`format`/`test` is retried once from a clean cache,
+then names the unreachable dependency.
+
+**Starting a published release as any user (050).** No local build is needed on a host
+whose UID/GID is not 1000:
+
+```bash
+id -u; id -g                                   # e.g. 1003 and 1003
+scripts/autonomous release --target ../ledgerlite --published edge
+```
+
+Files written to the target repo and the state root are owned by you. Exit 80 now has three
+messages, all printed before anything is created:
+
+- `published images do not run as root; this host is <uid>:<gid>. Start as a non-root user`
+- `published image <ref> predates any-identity support and runs only as 1000:1000; this host
+  is <uid>:<gid>. Select a newer reference or build locally: scripts/autonomous build --release`
+  (also names the engine reference when the target declares `docker = true`)
+- the pre-050 label mismatch (labels not 1000:1000) on a reference that lacks the identity label.
+
+A `docker = true` start whose engine storage volume was written under another identity fails in
+the sidecar log; clear it with `scripts/autonomous reset-cache --engine` or `stop --purge`.
+
+**One-time manual settings.** Package visibility `private` for both packages; the
+repository with the *Admin* role on both packages (the retention job deletes with
+`GITHUB_TOKEN`); branch protection as above. Operators pulling an image need a
+`docker login ghcr.io` with `read:packages` (see `docs/container.md`, *Published images*).
+
+## Generate the first `.autonomous.toml` (061)
+
+`shell|console|release` refuse a target without `.autonomous.toml` (exit 83). Write the first one with
+an agent:
+
+```bash
+scripts/autonomous init --target <repo>        # needs python3 >= 3.11, flock, a built base image
+```
+
+`init` fetches the remote, forks the worktree `<state_root>/worktrees/<segment>/init` on branch
+`autonomous-init` from `<remote>/<base>`, and runs one recorded agent session that reads the repository
+and writes **only** `.autonomous.toml`. The host then runs three checks: (1) only that path changed,
+(2) `target_file.py check` passes, (3) the target image builds (`target_image.py ensure`). A failing check
+earns **one** retry: the first failing check's text goes back to the agent in a fresh session. Only when
+all three pass does `init` commit exactly that one path, then (feature 062) push `autonomous-init` and open a
+pull request against the base branch from a third, session-less container run. The body is built from the
+committed file and the agent's closing message (one section per declared table, `no rationale given` when the
+agent wrote none). It never touches your checkout, its branch or its base, and never force-pushes.
+
+| Exit | Meaning |
+|-----:|---------|
+| 0 | committed on `autonomous-init`, pushed, pull request opened (URL printed) |
+| 86 | the checkout or `<remote>/<base>` already has `.autonomous.toml` (`init` writes only a first file) |
+| 87 | another `init` runs, or a leftover `autonomous-init` branch/worktree exists; names both |
+| 88 | no remote, the remote cannot be fetched, it has no base branch, or the pull-request/branch lookup failed; names the remote |
+| 89 | no proven file: session failed, a check failed twice, the commit failed, or interrupt; worktree kept |
+| 90 | no publishing credential (SSH agent/`gh` login/`GH_TOKEN`); nothing was created |
+| 91 | file proven and committed, publishing failed (push rejected, `gh pr create` failed, body failed, interrupt); branch and worktree kept |
+| 92 | an open pull request from `autonomous-init` already exists; its URL is printed |
+| 93 | the chosen harness (`--harness`, default `claude`) has no usable credentials or is not installed; nothing was created |
+| 2, 3, 4, 5 | usage, Compose not v2, `--target` not a git repository, image not built, as for every other command |
+
+`init` accepts `--harness <name>` and `--model <m>` (feature 066): the harness that writes the file and its model
+(default `claude` and that harness's `init` model, `opus`). Both are validated before any docker call (exit 2, one line
+per violation, `target_file.py harness-check`); omitted, the run is byte-identical to 062.
+
+Refusals (86-88, 90, 92, 93) happen before any branch, worktree, image or session exists, and the run's state
+directory is removed.
+
+**Exit 91: hand-publish.** The commit is kept. The output lists the exact `git push` / `gh pr create`
+commands (`--fill` when no `pr-body.md` was written). Run them yourself, or clean up and retry.
+
+**Re-run.** An open pull request from `autonomous-init` ⇒ 92 (review or close it). A remote
+`autonomous-init` branch left after its pull request was closed unmerged ⇒ 87 naming
+`<remote>/autonomous-init` and the delete command:
+
+```bash
+git -C <repo> push <remote> --delete autonomous-init
+```
+
+**Reading what the agent did.** Every attempt's conversation is recorded (masked, mode `0600`) and the
+final block lists each path in start order, on success and on 89. The agent's closing message has one
+`## <section>` per table with the repository files that justify it. `result.json` and the attempt files
+sit in `<state_root>/init/<segment>/<stamp>/`. Cost is informational (`reported` or `estimate`).
+
+**Clean up a leftover (after 89 or a rejected branch).**
+
+```bash
+git -C <repo> worktree remove <state_root>/worktrees/<segment>/init
+git -C <repo> branch -D autonomous-init
+scripts/autonomous stop --target <repo> --purge      # also removes the segment's target images
+```
+
+`init` starts no run: no run record, feature or store write exists afterwards. See `docs/container.md`,
+`specs/061-init-generates-target-file/`, `specs/062-init-opens-pull-request/`.
+
+## Helper scripts
+
+**Reset a target's orchestrator state.** `scripts/reset-target.sh <target-repo>` lists the target's
+worktrees and transcripts under `~/.autonomous/{worktrees,transcripts}/<segment>/`; add `--yes` to
+delete them. It never touches `feature/NNN-slug` branches or anything inside the target repo.
+
+**Container smoke checks** (run by hand, not in the suite): `scripts/container-smoke.sh <hook>`.
+
+| Hook | Checks |
+|---|---|
+| `us1` | the orchestrator runs only inside its container |
+| `us2` | run state survives container restarts and recreation |
+| `us3` | the web console |
+| `us4` | the self-contained release image (also a published reference) |
+| `us5` | web and desktop capabilities |
+| `us6` | Android capability |
+| `secrets` | image layers, the saved image and tracked files hold no operator secret |
+| `trust` | the container trusts exactly the repo and the worktree root (036) |
+| `sysdeps` | base system packages and no `sudo` (037, 063) |
+| `conversation` | credential values are masked, conversation files are owner-only (040) |
+| `volumes` | `[[volume]]` declarations (041, 058) |
+| `engine` | the container engine sidecar (046) |
+| `publish-auth` | SSH agent and `gh` login forwarding (048) |
+| `published-identity` | a published image under a non-1000 UID/GID (050; takes a published ref) |
+| `target-image` | the target image build (053) |
+| `capabilities` | `[image.capabilities]` (055) |
+| `retired-flags` | the retired build flags are refused (064) |
+| `run-defaults` | `[run]` defaults (059) |
+| `registries` | `[[registry]]` tokens (060) |
+| `init`, `init-pr` | `init` without and with the pull request (061, 062; `init-pr` needs `SMOKE_AGENT=1` and `AUTONOMOUS_INIT_PR_SMOKE_REPO`) |
+| `all` (default) | `us1`–`us6`, `secrets`, `trust`, `sysdeps`, `conversation`, `volumes`, `engine`, `publish-auth`, `retired-flags` |

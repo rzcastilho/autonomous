@@ -39,6 +39,10 @@ defmodule Autonomous.Store do
   @spec open_run(binary(), map()) :: {:ok, binary()} | {:error, term()}
   def open_run(repo_id, opts), do: Writer.open_run(repo_id, opts)
 
+  @doc "See `Store.Writer.record_resume_sources/2`."
+  @spec record_resume_sources(run_key(), map()) :: :ok | {:error, term()}
+  def record_resume_sources(run_key, updates), do: Writer.record_resume_sources(run_key, updates)
+
   @doc "See `Store.Writer.add_features/2`."
   @spec add_features(run_key(), [map()]) :: :ok | {:error, term()}
   def add_features(run_key, features), do: Writer.add_features(run_key, features)

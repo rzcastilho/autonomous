@@ -1,0 +1,19 @@
+# Feature 048: forward the host SSH agent into the agent services (never the
+# engine sidecar). Added by `scripts/autonomous shell|console|release` unless
+# `--no-ssh-agent`, and only when the wrapper finds a usable agent socket.
+# Only the agent socket is mounted: no key material, no ~/.ssh. Signing happens on
+# the host, so stopping the agent or removing the key revokes access at once.
+# Contract: specs/048-ssh-agent-git-auth/contracts/wrapper-and-compose.md
+
+services:
+  dev:
+    volumes: &agent-mounts
+      - "${AUTONOMOUS_SSH_AGENT_SOCK}:/run/autonomous/ssh-agent.sock"
+    environment: &agent-env
+      SSH_AUTH_SOCK: /run/autonomous/ssh-agent.sock
+  console:
+    volumes: *agent-mounts
+    environment: *agent-env
+  release:
+    volumes: *agent-mounts
+    environment: *agent-env

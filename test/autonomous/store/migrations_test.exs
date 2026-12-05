@@ -3,11 +3,11 @@ defmodule Autonomous.Store.MigrationsTest do
 
   alias Autonomous.Store.Migrations
 
-  test "current_version/0 is 9 (… + phase_attempt.conversations + feature_run.attachments)" do
-    assert Migrations.current_version() == 9
+  test "current_version/0 is 12 (… + run_settings.sources + phase_attempt.harness)" do
+    assert Migrations.current_version() == 12
   end
 
-  test "all/0 is the v2 refusal, the v3 pr_url transform, the v4 advanced_with_findings transform, the v5 spec_number transform, the v6 clarify_round create, the v7 continue_restore_failure transform, the v8 conversations transform, and the v9 attachments transform" do
+  test "all/0 is the v2 refusal, the v3 pr_url transform, the v4 advanced_with_findings transform, the v5 spec_number transform, the v6 clarify_round create, the v7 continue_restore_failure transform, the v8 conversations transform, the v9 attachments transform, the v10 issue transform, the v11 run_settings sources transform, and the v12 phase_attempt harness transform" do
     assert [
              {2, v2_description, v2_fun},
              {3, v3_description, v3_fun},
@@ -16,7 +16,10 @@ defmodule Autonomous.Store.MigrationsTest do
              {6, v6_description, v6_fun},
              {7, v7_description, v7_fun},
              {8, v8_description, v8_fun},
-             {9, v9_description, v9_fun}
+             {9, v9_description, v9_fun},
+             {10, v10_description, v10_fun},
+             {11, v11_description, v11_fun},
+             {12, v12_description, v12_fun}
            ] = Migrations.all()
 
     assert v2_description =~ "019 clean break"
@@ -43,6 +46,15 @@ defmodule Autonomous.Store.MigrationsTest do
 
     assert v9_description =~ "attachments"
     assert is_function(v9_fun, 0)
+
+    assert v10_description =~ "issue"
+    assert is_function(v10_fun, 0)
+
+    assert v11_description =~ "run_settings.sources"
+    assert is_function(v11_fun, 0)
+
+    assert v12_description =~ "speckit_phase_attempt.harness"
+    assert is_function(v12_fun, 0)
   end
 
   describe "apply_pending/1" do
@@ -71,15 +83,18 @@ defmodule Autonomous.Store.MigrationsTest do
       boot_script(dir, """
       alias Autonomous.Store.{Mnesia, Records, Schema}
 
-      v9 = Schema.table(:speckit_feature_run).attributes
-      v4 = v9 |> List.delete(:spec_number) |> List.delete(:attachments)
+      v10 = Schema.table(:speckit_feature_run).attributes
+      v4 = v10 |> List.delete(:spec_number) |> List.delete(:attachments) |> List.delete(:issue)
 
       # Reshape the live table back into the v4 record it would have on disk
-      # (spec_number and attachments are the two trailing attributes), then
-      # write two rows through that older shape.
+      # (spec_number, attachments and issue are the three trailing attributes),
+      # then write two rows through that older shape.
       Mnesia.transform_table(
         :speckit_feature_run,
-        &(&1 |> Tuple.delete_at(tuple_size(&1) - 1) |> Tuple.delete_at(tuple_size(&1) - 2)),
+        &(&1
+          |> Tuple.delete_at(tuple_size(&1) - 1)
+          |> Tuple.delete_at(tuple_size(&1) - 2)
+          |> Tuple.delete_at(tuple_size(&1) - 3)),
         v4
       )
 
@@ -89,8 +104,18 @@ defmodule Autonomous.Store.MigrationsTest do
       Mnesia.transform_table(:speckit_run, &Tuple.delete_at(&1, tuple_size(&1) - 1), run_v6)
 
       # ...and the phase-attempt table back to its v7 shape for migration 8.
-      pa_v7 = List.delete(Schema.table(:speckit_phase_attempt).attributes, :conversations)
-      Mnesia.transform_table(:speckit_phase_attempt, &Tuple.delete_at(&1, tuple_size(&1) - 1), pa_v7)
+      pa_v7 =
+        Schema.table(:speckit_phase_attempt).attributes -- [:conversations, :harness]
+
+      Mnesia.transform_table(
+        :speckit_phase_attempt,
+        fn t -> t |> Tuple.delete_at(tuple_size(t) - 1) |> then(&Tuple.delete_at(&1, tuple_size(&1) - 1)) end,
+        pa_v7
+      )
+
+      # ...and run_settings back to its v10 shape for migration 11.
+      rs_v10 = List.delete(Schema.table(:speckit_run_settings).attributes, :sources)
+      Mnesia.transform_table(:speckit_run_settings, &Tuple.delete_at(&1, tuple_size(&1) - 1), rs_v10)
 
       row = fn feature_id, number ->
         List.to_tuple([:speckit_feature_run | Enum.map(v4, fn
@@ -134,7 +159,7 @@ defmodule Autonomous.Store.MigrationsTest do
 
     assert output =~ "BOOT_OK"
     assert output =~ "SECOND_BOOT_OK"
-    assert output =~ "VERSION_AFTER [{:speckit_meta, :schema_version, 9}]"
+    assert output =~ "VERSION_AFTER [{:speckit_meta, :schema_version, 12}]"
     # Nothing dropped or truncated; each row's spec_number equals its own
     # :number (FR-007) — a backfill, not an invented value.
     assert output =~ ~s(MIGRATED {"001", 1, 1, :done})
@@ -195,8 +220,13 @@ defmodule Autonomous.Store.MigrationsTest do
       boot_script(dir, """
       alias Autonomous.Store.{Mnesia, Records, Schema}
 
-      v8 = List.delete(Schema.table(:speckit_feature_run).attributes, :attachments)
-      Mnesia.transform_table(:speckit_feature_run, &Tuple.delete_at(&1, tuple_size(&1) - 1), v8)
+      v8 = Schema.table(:speckit_feature_run).attributes |> List.delete(:attachments) |> List.delete(:issue)
+
+      Mnesia.transform_table(
+        :speckit_feature_run,
+        &(&1 |> Tuple.delete_at(tuple_size(&1) - 1) |> Tuple.delete_at(tuple_size(&1) - 2)),
+        v8
+      )
 
       row =
         List.to_tuple([:speckit_feature_run | Enum.map(v8, fn

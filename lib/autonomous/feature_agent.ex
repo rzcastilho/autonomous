@@ -28,6 +28,8 @@ defmodule Autonomous.FeatureAgent do
       build each session's `ConversationIdentity`, and the refs the last
       session-driving call produced (overwritten per call; accumulated across
       retries by the caller).
+    * `run_context` — (066) the run's captured `RunContext` (or `nil`); `HarnessRoute` reads the
+      harness routes from it at every session site.
     * `history` — reverse-chronological per-phase entries.
     * `cost_total` — accumulated recorded spend for this feature.
   """
@@ -47,6 +49,7 @@ defmodule Autonomous.FeatureAgent do
       resume_prompt: [type: :string, default: nil],
       remediation_prompt: [type: {:or, [nil, :string]}, default: nil],
       remediation_model: [type: {:or, [nil, :string]}, default: nil],
+      run_context: [type: :any, default: nil],
       session_id: [type: :string, default: nil],
       status: [type: :atom, default: :pending],
       last_outcome: [type: :atom, default: nil],

@@ -7,13 +7,17 @@ defmodule Autonomous.LiveConfigTest do
 
   setup do
     prior = %{
-      models: Config.models(),
+      # Raw env, not Config.models(): since 066 `:models` holds only explicit choices, and
+      # restoring the resolved map would pin every phase for later tests.
+      models: Application.get_env(:autonomous, :models),
       pr_base: Application.get_env(:autonomous, :pr_base),
-      pr_remote: Application.get_env(:autonomous, :pr_remote)
+      pr_remote: Application.get_env(:autonomous, :pr_remote),
+      live_edited: Application.get_env(:autonomous, :models_live_edited)
     }
 
     on_exit(fn ->
-      Application.put_env(:autonomous, :models, prior.models)
+      restore(:models, prior.models)
+      restore(:models_live_edited, prior.live_edited)
       restore(:pr_base, prior.pr_base)
       restore(:pr_remote, prior.pr_remote)
     end)
@@ -47,6 +51,43 @@ defmodule Autonomous.LiveConfigTest do
     test "a valid model change updates app env only, read at call time via Config.model_for/1" do
       assert {:ok, _change} = LiveConfig.apply(%{models: %{specify: "opus"}})
       assert Config.model_for(:specify) == "opus"
+    end
+  end
+
+  describe "live-edit tracking (059)" do
+    test "only phases whose model actually changed are marked live-edited" do
+      Application.delete_env(:autonomous, :models_live_edited)
+      current = Config.model_for(:specify)
+      other = if current == "opus", do: "sonnet", else: "opus"
+
+      assert {:ok, _} =
+               LiveConfig.apply(%{models: %{specify: other, plan: Config.model_for(:plan)}})
+
+      edited = Application.get_env(:autonomous, :models_live_edited)
+      assert MapSet.member?(edited, :specify)
+      refute MapSet.member?(edited, :plan)
+    end
+
+    test "a rejected edit marks nothing" do
+      Application.delete_env(:autonomous, :models_live_edited)
+      assert {:error, _} = LiveConfig.apply(%{models: %{specify: "haiku"}})
+      assert Application.get_env(:autonomous, :models_live_edited) in [nil, MapSet.new()]
+    end
+  end
+
+  describe "live edit versus a file-declared model (059)" do
+    test "a live edit wins over the file for that phase only" do
+      before = Config.models()
+
+      Application.put_env(
+        :autonomous,
+        :models,
+        before |> Map.put(:implement, "opus") |> Map.put(:plan, "opus")
+      )
+
+      assert {:ok, _} = LiveConfig.apply(%{models: %{implement: "sonnet"}})
+      assert Config.model_for(:implement) == "sonnet"
+      assert Config.model_for(:plan) == "opus"
     end
   end
 

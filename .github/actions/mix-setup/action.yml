@@ -1,0 +1,67 @@
+name: mix-setup
+description: Install the mise toolchain, restore the deps/_build cache and fetch and compile dependencies.
+
+inputs:
+  mix-env:
+    description: MIX_ENV used for the dependency build and for the cache key.
+    required: false
+    default: dev
+
+runs:
+  using: composite
+  steps:
+    # No third-party action: the action allowlist only admits GitHub-owned ones.
+    - name: Restore mise toolchain cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.local/share/mise
+        key: mise-${{ runner.os }}-${{ hashFiles('mise.toml') }}
+
+    - name: Install mise and the toolchain from mise.toml
+      shell: bash
+      env:
+        MISE_VERSION: v2026.9.11
+        MISE_SHA256: 02a19e4a5eda23cda916503ad09dbc608a249fe7a7d5686c5a74ff3a7ce3b7e0
+        MISE_GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/mise.tar.gz"
+        curl -fsSL -o "$archive" "https://github.com/jdx/mise/releases/download/${MISE_VERSION}/mise-${MISE_VERSION}-linux-x64.tar.gz"
+        echo "$MISE_SHA256  $archive" | sha256sum -c -
+        tar -xzf "$archive" -C "$RUNNER_TEMP"
+        mkdir -p "$HOME/.local/bin"
+        install -m 0755 "$RUNNER_TEMP/mise/bin/mise" "$HOME/.local/bin/mise"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.local/bin:$PATH"
+        mise trust mise.toml
+        mise install
+
+    - name: Restore deps and _build cache
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          deps
+          _build
+        key: mix-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('mix.lock') }}-${{ inputs.mix-env }}
+
+    - name: Fetch and compile dependencies
+      shell: bash
+      env:
+        MIX_ENV: ${{ inputs.mix-env }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        set -uo pipefail
+        deps() {
+          mise exec -- mix deps.get && mise exec -- mix deps.compile
+        }
+        if deps; then
+          exit 0
+        fi
+        if [ "$CACHE_HIT" = "true" ]; then
+          echo "::warning::dependency step failed on a restored cache; clearing deps and _build and retrying once"
+          rm -rf deps _build
+          deps
+        else
+          exit 1
+        fi

@@ -35,7 +35,8 @@ defmodule Autonomous.Store.Export do
           escalations: [Records.Escalation.t()],
           remediation_attempts: [Records.RemediationAttempt.t()],
           phase_attempts: [phase_attempt_export()],
-          attachments: [map()]
+          attachments: [map()],
+          issue: map() | nil
         }
 
   @type input :: %{
@@ -46,6 +47,7 @@ defmodule Autonomous.Store.Export do
           origin: binary() | nil,
           run: map(),
           settings: map(),
+          sources: %{binary() => binary()} | nil,
           amendments: [Records.SettingsAmendment.t()],
           cost_entries: [Records.CostEntry.t()],
           features: [feature_export()]
@@ -94,6 +96,7 @@ defmodule Autonomous.Store.Export do
       "continue_restore_failure" =>
         continue_restore_failure_document(Map.get(run, :continue_restore_failure)),
       "settings" => safe_term(input.settings),
+      "settings_sources" => safe_term(Map.get(input, :sources)),
       "settings_amendments" => Enum.map(input.amendments, &amendment_document/1),
       "cost_entries" => Enum.map(input.cost_entries, &cost_entry_document/1),
       "features" => Enum.map(input.features, &feature_document/1)
@@ -134,10 +137,25 @@ defmodule Autonomous.Store.Export do
   defp feature_document(f) do
     base = feature_base(f)
 
-    case Map.get(f, :attachments) do
-      [_ | _] = list -> Map.put(base, "attachments", Enum.map(list, &attachment_document/1))
+    base =
+      case Map.get(f, :attachments) do
+        [_ | _] = list -> Map.put(base, "attachments", Enum.map(list, &attachment_document/1))
+        _ -> base
+      end
+
+    case Map.get(f, :issue) do
+      %{} = issue -> Map.put(base, "issue", issue_document(issue))
       _ -> base
     end
+  end
+
+  defp issue_document(i) do
+    %{
+      "number" => i.number,
+      "url" => i.url,
+      "title" => i.title,
+      "default_branch" => i.default_branch
+    }
   end
 
   defp attachment_document(a) do
@@ -224,6 +242,7 @@ defmodule Autonomous.Store.Export do
       "duration_ms" => a.duration_ms,
       "outcome" => to_string(a.outcome),
       "model" => a.model,
+      "harness" => Records.PhaseAttempt.harness(a),
       "cost_usd" => a.cost_usd,
       "cost_kind" => to_string(a.cost_kind),
       "substep" => safe_term(a.substep),

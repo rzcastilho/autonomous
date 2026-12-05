@@ -57,4 +57,50 @@ defmodule Autonomous.SessionExitTest do
       assert e != ""
     end
   end
+
+  # ---- event-based classification (feature 065) ----------------------------
+
+  describe "classify_failure/2" do
+    test "ready: false is :start_failed, ready: true is :ended_early" do
+      assert %{kind: :start_failed} = SessionExit.classify_failure(%{"ready" => false}, [])
+      assert %{kind: :start_failed} = SessionExit.classify_failure(%{}, [])
+      assert %{kind: :ended_early} = SessionExit.classify_failure(%{"ready" => true}, [])
+    end
+
+    test "excerpt prefers the process's own stderr" do
+      failure = %{
+        "ready" => true,
+        "process" => %{"stderr" => "from process"},
+        "error" => "ACP process failed"
+      }
+
+      assert %{excerpt: "from process"} = SessionExit.classify_failure(failure, ["collected"])
+    end
+
+    test "then the collected stderr lines, then the error text" do
+      failure = %{"ready" => true, "process" => %{"stderr" => " \n"}, "error" => "the error"}
+
+      assert %{excerpt: "line one line two"} =
+               SessionExit.classify_failure(failure, ["line one", "line two"])
+
+      assert %{excerpt: "the error"} = SessionExit.classify_failure(failure, [])
+      assert %{excerpt: "the error"} = SessionExit.classify_failure(failure, nil)
+    end
+
+    test "process diagnostics with atom keys are read too" do
+      failure = %{"ready" => false, "process" => %{stderr: "atom keyed"}}
+      assert %{excerpt: "atom keyed"} = SessionExit.classify_failure(failure, [])
+    end
+
+    test "excerpt is whitespace-collapsed and capped at 2,000 characters" do
+      big = String.duplicate("é ", 3_000)
+      assert %{excerpt: e} = SessionExit.classify_failure(%{"process" => %{"stderr" => big}}, [])
+      assert String.length(e) == 2_000
+      refute e =~ "  "
+    end
+
+    test "nothing to say becomes 'no output captured'" do
+      assert %{excerpt: "no output captured"} = SessionExit.classify_failure(%{}, [])
+    end
+  end
 end

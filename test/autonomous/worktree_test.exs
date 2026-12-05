@@ -143,8 +143,7 @@ defmodule Autonomous.WorktreeTest do
     opts = with_root(repo)
 
     assert {:error, {:missing_scaffold, missing}} = Worktree.create(feature(), opts)
-    assert ".specify" in missing
-    assert ".claude/skills" in missing
+    assert missing == [".specify"]
     # half-made worktree was removed
     refute File.dir?(Path.join(opts[:worktree_root], "001-core-ledger"))
   end
@@ -282,7 +281,7 @@ defmodule Autonomous.WorktreeTest do
     # A bare repo acts as the remote; register it as `origin`.
     remote_dir = Path.join(System.tmp_dir!(), "wt_remote_#{System.unique_integer([:positive])}")
     File.mkdir_p!(remote_dir)
-    git!(remote_dir, ["init", "-q", "--bare"])
+    git!(remote_dir, ["init", "-q", "--bare", "-b", "main"])
     on_exit(fn -> File.rm_rf(remote_dir) end)
     git!(repo, ["remote", "add", "origin", remote_dir])
 
@@ -446,6 +445,36 @@ defmodule Autonomous.WorktreeTest do
     end
   end
 
+  describe "changed_paths/3 (063)" do
+    test "returns the branch's own paths; a stacked branch counts only its own commits" do
+      repo = base_repo()
+      {:ok, wt} = Worktree.create(feature(), with_root(repo))
+      File.write!(Path.join(wt.path, "a.txt"), "a\n")
+      Worktree.commit(wt, "a")
+
+      assert {:ok, ["a.txt"]} = Worktree.changed_paths(repo, wt.branch, "main")
+
+      stacked = %{feature() | id: "002", number: 2, slug: "next"}
+      {:ok, wt2} = Worktree.create(stacked, [{:base, wt.branch} | with_root(repo)])
+      File.write!(Path.join(wt2.path, "b.txt"), "b\n")
+      Worktree.commit(wt2, "b")
+
+      assert {:ok, ["b.txt"]} = Worktree.changed_paths(repo, wt2.branch, wt.branch)
+    end
+
+    test "no commits gives an empty list" do
+      repo = base_repo()
+      {:ok, wt} = Worktree.create(feature(), with_root(repo))
+      assert {:ok, []} = Worktree.changed_paths(repo, wt.branch, "main")
+    end
+
+    test "a git failure returns {:error, _}" do
+      repo = base_repo()
+      {:ok, wt} = Worktree.create(feature(), with_root(repo))
+      assert {:error, _} = Worktree.changed_paths(repo, wt.branch, "no/such/ref")
+    end
+  end
+
   describe "merged?/4 — is this branch still a legitimate base?" do
     test "false for an unmerged branch, true once it lands in the base" do
       repo = base_repo()
@@ -474,7 +503,7 @@ defmodule Autonomous.WorktreeTest do
 
       remote_dir = Path.join(System.tmp_dir!(), "wt_remote_#{System.unique_integer([:positive])}")
       File.mkdir_p!(remote_dir)
-      git!(remote_dir, ["init", "-q", "--bare"])
+      git!(remote_dir, ["init", "-q", "--bare", "-b", "main"])
       on_exit(fn -> File.rm_rf(remote_dir) end)
       git!(repo, ["remote", "add", "origin", remote_dir])
       git!(repo, ["push", "-q", "origin", "main"])
@@ -510,13 +539,109 @@ defmodule Autonomous.WorktreeTest do
     end
   end
 
+  describe "refresh_base/2 — fork from what the remote holds, not a stale local ref" do
+    defp remote_for(repo) do
+      dir = Path.join(System.tmp_dir!(), "wt_rb_remote_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(dir)
+      git!(dir, ["init", "-q", "--bare", "-b", "main"])
+      on_exit(fn -> File.rm_rf(dir) end)
+      git!(repo, ["remote", "add", "origin", dir])
+      git!(repo, ["push", "-q", "origin", "main"])
+      dir
+    end
+
+    defp advance_remote(remote_dir, file) do
+      clone = Path.join(System.tmp_dir!(), "wt_rb_clone_#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf(clone) end)
+      {_, 0} = System.cmd("git", ["clone", "-q", remote_dir, clone])
+      git!(clone, ["config", "user.email", "m@example.test"])
+      git!(clone, ["config", "user.name", "Merger"])
+      File.write!(Path.join(clone, file), "x\n")
+      git!(clone, ["add", "."])
+      git!(clone, ["commit", "-q", "-m", "upstream work"])
+      git!(clone, ["push", "-q", "origin", "main"])
+    end
+
+    test "fetch_base/2 returns the fetched sha of <remote>/<base>" do
+      repo = base_repo()
+      remote = remote_for(repo)
+      advance_remote(remote, "upstream.txt")
+      {sha, 0} = System.cmd("git", ["-C", remote, "rev-parse", "main"])
+
+      assert {:ok, "origin/main", fetched} =
+               Worktree.fetch_base("main", repo: repo, remote: "origin")
+
+      assert fetched == String.trim(sha)
+    end
+
+    test "fetch_base/2 fails loud on an unreachable remote" do
+      repo = base_repo()
+
+      assert {:error, {:fetch_failed, "nonexistent", _out}} =
+               Worktree.fetch_base("main", repo: repo, remote: "nonexistent")
+    end
+
+    test "fetch_base/2 reports a base branch the remote lacks" do
+      repo = base_repo()
+      _remote = remote_for(repo)
+
+      assert {:error, {:base_missing, "origin/nope"}} =
+               Worktree.fetch_base("nope", repo: repo, remote: "origin")
+    end
+
+    test "nil stays nil" do
+      assert Worktree.refresh_base(nil, repo: base_repo(), remote: "origin") == nil
+    end
+
+    test "a local base behind the remote is replaced by the remote-tracking ref" do
+      repo = base_repo()
+      remote = remote_for(repo)
+      advance_remote(remote, "upstream.txt")
+
+      assert Worktree.refresh_base("main", repo: repo, remote: "origin") == "origin/main"
+
+      # and a branch created from it carries the upstream commit
+      {:ok, wt} = Worktree.create(feature(), [base: "origin/main"] ++ with_root(repo))
+      assert File.exists?(Path.join(wt.path, "upstream.txt"))
+    end
+
+    test "a local base ahead of (diverged from) the remote is kept" do
+      repo = base_repo()
+      remote = remote_for(repo)
+      advance_remote(remote, "upstream.txt")
+      File.write!(Path.join(repo, "local.txt"), "l\n")
+      git!(repo, ["add", "."])
+      git!(repo, ["commit", "-q", "-m", "local only"])
+
+      assert Worktree.refresh_base("main", repo: repo, remote: "origin") == "main"
+    end
+
+    test "no remote, or an unknown remote: base is returned unchanged" do
+      repo = base_repo()
+      assert Worktree.refresh_base("main", repo: repo, remote: "origin") == "main"
+      assert Worktree.refresh_base("main", repo: repo, remote: "nonexistent") == "main"
+    end
+
+    test "a base missing locally but present on the remote resolves to the remote ref" do
+      repo = base_repo()
+      remote = remote_for(repo)
+      git!(repo, ["branch", "stack-base"])
+      git!(repo, ["push", "-q", "origin", "stack-base"])
+      git!(repo, ["branch", "-D", "stack-base"])
+      _ = remote
+
+      assert Worktree.refresh_base("stack-base", repo: repo, remote: "origin") ==
+               "origin/stack-base"
+    end
+  end
+
   test "push/2 replaces a previous run's diverged branch instead of failing non-fast-forward" do
     repo = base_repo()
     root = with_root(repo)
 
     remote_dir = Path.join(System.tmp_dir!(), "wt_remote_#{System.unique_integer([:positive])}")
     File.mkdir_p!(remote_dir)
-    git!(remote_dir, ["init", "-q", "--bare"])
+    git!(remote_dir, ["init", "-q", "--bare", "-b", "main"])
     on_exit(fn -> File.rm_rf(remote_dir) end)
     git!(repo, ["remote", "add", "origin", remote_dir])
 
@@ -549,7 +674,7 @@ defmodule Autonomous.WorktreeTest do
 
     remote_dir = Path.join(System.tmp_dir!(), "wt_remote_#{System.unique_integer([:positive])}")
     File.mkdir_p!(remote_dir)
-    git!(remote_dir, ["init", "-q", "--bare"])
+    git!(remote_dir, ["init", "-q", "--bare", "-b", "main"])
     on_exit(fn -> File.rm_rf(remote_dir) end)
     git!(repo, ["remote", "add", "origin", remote_dir])
 
@@ -586,127 +711,215 @@ defmodule Autonomous.WorktreeTest do
     assert String.trim(after_ref) == String.trim(human_ref)
   end
 
-  # ---- 044: the orchestrator-supplied pack ---------------------------------
+  # ---- the orchestrator adds no file to a worktree ---------------------------
 
-  describe "pack supply (044)" do
-    @marker ".claude/autonomous-pack.json"
-    @local ".claude/settings.local.json"
-
+  describe "no orchestrator file in the worktree" do
     defp porcelain(dir) do
       {out, 0} = System.cmd("git", ["-C", dir, "status", "--porcelain"], stderr_to_stdout: true)
       out
     end
 
-    defp commit_in(repo, msg) do
-      git!(repo, ["add", "-A"])
-      git!(repo, ["commit", "-q", "-m", msg])
-    end
-
-    test "G2/G10: create/2 supplies both files, untracked, and never writes the checkout" do
+    test "create/2 and restore/1 write nothing into the worktree or the checkout" do
       repo = base_repo()
-      assert {:ok, wt} = Worktree.create(feature(), with_root(repo))
+      exclude = Path.join(repo, ".git/info/exclude")
+      before = File.read(exclude)
 
-      assert File.regular?(Path.join(wt.path, @marker))
-      assert File.regular?(Path.join(wt.path, @local))
+      assert {:ok, wt} = Worktree.create(feature(), with_root(repo))
+      assert :ok = Worktree.restore(wt)
+
+      for dir <- [wt.path, repo],
+          rel <- [".claude/autonomous-pack.json", ".claude/settings.local.json"] do
+        refute File.exists?(Path.join(dir, rel))
+      end
+
+      assert File.read(exclude) == before
       assert porcelain(wt.path) == ""
       assert porcelain(repo) == ""
-      refute File.exists?(Path.join(repo, @marker))
-      refute File.exists?(Path.join(repo, @local))
     end
 
-    test "G3/FR-014: the pack never reaches a commit, the squash or the diff" do
+    test "whatever the target commits under .claude/ travels in untouched and is not checked" do
       repo = base_repo()
-      {:ok, wt} = Worktree.create(feature(), with_root(repo))
-      {fork, 0} = System.cmd("git", ["-C", repo, "rev-parse", "HEAD"])
-      fork = String.trim(fork)
-
-      File.write!(Path.join(wt.path, "feature.txt"), "work\n")
-      assert :ok = Worktree.commit(wt, "checkpoint")
-      assert :ok = Worktree.squash(wt, fork, "squashed")
-
-      {names, 0} = System.cmd("git", ["-C", repo, "diff", "--name-only", "#{fork}..#{wt.branch}"])
-      assert String.split(names, "\n", trim: true) == ["feature.txt"]
-
-      {msg, 0} = System.cmd("git", ["-C", repo, "log", "-1", "--format=%B", wt.branch])
-      refute msg =~ "autonomous-pack"
-      refute msg =~ "settings.local"
-    end
-
-    test "G4: a committed current pack is left byte-identical; the operator's env key wins" do
-      repo = base_repo()
-      File.write!(Path.join(repo, @marker), ~s({"contract": 6}))
+      File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 5}))
 
       File.write!(
         Path.join(repo, ".claude/settings.json"),
-        ~s({"env": {"BASH_DEFAULT_TIMEOUT_MS": "60000"}})
+        ~s({"permissions": {"deny": ["Bash"]}})
       )
 
-      commit_in(repo, "committed pack")
+      git!(repo, ["add", "-A"])
+      git!(repo, ["commit", "-q", "-m", "legacy pack"])
 
       assert {:ok, wt} = Worktree.create(feature(), with_root(repo))
-
-      assert File.read!(Path.join(wt.path, ".claude/settings.json")) ==
-               ~s({"env": {"BASH_DEFAULT_TIMEOUT_MS": "60000"}})
-
-      assert porcelain(wt.path) == ""
-      {diff, 0} = System.cmd("git", ["-C", wt.path, "diff"])
-      assert diff == ""
-
-      env = Jason.decode!(File.read!(Path.join(wt.path, @local)))["env"]
-      refute Map.has_key?(env, "BASH_DEFAULT_TIMEOUT_MS")
-    end
-
-    test "create/2 with an outdated committed pack fails and leaves no worktree" do
-      repo = base_repo()
-      File.write!(Path.join(repo, @marker), ~s({"contract": 5}))
-      commit_in(repo, "old pack")
-      opts = with_root(repo)
-
-      assert {:error, {:pack_supply, {:pack_outdated, @marker, _hint}}} =
-               Worktree.create(feature(), opts)
-
-      refute File.dir?(Path.join(opts[:worktree_root], "001-core-ledger"))
-    end
-
-    test "supply_pack: false skips supply (git plumbing tests)" do
-      repo = base_repo()
-      assert {:ok, wt} = Worktree.create(feature(), with_root(repo) ++ [supply_pack: false])
-      refute File.exists?(Path.join(wt.path, @marker))
-    end
-
-    test "G8: restore/1 supplies a pre-044 worktree that has neither file, once" do
-      repo = base_repo()
-      {:ok, wt} = Worktree.create(feature(), with_root(repo) ++ [supply_pack: false])
-      refute File.exists?(Path.join(wt.path, @local))
-
       assert :ok = Worktree.restore(wt)
-      assert File.regular?(Path.join(wt.path, @marker))
-      assert File.regular?(Path.join(wt.path, @local))
-      assert porcelain(wt.path) == ""
 
-      assert :ok = Worktree.restore(wt)
-      exclude = File.read!(Path.join(repo, ".git/info/exclude"))
-      assert length(Regex.scan(~r/feature 044/, exclude)) == 1
-    end
-
-    test "G8: restore/1 on a pre-044 worktree with a committed current pack changes nothing tracked" do
-      repo = base_repo()
-      File.write!(Path.join(repo, @marker), ~s({"contract": 6}))
-      commit_in(repo, "committed pack")
-      {:ok, wt} = Worktree.create(feature(), with_root(repo) ++ [supply_pack: false])
-
-      assert :ok = Worktree.restore(wt)
-      assert File.read!(Path.join(wt.path, @marker)) == ~s({"contract": 6})
-      assert File.regular?(Path.join(wt.path, @local))
+      assert File.read!(Path.join(wt.path, ".claude/autonomous-pack.json")) == ~s({"contract": 5})
       assert porcelain(wt.path) == ""
     end
+  end
 
-    test "restore/1 keeps the supplied files across reset and clean" do
+  describe "push_new/3 and remote_branch?/3 (feature 062)" do
+    defp bare_remote(repo) do
+      remote_dir = Path.join(System.tmp_dir!(), "wt_remote_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(remote_dir)
+      git!(remote_dir, ["init", "-q", "--bare", "-b", "main"])
+      on_exit(fn -> File.rm_rf(remote_dir) end)
+      git!(repo, ["remote", "add", "origin", remote_dir])
+      remote_dir
+    end
+
+    defp branch_with_commit(repo, branch, file) do
+      git!(repo, ["checkout", "-q", "-b", branch])
+      File.write!(Path.join(repo, file), "x\n")
+      git!(repo, ["add", "-A"])
+      git!(repo, ["commit", "-q", "-m", "on #{branch}"])
+      git!(repo, ["checkout", "-q", "main"])
+    end
+
+    defp rev(dir, ref) do
+      {sha, 0} = System.cmd("git", ["-C", dir, "rev-parse", ref])
+      String.trim(sha)
+    end
+
+    test "push_new/3 creates a new remote branch at the local tip" do
       repo = base_repo()
-      {:ok, wt} = Worktree.create(feature(), with_root(repo))
-      assert :ok = Worktree.restore(wt)
-      assert File.regular?(Path.join(wt.path, @marker))
-      assert File.regular?(Path.join(wt.path, @local))
+      remote = bare_remote(repo)
+      branch_with_commit(repo, "autonomous-init", "a.toml")
+
+      assert :ok = Worktree.push_new(repo, "origin", "autonomous-init")
+      assert rev(remote, "refs/heads/autonomous-init") == rev(repo, "refs/heads/autonomous-init")
+    end
+
+    test "a remote branch with other history rejects the push and stays untouched" do
+      repo = base_repo()
+      remote = bare_remote(repo)
+      branch_with_commit(repo, "autonomous-init", "a.toml")
+      assert :ok = Worktree.push_new(repo, "origin", "autonomous-init")
+      before = rev(remote, "refs/heads/autonomous-init")
+
+      # local branch rewritten: diverges from what the remote holds
+      git!(repo, ["checkout", "-q", "autonomous-init"])
+      git!(repo, ["reset", "-q", "--hard", "main"])
+      File.write!(Path.join(repo, "b.toml"), "y\n")
+      git!(repo, ["add", "-A"])
+      git!(repo, ["commit", "-q", "-m", "other history"])
+      git!(repo, ["checkout", "-q", "main"])
+
+      assert {:error, tail} = Worktree.push_new(repo, "origin", "autonomous-init")
+      assert is_binary(tail)
+      assert rev(remote, "refs/heads/autonomous-init") == before
+    end
+
+    test "push_new/3 never forces, tracks, or leases" do
+      src = File.read!("lib/autonomous/worktree.ex")
+      [_, rest] = String.split(src, "def push_new(", parts: 2)
+      [body, _] = String.split(rest, "def remote_branch?(", parts: 2)
+
+      refute body =~ "--force"
+      refute body =~ ~s("-u")
+      refute body =~ "--force-with-lease"
+    end
+
+    test "remote_branch?/3 answers present, absent and unreachable" do
+      repo = base_repo()
+      _remote = bare_remote(repo)
+      branch_with_commit(repo, "autonomous-init", "a.toml")
+
+      assert Worktree.remote_branch?(repo, "origin", "autonomous-init") == false
+      assert :ok = Worktree.push_new(repo, "origin", "autonomous-init")
+      assert Worktree.remote_branch?(repo, "origin", "autonomous-init") == true
+
+      git!(repo, ["remote", "set-url", "origin", "/nonexistent/autonomous-remote"])
+      assert {:error, tail} = Worktree.remote_branch?(repo, "origin", "autonomous-init")
+      assert is_binary(tail)
+    end
+
+    test "remote_branch?/3 ignores a stale remote-tracking ref" do
+      repo = base_repo()
+      remote = bare_remote(repo)
+      branch_with_commit(repo, "autonomous-init", "a.toml")
+      assert :ok = Worktree.push_new(repo, "origin", "autonomous-init")
+      git!(repo, ["fetch", "-q", "origin"])
+      git!(remote, ["branch", "-q", "-D", "autonomous-init"])
+
+      assert rev(repo, "refs/remotes/origin/autonomous-init")
+      assert Worktree.remote_branch?(repo, "origin", "autonomous-init") == false
+    end
+  end
+
+  describe "network_invocation/4 (feature 048, pure arg/env builder)" do
+    @publish %{
+      "SSH_AUTH_SOCK" => "/run/autonomous/ssh-agent.sock",
+      "GH_CONFIG_DIR" => nil,
+      "GH_TOKEN" => nil,
+      "GITHUB_TOKEN" => nil
+    }
+
+    test ":ssh mode adds no -c args and passes the agent, batch ssh and no prompts" do
+      {argv, env} =
+        Worktree.network_invocation("/repo", ["push", "-u", "origin", "b"], @publish, :ssh)
+
+      assert argv == ["-C", "/repo", "push", "-u", "origin", "b"]
+      refute "-c" in argv
+
+      assert Map.new(env) == %{
+               "SSH_AUTH_SOCK" => "/run/autonomous/ssh-agent.sock",
+               "GIT_SSH_COMMAND" => "ssh -o BatchMode=yes",
+               "GIT_TERMINAL_PROMPT" => "0"
+             }
+    end
+
+    test "extra args from the mode sit between -C <repo> and the git subcommand" do
+      publish = %{@publish | "GH_TOKEN" => "ghp_example_token_value"}
+
+      {argv, _env} =
+        Worktree.network_invocation("/repo", ["fetch", "origin"], publish, :https_token)
+
+      assert Enum.take(argv, 2) == ["-C", "/repo"]
+      assert "url.https://github.com/.pushInsteadOf=git@github.com:" in argv
+      assert Enum.take(argv, -2) == ["fetch", "origin"]
+    end
+
+    test ":https_token mode rewrites SSH to HTTPS and authenticates through gh with the token" do
+      publish = %{@publish | "SSH_AUTH_SOCK" => nil, "GH_TOKEN" => "ghp_example_token_value"}
+
+      {argv, env} =
+        Worktree.network_invocation("/repo", ["push", "-u", "origin", "b"], publish, :https_token)
+
+      assert argv == [
+               "-C",
+               "/repo",
+               "-c",
+               "url.https://github.com/.pushInsteadOf=git@github.com:",
+               "-c",
+               "credential.helper=",
+               "-c",
+               "credential.https://github.com.helper=!gh auth git-credential",
+               "push",
+               "-u",
+               "origin",
+               "b"
+             ]
+
+      assert Map.new(env) == %{
+               "GH_TOKEN" => "ghp_example_token_value",
+               "GIT_TERMINAL_PROMPT" => "0"
+             }
+    end
+
+    test ":https_token takes GITHUB_TOKEN when GH_TOKEN is unset" do
+      publish = %{@publish | "GITHUB_TOKEN" => "ghp_other_token_value"}
+      {_argv, env} = Worktree.network_invocation("/repo", ["fetch"], publish, :https_token)
+
+      assert {"GH_TOKEN", "ghp_other_token_value"} in env
+    end
+
+    test ":ssh mode with a token set keeps the SSH push and never passes the token" do
+      publish = %{@publish | "GH_TOKEN" => "ghp_example_token_value"}
+      {argv, env} = Worktree.network_invocation("/repo", ["push"], publish, :ssh)
+
+      refute "-c" in argv
+      refute List.keymember?(env, "GH_TOKEN", 0)
+      assert List.keymember?(env, "SSH_AUTH_SOCK", 0)
     end
   end
 end

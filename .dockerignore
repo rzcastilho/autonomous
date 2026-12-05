@@ -13,3 +13,5 @@ MnesiaCore.*
 specs/
 docs/
 .playwright-mcp
+.github/
+scripts/ci/

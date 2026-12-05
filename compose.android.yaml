@@ -1,5 +1,5 @@
 # Opt-in (feature 031 US6, FR-026): Android emulator support.
-# Added by `scripts/autonomous ... --android` (needs an image built with --android).
+# Added by `scripts/autonomous` when the target file declares `image.capabilities.android = true`.
 #
 # - /dev/kvm passthrough for the in-container emulator; the wrapper exports
 #   AUTONOMOUS_KVM_GID from the host device so group_add matches.

@@ -566,4 +566,31 @@ defmodule Autonomous.PipelineTest do
       end
     end
   end
+
+  describe "missing-dependency escalation (063)" do
+    test "implement and converge escalate with the names, under :ok and :error" do
+      for phase <- [:implement, :converge], outcome <- [:ok, :error] do
+        assert Pipeline.next(phase, outcome, %{missing_dependencies: ["libpq-dev", "protoc"]}) ==
+                 {:escalated, {:needs_human, {:missing_dependencies, ["libpq-dev", "protoc"]}}}
+      end
+    end
+
+    test "an empty name list still escalates" do
+      assert Pipeline.next(:implement, :ok, %{missing_dependencies: []}) ==
+               {:escalated, {:needs_human, {:missing_dependencies, []}}}
+    end
+
+    test "the signal is ignored for every other phase" do
+      for phase <- [:specify, :clarify, :plan, :tasks, :analyze] do
+        refute match?(
+                 {:escalated, {:needs_human, {:missing_dependencies, _}}},
+                 Pipeline.next(phase, :ok, %{missing_dependencies: ["x"]})
+               )
+      end
+    end
+
+    test "the clarify :needs_human gate is unchanged" do
+      assert Pipeline.next(:clarify, :ok, %{needs_human?: true}) == {:escalated, :needs_human}
+    end
+  end
 end

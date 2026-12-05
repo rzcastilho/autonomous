@@ -24,6 +24,7 @@ defmodule Autonomous.ChunkRunner do
     Chunking,
     Config,
     Cost,
+    HarnessRoute,
     PhaseResult,
     PhaseSession,
     PhaseStep,
@@ -89,7 +90,9 @@ defmodule Autonomous.ChunkRunner do
       |> Map.put(:start_ref, base_ref(ctx))
       |> Map.put(:baseline_sessions_used, sessions_used)
       |> Map.put(:cost_at_start, agent.state.cost_total || 0.0)
+      |> Map.put(:history_at_start, length(agent.state.history || []))
       |> Map.put(:checkpoint_record, record)
+      |> Map.put(:run_context, Map.get(agent.state, :run_context))
 
     loop(ctx, state, %{}, agent)
   end
@@ -187,6 +190,9 @@ defmodule Autonomous.ChunkRunner do
 
       {:failed, reason, _state1} ->
         fail(ctx, agent, reason)
+
+      {:escalated, reason, _state1} ->
+        escalate(ctx, agent, reason)
     end
   end
 
@@ -252,6 +258,7 @@ defmodule Autonomous.ChunkRunner do
         |> maybe_put_drift(drift)
         |> maybe_put_backgrounded(agent1.state.last_signals[:backgrounded])
         |> maybe_put_session_died(agent1.state.last_signals[:session_died])
+        |> maybe_put_missing_dependencies(agent1.state.last_signals[:missing_dependencies])
 
       stop_meta =
         Map.merge(meta, %{
@@ -285,7 +292,7 @@ defmodule Autonomous.ChunkRunner do
       sessions_used: state1.sessions_used,
       ceiling: state1.ceiling,
       remaining: remaining,
-      model: Config.model_for(:implement)
+      model: HarnessRoute.model_for(:implement, Map.get(ctx, :run_context))
     }
   end
 
@@ -318,6 +325,11 @@ defmodule Autonomous.ChunkRunner do
 
   defp maybe_put_session_died(signals, nil), do: signals
   defp maybe_put_session_died(signals, died), do: Map.put(signals, :session_died, died)
+
+  defp maybe_put_missing_dependencies(signals, names) when is_list(names),
+    do: Map.put(signals, :missing_dependencies, names)
+
+  defp maybe_put_missing_dependencies(signals, _none), do: signals
 
   defp maybe_put_drift(signals, nil), do: signals
   defp maybe_put_drift(signals, drift), do: Map.put(signals, :branch_drift, drift)
@@ -362,7 +374,8 @@ defmodule Autonomous.ChunkRunner do
           ended_at: ended_at,
           duration_ms: DateTime.diff(ended_at, started_at, :millisecond),
           outcome: outcome,
-          model: Config.model_for(:implement),
+          model: HarnessRoute.model_for(:implement, Map.get(ctx, :run_context)),
+          harness: HarnessRoute.resolve(:implement, Map.get(ctx, :run_context)),
           cost_usd: cost_amount,
           cost_kind: cost_kind,
           session_id: agent.state.session_id,
@@ -457,7 +470,7 @@ defmodule Autonomous.ChunkRunner do
       RunFeaturePhase.missing_implement_artifact(ctx.worktree, since: ctx[:start_ref])
 
     signals = if artifact, do: %{missing_artifact: artifact}, else: %{}
-    result = rollup(:ok, signals, nil, step_cost(ctx, agent))
+    result = rollup(:ok, signals, nil, step_cost(ctx, agent), step_kind(ctx, agent))
 
     patch(agent,
       last_outcome: :ok,
@@ -473,7 +486,7 @@ defmodule Autonomous.ChunkRunner do
   # to the specific SC-002 reason (or the drain halt) instead of the
   # generic `{:implement, :error}` `Pipeline.next/3` would otherwise produce.
   defp halt(ctx, agent, reason) do
-    result = rollup(:halted, %{}, reason, step_cost(ctx, agent))
+    result = rollup(:halted, %{}, reason, step_cost(ctx, agent), step_kind(ctx, agent))
 
     patch(agent,
       last_outcome: :error,
@@ -483,12 +496,24 @@ defmodule Autonomous.ChunkRunner do
   end
 
   defp fail(ctx, agent, reason) do
-    result = rollup(:error, %{}, reason, step_cost(ctx, agent))
+    result = rollup(:error, %{}, reason, step_cost(ctx, agent), step_kind(ctx, agent))
 
     patch(agent,
       last_outcome: :error,
       last_result: result,
       terminal_reason: {:failed, reason}
+    )
+  end
+
+  # 063: a session named a missing dependency. Same shape as `fail/3`, but the
+  # feature ends `:escalated`, not `:failed`.
+  defp escalate(ctx, agent, reason) do
+    result = rollup(:error, %{}, reason, step_cost(ctx, agent), step_kind(ctx, agent))
+
+    patch(agent,
+      last_outcome: :error,
+      last_result: result,
+      terminal_reason: {:escalated, reason}
     )
   end
 
@@ -499,16 +524,36 @@ defmodule Autonomous.ChunkRunner do
   # via `Store.Writer.record_phase_attempt/2`. It carries the step's **actual**
   # summed cost (every chunk's `Cost.for_phase/2` amount, as accumulated on
   # the agent's `cost_total`), so `Cost.for_phase(:implement, rollup)` records
-  # it as `:actual` instead of falling back to the flat per-phase estimate —
-  # an implement that ran 7 sessions used to be booked at the price of one.
+  # it instead of the flat per-phase estimate — an implement that ran 7 sessions used to
+  # be booked at the price of one. Its kind is the weakest of the chunks' (065: `:estimate`
+  # < `:tokens` < `:actual`), so a roll-up with an estimated chunk never reads as reported.
   # Each chunk's own row is `record_chunk_attempt/6`, without a cost entry.
-  defp rollup(status, signals, reason, cost_usd) do
+  defp rollup(status, signals, reason, cost_usd, cost_kind) do
     %PhaseResult{
       status: status,
       final_text: rollup_text(status, signals, reason),
       error: reason,
-      cost_usd: cost_usd
+      cost_usd: cost_usd,
+      cost_kind: cost_kind
     }
+  end
+
+  defp step_kind(ctx, agent),
+    do: weakest_step_kind(agent.state.history || [], Map.get(ctx, :history_at_start, 0))
+
+  @doc false
+  # The weakest cost kind among the history entries this step added — the first
+  # `length(history) - history_at_start` (history is newest-first); `nil` when none carries one.
+  @spec weakest_step_kind([map()], non_neg_integer()) :: Cost.kind() | nil
+  def weakest_step_kind(history, history_at_start) do
+    added = length(history) - history_at_start
+
+    case history
+         |> Enum.take(max(added, 0))
+         |> Enum.filter(&Map.has_key?(&1, :cost_kind)) do
+      [] -> nil
+      entries -> entries |> Enum.map(& &1.cost_kind) |> Cost.weakest()
+    end
   end
 
   # `nil` (not `0.0`) when nothing was spent, so `Cost.for_phase/2` keeps its

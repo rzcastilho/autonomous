@@ -1,5 +1,5 @@
 # Opt-in (feature 031 US5, FR-025): serve the virtual display through noVNC.
-# Added by `scripts/autonomous ... --viewer` (needs an image built with --desktop).
+# Added by `scripts/autonomous ... --viewer` (needs `image.capabilities.desktop = true`).
 # Published on loopback only; empty AUTONOMOUS_VIEWER_PORT = Docker picks a free port.
 # Open http://127.0.0.1:<port>/vnc.html (`scripts/autonomous viewer` prints it).
 

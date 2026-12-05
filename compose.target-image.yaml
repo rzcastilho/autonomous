@@ -1,0 +1,27 @@
+# Feature 053: run the target image built from .autonomous.toml (scripts/target_image.py).
+# The wrapper exports AUTONOMOUS_TARGET_IMAGE; Compose never pulls or builds. Feature 054:
+# AUTONOMOUS_DECLARED_ENV (null value = name-only passthrough, never interpolated); feature 059:
+# AUTONOMOUS_RUN_DEFAULTS, passed the same way. Added right after
+# compose.published.yaml, so it overrides that file's `image:`; no later overlay sets `image:`.
+services:
+  dev:
+    image: "${AUTONOMOUS_TARGET_IMAGE}"
+    pull_policy: never
+    environment:
+      AUTONOMOUS_IMAGE: "${AUTONOMOUS_TARGET_IMAGE}"
+      AUTONOMOUS_DECLARED_ENV:
+      AUTONOMOUS_RUN_DEFAULTS:
+  console:
+    image: "${AUTONOMOUS_TARGET_IMAGE}"
+    pull_policy: never
+    environment:
+      AUTONOMOUS_IMAGE: "${AUTONOMOUS_TARGET_IMAGE}"
+      AUTONOMOUS_DECLARED_ENV:
+      AUTONOMOUS_RUN_DEFAULTS:
+  release:
+    image: "${AUTONOMOUS_TARGET_IMAGE}"
+    pull_policy: never
+    environment:
+      AUTONOMOUS_IMAGE: "${AUTONOMOUS_TARGET_IMAGE}"
+      AUTONOMOUS_DECLARED_ENV:
+      AUTONOMOUS_RUN_DEFAULTS:

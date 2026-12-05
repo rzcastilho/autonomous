@@ -1,141 +1,86 @@
 defmodule Autonomous.AnalyzeRunnerTest do
-  # async: false — swaps the global :jido_claude sdk_module + scenario env;
-  # StoreCase (018) clears every store table before each test.
+  # async: false — the fake ACP agent is installed through the global :jido_harness provider
+  # config; StoreCase (018) clears every store table before each test.
   use Autonomous.StoreCase, async: false
 
   alias Jido.{AgentServer, Signal}
-  alias Autonomous.{AnalyzeRunner, Feature, FeatureAgent, Ledger}
+  alias Autonomous.{AnalyzeRunner, FakeAcp, Feature, FeatureAgent, Ledger}
   alias Autonomous.Remediation.Settings
 
-  # Scripted fake agent: analyze runs replay a fixture's passes in order, one
-  # per call; the corrective step succeeds or fails per scenario. Each
-  # dispatched action runs in its own process (not the test process), so the
-  # call log lives in a shared `Agent` named through app env — the same channel
-  # `chunk_runner_test.exs` uses.
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
+  # Checked *before* the analyze branch and matched on a phrase unique to the pack:
+  # `priv/prompts/analyze_remediation.md` deliberately mentions `/speckit-analyze` (telling the
+  # step not to re-run it), so a naive analyze-first match would classify a corrective step as
+  # an analyze run.
+  @remediation_marker "analyze auto-remediation loop"
 
-    # Checked *before* the analyze branch and matched on a phrase unique to the
-    # pack: `priv/prompts/analyze_remediation.md` deliberately mentions
-    # `/speckit-analyze` (telling the step not to re-run it), so a naive
-    # analyze-first match would classify a corrective step as an analyze run.
-    @remediation_marker "analyze auto-remediation loop"
-
-    def query(prompt, _options) do
-      cond do
-        String.contains?(prompt, @remediation_marker) ->
-          record(:remediation, prompt)
-          if remediation_fails?(), do: error_messages(), else: success_messages("Fixed.")
-
-        String.contains?(prompt, "/speckit-analyze") ->
-          record(:analyze, prompt)
-          success_messages(next_pass())
-
-        true ->
-          success_messages("Phase completed.")
-      end
-    end
-
-    # The next unconsumed pass of the configured fixture; the last pass repeats
-    # if the loop asks for more than the fixture scripts.
-    defp next_pass do
-      passes = passes()
-      index = Agent.get_and_update(state_agent(), fn s -> {s.pass, %{s | pass: s.pass + 1}} end)
-      pass = Enum.at(passes, index, List.last(passes))
-
-      if is_binary(pass), do: pass, else: Jason.encode!(pass)
-    end
-
-    defp passes do
-      Application.fetch_env!(:autonomous, :analyze_runner_test_passes)
-    end
-
-    defp remediation_fails? do
-      Application.get_env(:autonomous, :analyze_runner_test_remediation, :ok) == :error
-    end
-
-    defp record(kind, prompt) do
-      Agent.update(state_agent(), fn s -> %{s | calls: s.calls ++ [{kind, prompt}]} end)
-    end
-
-    defp state_agent do
-      Application.fetch_env!(:autonomous, :analyze_runner_test_state)
-    end
-
-    defp success_messages(text) do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.10},
-          raw: %{}
-        }
-      ]
-    end
-
-    # A deterministic (non-transient) failure, so `PhaseStep`'s retry ladder
-    # does not mask it as a retryable server drop.
-    defp error_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :error,
-          data: %{
-            session_id: "s",
-            result: "Refused: the finding needs a product decision.",
-            is_error: true,
-            total_cost_usd: 0.10
-          },
-          raw: %{}
-        }
-      ]
-    end
-  end
+  # The loop launches sessions strictly alternately: analyze pass 1, corrective step 1,
+  # analyze pass 2, ... — so the scenario is the launch-ordered `sessions` list. It is long
+  # enough for the largest attempt limit used here (4); the last analyze pass repeats if the
+  # loop asks for more than the fixture scripts.
+  @max_attempts 4
 
   setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
-
-    {:ok, agent} = Agent.start_link(fn -> %{pass: 0, calls: []} end)
-    Application.put_env(:autonomous, :analyze_runner_test_state, agent)
-
-    on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-
-      Application.delete_env(:autonomous, :analyze_runner_test_state)
-      Application.delete_env(:autonomous, :analyze_runner_test_passes)
-      Application.delete_env(:autonomous, :analyze_runner_test_remediation)
-    end)
-
-    %{agent: agent}
+    on_exit(&FakeAcp.reset/0)
+    :ok
   end
 
   # ---- harness --------------------------------------------------------------
 
-  defp script(fixture) do
+  defp script(fixture, remediation \\ :ok) do
     passes =
       ["test", "fixtures", "analyze", "#{fixture}.json"]
       |> Path.join()
       |> File.read!()
       |> Jason.decode!()
 
-    Application.put_env(:autonomous, :analyze_runner_test_passes, passes)
+    sessions =
+      Enum.flat_map(0..@max_attempts, fn n ->
+        pass = Enum.at(passes, n, List.last(passes))
+        text = if is_binary(pass), do: pass, else: Jason.encode!(pass)
+        analyze = %{steps: [%{text: text}, %{usage: %{cost: 0.10}}]}
+        if n == @max_attempts, do: [analyze], else: [analyze, remediation_session(remediation)]
+      end)
+
+    FakeAcp.configure(%{sessions: sessions})
   end
 
-  defp remediation_fails!,
-    do: Application.put_env(:autonomous, :analyze_runner_test_remediation, :error)
+  defp remediation_session(:ok), do: %{steps: [%{text: "Fixed."}, %{usage: %{cost: 0.10}}]}
 
-  defp calls(agent), do: Agent.get(agent, & &1.calls)
-  defp calls(agent, kind), do: agent |> calls() |> Enum.filter(&(elem(&1, 0) == kind))
+  # A deterministic (non-transient) failure, so `PhaseStep`'s retry ladder does not mask it as
+  # a retryable server drop.
+  defp remediation_session(:error),
+    do: %{steps: [], prompt_error: "Refused: the finding needs a product decision."}
+
+  # 063: the corrective session cannot proceed in the fixed environment and says so in this
+  # feature's spec.md.
+  defp remediation_session(:missing_dependency) do
+    %{
+      steps: [
+        %{
+          write_file: %{
+            path: "specs/017-auto-remediation/spec.md",
+            content: "## NEEDS HUMAN\n\n- `protoc` — codegen\n"
+          }
+        },
+        %{text: "Fixed."},
+        %{usage: %{cost: 0.10}}
+      ]
+    }
+  end
+
+  defp calls(:remediation),
+    do: Enum.filter(FakeAcp.prompts(), &String.contains?(&1, @remediation_marker))
+
+  defp calls(:analyze) do
+    Enum.filter(FakeAcp.prompts(), fn p ->
+      String.contains?(p, "/speckit-analyze") and not String.contains?(p, @remediation_marker)
+    end)
+  end
 
   defp feature,
     do: %Feature{id: "017", number: 17, slug: "auto-remediation", path: "docs/breakdown/017.md"}
 
-  defp start_agent!(ledger \\ nil) do
+  defp start_agent!(ledger \\ nil, worktree \\ nil) do
     {:ok, pid} =
       AgentServer.start_link(
         agent: FeatureAgent,
@@ -148,7 +93,7 @@ defmodule Autonomous.AnalyzeRunnerTest do
         pid,
         Signal.new!(
           "feature.init",
-          %{feature: feature(), phase: :analyze, ledger: ledger},
+          %{feature: feature(), phase: :analyze, ledger: ledger, worktree: worktree},
           source: "/test"
         ),
         5_000
@@ -224,7 +169,7 @@ defmodule Autonomous.AnalyzeRunnerTest do
 
   # ---- US1: self-heal without waking a human --------------------------------
 
-  test "converges: remediates the first pass and advances on a clean second", %{agent: agent} do
+  test "converges: remediates the first pass and advances on a clean second" do
     script("high-then-clean")
     pid = start_agent!()
     dir = tmp_dir()
@@ -242,8 +187,8 @@ defmodule Autonomous.AnalyzeRunnerTest do
              enabled: true
            }
 
-    assert length(calls(agent, :analyze)) == 2
-    assert length(calls(agent, :remediation)) == 1
+    assert length(calls(:analyze)) == 2
+    assert length(calls(:remediation)) == 1
   end
 
   test "records every attempt via the store, without consuming a pipeline step number" do
@@ -296,20 +241,18 @@ defmodule Autonomous.AnalyzeRunnerTest do
     assert attempt.attempt_limit == 2
   end
 
-  test "the corrective instruction is scoped to at-or-above-threshold findings", %{agent: agent} do
+  test "the corrective instruction is scoped to at-or-above-threshold findings" do
     script("high-then-clean")
     pid = start_agent!()
 
     run(pid: pid)
 
-    [{:remediation, prompt}] = calls(agent, :remediation)
+    [prompt] = calls(:remediation)
     assert prompt =~ "tasks.md has no task for FR-004"
     refute prompt =~ "plan.md wording nit"
   end
 
-  test "disabled: one analyze run, no second harness call, no extra record (FR-016/SC-004)", %{
-    agent: agent
-  } do
+  test "disabled: one analyze run, no second harness call, no extra record (FR-016/SC-004)" do
     script("high-then-clean")
     pid = start_agent!()
     run_key = open_store_run()
@@ -318,14 +261,12 @@ defmodule Autonomous.AnalyzeRunnerTest do
 
     assert result.state.last_signals == %{critical?: false, high?: true}
     assert result.state.analyze_remediation == nil
-    assert length(calls(agent, :analyze)) == 1
-    assert calls(agent, :remediation) == []
+    assert length(calls(:analyze)) == 1
+    assert calls(:remediation) == []
     assert store_feature(run_key).remediation_attempts == []
   end
 
-  test "below-threshold findings make no harness call beyond the first analyze run", %{
-    agent: agent
-  } do
+  test "below-threshold findings make no harness call beyond the first analyze run" do
     script("medium-only")
     pid = start_agent!()
     run_key = open_store_run()
@@ -334,24 +275,22 @@ defmodule Autonomous.AnalyzeRunnerTest do
 
     assert result.state.last_outcome == :ok
     assert result.state.analyze_remediation == nil
-    assert length(calls(agent, :analyze)) == 1
-    assert calls(agent, :remediation) == []
+    assert length(calls(:analyze)) == 1
+    assert calls(:remediation) == []
     assert store_feature(run_key).remediation_attempts == []
   end
 
-  test "an unrecognized severity matches no threshold, so no attempt runs (research R3)", %{
-    agent: agent
-  } do
+  test "an unrecognized severity matches no threshold, so no attempt runs (research R3)" do
     script("unknown-severity")
     pid = start_agent!()
 
     result = run(pid: pid)
 
     assert result.state.last_outcome == :ok
-    assert calls(agent, :remediation) == []
+    assert calls(:remediation) == []
   end
 
-  test "a malformed analyze report is a phase failure, never a loop entry", %{agent: agent} do
+  test "a malformed analyze report is a phase failure, never a loop entry" do
     script("malformed")
     pid = start_agent!()
 
@@ -360,20 +299,20 @@ defmodule Autonomous.AnalyzeRunnerTest do
     assert result.state.last_outcome == :error
     assert result.state.terminal_reason == nil
     assert result.state.analyze_remediation == nil
-    assert calls(agent, :remediation) == []
+    assert calls(:remediation) == []
   end
 
   # ---- US2: give up safely, with a full history -----------------------------
 
-  test "spends exactly `attempt_limit` attempts, never one more (SC-003)", %{agent: agent} do
+  test "spends exactly `attempt_limit` attempts, never one more (SC-003)" do
     script("persistent-high")
     pid = start_agent!()
     run_key = open_store_run()
 
     result = run(pid: pid, run_key: run_key, settings: settings(attempt_limit: 2))
 
-    assert length(calls(agent, :remediation)) == 2
-    assert length(calls(agent, :analyze)) == 3
+    assert length(calls(:remediation)) == 2
+    assert length(calls(:analyze)) == 3
 
     assert Enum.map(store_feature(run_key).remediation_attempts, & &1.ordinal) == [1, 2]
 
@@ -387,14 +326,33 @@ defmodule Autonomous.AnalyzeRunnerTest do
            }
   end
 
-  test "the same bound holds at a different attempt limit", %{agent: agent} do
+  test "a remediation session that names a missing dependency escalates and analyze is not re-run (063)" do
+    script("persistent-high", :missing_dependency)
+    dir = tmp_dir()
+    File.mkdir_p!(dir)
+    worktree = %{path: dir}
+    pid = start_agent!(nil, worktree)
+
+    result = run(pid: pid, worktree: worktree, settings: settings(attempt_limit: 4))
+
+    assert result.state.terminal_reason ==
+             {:escalated, {:needs_human, {:missing_dependencies, ["protoc"]}}}
+
+    assert result.state.last_outcome == :error
+    assert result.state.last_signals == %{}
+    assert result.state.analyze_attempt_recorded? == true
+    assert length(calls(:remediation)) == 1
+    assert length(calls(:analyze)) == 1
+  end
+
+  test "the same bound holds at a different attempt limit" do
     script("persistent-high")
     pid = start_agent!()
 
     run(pid: pid, settings: settings(attempt_limit: 4))
 
-    assert length(calls(agent, :remediation)) == 4
-    assert length(calls(agent, :analyze)) == 5
+    assert length(calls(:remediation)) == 4
+    assert length(calls(:analyze)) == 5
   end
 
   test "exhaustion still hands the gate the final run's own signals" do
@@ -409,11 +367,8 @@ defmodule Autonomous.AnalyzeRunnerTest do
     assert result.state.terminal_reason == nil
   end
 
-  test "a failed remediation step stops immediately without consuming the rest (FR-008)", %{
-    agent: agent
-  } do
-    script("persistent-high")
-    remediation_fails!()
+  test "a failed remediation step stops immediately without consuming the rest (FR-008)" do
+    script("persistent-high", :error)
     pid = start_agent!()
     run_key = open_store_run()
 
@@ -424,8 +379,8 @@ defmodule Autonomous.AnalyzeRunnerTest do
     assert result.state.last_signals == %{}
 
     # one attempt burned, three left unspent
-    assert length(calls(agent, :remediation)) == 1
-    assert length(calls(agent, :analyze)) == 1
+    assert length(calls(:remediation)) == 1
+    assert length(calls(:analyze)) == 1
     assert Enum.map(store_feature(run_key).remediation_attempts, & &1.ordinal) == [1]
 
     assert result.state.analyze_remediation.attempts_used == 1
@@ -445,7 +400,7 @@ defmodule Autonomous.AnalyzeRunnerTest do
     assert remediation.outcome == :error
   end
 
-  test "039: large spend never halts the loop — every attempt runs", %{agent: agent} do
+  test "039: large spend never halts the loop — every attempt runs" do
     script("persistent-high")
 
     {:ok, ledger} = Ledger.start_link(name: nil)
@@ -456,8 +411,8 @@ defmodule Autonomous.AnalyzeRunnerTest do
 
     refute match?({:halted, _}, result.state.terminal_reason)
     assert result.state.last_signals[:exhausted?] == true
-    assert length(calls(agent, :remediation)) == 2
-    assert length(calls(agent, :analyze)) == 3
+    assert length(calls(:remediation)) == 2
+    assert length(calls(:analyze)) == 3
   end
 
   # ---- feature 021: exhaustion signal + residual findings -------------------
@@ -499,7 +454,7 @@ defmodule Autonomous.AnalyzeRunnerTest do
     refute Map.has_key?(result.state.last_signals, :analyze_residual_findings)
   end
 
-  test "worsening findings are decided by the FINAL run only (High -> Critical)", %{agent: agent} do
+  test "worsening findings are decided by the FINAL run only (High -> Critical)" do
     script("worsening")
     pid = start_agent!()
 
@@ -508,8 +463,8 @@ defmodule Autonomous.AnalyzeRunnerTest do
     # the gate sees pass 3's Critical, not pass 1's High
     assert result.state.last_signals[:critical?] == true
     assert result.state.last_signals[:high?] == false
-    assert length(calls(agent, :analyze)) == 3
-    assert length(calls(agent, :remediation)) == 2
+    assert length(calls(:analyze)) == 3
+    assert length(calls(:remediation)) == 2
   end
 
   test "every attempt is Ledger-accounted, with no exemption (FR-009)" do

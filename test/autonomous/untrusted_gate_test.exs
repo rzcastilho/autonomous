@@ -2,68 +2,27 @@ defmodule Autonomous.UntrustedGateTest do
   # 039: the untrusted-workspace gate was strict-only; with one containment
   # behaviour every site only warns — the observation is recorded on the
   # result, never signalled, never fails the phase.
-  # async: false — toggles the global :jido_claude sdk_module.
+  # async: false — the fake ACP agent is installed through the global :jido_harness provider config.
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
 
   alias Autonomous.Actions.{RunAutoRemediation, RunFeaturePhase, RunRemediation}
-  alias Autonomous.{Feature, Pipeline}
+  alias Autonomous.{FakeAcp, Feature, Pipeline}
 
   @untrusted ~s(Ignoring 6 permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Set projects["/x/repo"].hasTrustDialogAccepted: true in /home/u/.claude.json.)
 
-  # Reports an untrusted-workspace line through the request's stderr callback
-  # (exactly what the CLI does), then succeeds.
-  defmodule UntrustedSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(_prompt, opts), do: result(opts, ["noise", Process.get(:line)])
-
-    def result(opts, lines) do
-      for l <- lines, is_binary(l), do: opts.stderr.(l)
-      success()
-    end
-
-    defp success do
-      [
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "s",
-            result: "ok",
-            num_turns: 1,
-            duration_ms: 1,
-            is_error: false,
-            total_cost_usd: 0.0,
-            usage: %{input_tokens: 0, output_tokens: 0},
-            model: "m"
-          },
-          raw: %{}
-        }
-      ]
-    end
-  end
-
-  defmodule QuietSDK do
-    def query(_prompt, opts), do: Autonomous.UntrustedGateTest.UntrustedSDK.result(opts, [])
-  end
-
-  # The proxy is the configured `:sdk_module`; fake SDKs slot in behind it.
+  # The fake agent writes an untrusted-workspace line to its stderr (exactly what the CLI
+  # does), then succeeds; the harness turns it into a `:stderr` event for the trust collector.
   setup do
-    original = Application.get_env(:autonomous, :sdk_proxy_inner)
-
-    on_exit(fn ->
-      if original,
-        do: Application.put_env(:autonomous, :sdk_proxy_inner, original),
-        else: Application.delete_env(:autonomous, :sdk_proxy_inner)
-    end)
+    on_exit(&FakeAcp.reset/0)
+    :ok
   end
 
-  defp use_sdk(mod, line \\ nil) do
-    Application.put_env(:autonomous, :sdk_proxy_inner, mod)
-    if line, do: Process.put(:line, line)
-  end
+  defp use_sdk(:untrusted, line),
+    do: FakeAcp.configure(%{sessions: [%{stderr: ["noise", line], steps: [%{text: "ok"}]}]})
+
+  defp use_sdk(:quiet), do: FakeAcp.configure(%{sessions: [%{steps: [%{text: "ok"}]}]})
 
   defp ctx do
     %{
@@ -96,7 +55,7 @@ defmodule Autonomous.UntrustedGateTest do
     describe "#{site}" do
       test "an observation only warns: outcome ok, no signal, recorded on the result" do
         {_, run, params} = Enum.at(@sites, unquote(idx))
-        use_sdk(UntrustedSDK, @untrusted)
+        use_sdk(:untrusted, @untrusted)
         parent = self()
 
         log = capture_log(fn -> send(parent, {:r, run.(params, ctx())}) end)
@@ -116,7 +75,7 @@ defmodule Autonomous.UntrustedGateTest do
 
       test "no observation: no signal, nothing recorded" do
         {_, run, params} = Enum.at(@sites, unquote(idx))
-        use_sdk(QuietSDK)
+        use_sdk(:quiet)
 
         {:ok, u} = quiet(fn -> run.(params, ctx()) end)
         assert u.last_outcome == :ok

@@ -1,0 +1,7 @@
+{
+  "note": "Tag of target_image.py 053/054 (before 055) for this input; SC-004 requires it to stay equal with no capabilities or an all-false table.",
+  "segment": "t-1a2b",
+  "base_id": "sha256:basebase",
+  "target_file": "version = 1\n\n[image]\napt = [\"libpq-dev\", \"pkg-config\"]\nsetup = [\"corepack enable\"]\n",
+  "tag": "autonomous-target-t-1a2b:e2da79e01c5703fc"
+}

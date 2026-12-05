@@ -1,157 +1,150 @@
-# Harness contract — observed (Phase 0)
+# Harness contract — observed (feature 065)
 
-**Date:** 2026-07-11 · **Method:** deps resolved + iex spikes against the real
-adapters (no paid Claude call yet — that is Phase 2). All structs below are
-*observed*, not guessed.
+The contract between this orchestrator and the data plane: `jido_harness` v3 talking ACP to
+`claude-agent-acp`, which drives the `claude` CLI. Everything below was **observed** by
+`test/integration/harness_contract_test.exs` (opt-in, real CLI; raw evidence in
+`tmp/harness-contract-observation.json`), not read from documentation. Re-run the test on every
+bump of the harness pin, the adapter or the CLI, and re-write the affected answer here.
 
-## Resolved dependency pins
+## Versions observed
 
-| Dep | Source | Pin |
-|---|---|---|
-| `jido` | Hex | `~> 2.2` → resolved **2.3.2** |
-| `jido_harness` | GitHub `agentjido/jido_harness` | `ae3751d7d0464a3097cb119ffbac98ccbedf607c` (HEAD 2026-07-11) |
-| `jido_claude` | GitHub `agentjido/jido_claude` | `51f8b6e30cbf3839533d307399e12a136baf734f` (HEAD 2026-07-11) |
+| Component | Version |
+|---|---|
+| `jido_harness` | GitHub `main` @ `f810a4ca58e4aa8e783c309fc6a2721c6112f60d` (reports `3.0.0-rc.1`) |
+| `claude-agent-acp` (npm `@agentclientprotocol/claude-agent-acp`) | 0.70.0 (the version the harness Claude profile pins; guard: `acp_adapter_pin_test`) |
+| `claude` CLI | 2.1.332 (host run); 2.1.286 in the container run (the image pins `CLAUDE_CODE_VERSION`). Both runs gave the same Q1–Q5 answers |
+| Elixir / OTP | 1.20.2 / 28.5.0.6 |
 
-`jido_harness` and `jido_claude` are **not on Hex** (404) as of this date —
-GitHub deps with pinned SHAs, `override: true` on the harness. Re-check Hex
-monthly (plan §2). `mix deps.get` + `mix compile` both succeed; the only
-warnings come from a transitive dep (`jido_shell`), not our code.
+**Caveat on this first observation.** It ran on the operator host, not in the container (task
+T013): the host `~/.claude` settings and hooks were in effect (a Bash command was rewritten to
+`rtk ls`). Re-run it in the container (`quickstart.md` section 1) and amend any answer that
+changes; none of the five answers below depends on a host setting except where noted.
 
-> Note: `mix deps.get` reported "packages with security advisories" in the
-> transitive tree. Not triaged in Phase 0 — revisit before any production use.
+## Dependency resolution
 
-## CONFIRM #1 — provider registration — **RESOLVED (overturns the plan)**
+- `jido_claude`, `claude_agent_sdk`, `external_runtime_transport` and hex `erlexec` are gone. The
+  fork does not compile against v3 (`Jido.Harness.Capabilities` has no `:cancellation?`).
+- Every hex `jido`/`jido_signal` 2.x caps `zoi` at 0.18; the harness needs `~> 0.19`. Resolved
+  with `{:zoi, "~> 0.19.0", override: true}` (locks 0.19.0) and `override: true` on `jido`.
+- New transitive hex deps: `arbor_acp`, `arbor_rpc`. The harness builds a native process helper
+  at `mix compile` (C++17, needs `g++`, `make`, `erl_interface` headers).
+- `mix deps.get` on a host with a private CA needs `HEX_CACERTS_PATH` set to the CA bundle.
 
-The plan assumed auto-discovery ("likely unnecessary"). **False for this
-version.** `Jido.Harness.providers/0` returns `[]` until providers are
-configured explicitly; `capabilities(:claude)` errors with
-`ProviderNotFoundError: "explicit config required in :jido_harness, :providers"`.
+## Driving a session
 
-Required config (now in `config/config.exs`):
+Only the Session API lets the orchestrator answer permission requests (a finite `Run` denies
+them; research R2). The sequence observed working:
 
-```elixir
-config :jido_harness,
-  providers: %{claude: Jido.Claude.Adapter},
-  default_provider: :claude
-```
+1. `Jido.Harness.Session.start(:claude, request, owner: pid)` → `{:ok, session_id}`.
+2. `Session.send_message(session_id, prompt)` → `{:ok, turn_id}`.
+3. `{:ok, stream} = Session.stream(session_id)`; enumerate `%Jido.Harness.Event{}` (the stream
+   ends only when the **session** is terminal, so stop on `:turn_completed`/`:turn_failed`).
+4. Answer each `:approval_requested` with
+   `Session.respond_approval(session_id, event.request_id, %{decision: :approve | :deny, scope: :once})`.
+5. `Session.close(session_id)`.
 
-Adapter module = **`Jido.Claude.Adapter`** (CONFIRM #1's guessed name was
-correct). It must satisfy the harness adapter conformance callbacks
-(`id/0`, `capabilities/0`, `run/2`, `runtime_contract/0`) — it does. After
-config, `providers/0` → `%{claude: Jido.Claude.Adapter}` and
-`default_provider/0` → `:claude`.
+**Finding: pass the answer as a plain map or `:approve`/`:deny`.** A built
+`%Jido.Harness.ApprovalResponse{}` crashes the session worker
+(`ApprovalResponse.new/1` calls `Map.new/1` on the struct; `Protocol.UndefinedError`).
 
-## CONFIRM #2 — RunRequest fields + permission pass-through — **RESOLVED**
+Request fields used: `cwd`, `model`, `env`, `env_mode: :overlay`, `approval_timeout_ms`.
+Accepted by the Claude profile beyond those: `provider_session_id`, `mcp_config`, `attachments`
+(not used; sessions are always fresh).
 
-`%Jido.Harness.RunRequest{}` struct fields (observed):
+## Event types seen
 
-```
-prompt, cwd, session_id, model, max_turns, timeout_ms, system_prompt,
-allowed_tools, disallowed_tools, permission_mode, add_dirs, attachments,
-mcp_config, metadata
-```
+`session_started`, `session_ready` (payload `executable`, `maturity`, `protocol`, `source`; no
+session id or model), `input_accepted`, `turn_started`, `output_text_delta` (`"text"`),
+`tool_call`, `tool_result` (several per call), `usage` (several per turn), `approval_requested`,
+`approval_resolved`, `provider_event` (5 per session), `turn_completed`, `session_idle`.
 
-**There is no `provider_options` field.** Claude-native permission controls are
-**first-class RunRequest fields**: `permission_mode`, `allowed_tools`,
-`disallowed_tools`, `add_dirs`. This is *better* than the plan feared —
-`RunPhase` can set per-phase permissions (analyze = read-only tool set,
-implement = scoped write set) directly on the RunRequest. The committed
-`.claude/settings.json` (Phase 5) remains the belt-and-suspenders layer.
+## Answers to the five questions
 
-Entry points: `run/2`, `run/3`, `run_request/1..3`, `cancel/2`,
-`capabilities/1`, `default_provider/0`. `RunRequest.new/1` / `new!/1` build it.
+### Q1 — Can a session run unattended, and are the four headless tools excluded? — **workable, with a limit**
 
-## CONFIRM #3 — event shapes + streaming — **RESOLVED**
+- **Permission requests are raised** for file writes and shell commands (`Write hello.txt` with
+  `kind: "edit"`, `ls` with `kind: "execute"`). Approving each with `scope: :once` lets the turn
+  complete with the files written. Zero denied requests.
+- The `approval_requested` payload is `%{"tool_call" => tc, "options" => [...]}`. **`tc` carries
+  no `_meta`**, so no tool name: only `title` (`"Write hello.txt"`) and `kind` (`edit`,
+  `execute`). The permission decision therefore uses `kind`/`title`, not the tool name the tool
+  events carry.
+- **A subagent spawn raised no permission request at all**: the `Agent` call ran and returned.
+  So the orchestrator **cannot deny `Agent`, `Task`, `ScheduleWakeup`, `Monitor` through the
+  permission responder**; the exclusion relies on the prompt rule alone (spec clarification 1).
+  The fixed-environment/headless prompt block stays the only control. Re-observe in the
+  container, where no host settings can pre-approve it.
 
-`run(:claude, prompt, opts)` returns `{:ok, Enumerable.t(Jido.Harness.Event.t())}`
-— a lazy **Stream** (`Stream.map(&ensure_event!/1)`). **Streaming, not
-buffered.** `RunPhase.reduce/1` folds this enumerable uniformly (works for both
-stream and buffered adapters).
+### Q2 — Is a project skill invoked from the session? — **yes**
 
-`Jido.Harness.Event` is a Zoi-schema struct keyed by a `type` atom. Normalized
-harness events: `Jido.Harness.Event`, `Jido.Harness.Event.Usage`.
+A fixture skill under `.claude/skills/obs-marker/SKILL.md` was run by the prompt `/obs-marker`
+(the marker file was written; one `Write` permission request was raised for it).
 
-Provider-extended Claude signals (captured, not required by `reduce/1`):
-`Jido.Claude.Signals.{SessionStarted, SessionSuccess, SessionError, TurnText,
-TurnToolUse, TurnToolResult}` — session id rides in these.
+### Q3 — Usage, cost and model ids — **cost is reported; tokens are not**
 
-### Adapter capabilities (`%Jido.Harness.Capabilities{}`)
+- `opus` and `sonnet` are accepted as the request `model` (no full id needed).
+- `usage` payload keys: `_meta`, `cost`, `size`, `used`. **`cost` is
+  `%{"amount" => 0.27, "currency" => "USD"}`**: a reported figure (observed 0.27 USD for one
+  trivial `opus` turn, 0.18 for `sonnet`). `size`/`used` are context-window counters. There are
+  **no per-class token counts** and **no `cost_usd` key**. Several `usage` events arrive per
+  turn; `cost` is present on **one** `usage` event per turn (the last; earlier ones carry only `size`/`used`). Whether `amount` is cumulative across turns is not established: every observed session was one turn. The harness check's `cost_usd_present: false` is the key name, not an absence of cost.
+- Consequence for spec 065 US6: the "from tokens" tier has nothing to price on this provider.
+  The reported tier must read `usage.cost.amount` (not `cost_usd`).
+- The model the session reports is not in `session_ready`; no full model id appears in any event
+  seen. Price lookup keys on `Config.model_id/1`, not on a reported id. `size` differed between
+  `opus` (1 000 000) and `sonnet` (200 000) first samples, so it is not a model identifier.
+- T015 re-check: the Q5 tool-name source (`_meta.claudeCode.toolName`, absent on the permission
+  request) and the Q3 assumptions (R9) were amended in `research.md`, `contracts/harness-boundary.md`
+  and `data-model.md`.
 
-```
-streaming?: true    tool_calls?: true    tool_results?: true    thinking?: true
-resume?: true       usage?: false        file_changes?: false   cancellation?: false
-```
+### Q4 — Do the shell limits travel in the request env? — **yes**
 
-Consequences for later phases:
-- **`usage?: false`** is a *conservative capability flag*, but Phase 2 source
-  reading corrected this: `Jido.Claude.Mapper` **does** emit a `:usage` event
-  (`%Jido.Harness.Event{type: :usage, payload: %{"cost_usd" => ..., "input_tokens",
-  "output_tokens", ...}}`) on `result:success` **when the CLI reports
-  `total_cost_usd`**. So cost extraction is **opportunistic**: `PhaseResult`
-  folds the actual `cost_usd` when present, and `Cost.for_phase/2` falls back to
-  the per-phase config estimate only when it is absent. Because the flag says
-  `false`, never *require* the usage event — always keep the estimate path.
-- **`cancellation?: false`** → no hard mid-phase cancel via the adapter. Fine:
-  supersession drain uses drain-don't-kill (finish current phase, then halt),
-  never a hard cancel (the cost breaker that also drained was removed in 039).
-- **`resume?: true`** → session resume is available (session ids in the Claude
-  signals) — enables mid-pipeline escalation resume (shipped via
-  `Autonomous.resume/2`).
+With `BASH_DEFAULT_TIMEOUT_MS=BASH_MAX_TIMEOUT_MS=11000` in the request `env` (overlay), `sleep
+20` stopped at 11 s. It surfaced two ways across runs: the CLI's background marker (moved to
+background) and a killed command (`Command timed out after 11s`, exit 143). Both prove the
+limit is honoured; the background-marker gates (below) only fire for the first form. Not
+observed: precedence against a target's `.claude/settings.json` `env`.
 
-### Runtime contract (`Jido.Claude.Adapter.runtime_contract/0`)
+### Q5 — Tool call/result shape and stderr — **observed**
 
-- Invokes the `claude` CLI with `-p --output-format stream-json
-  --include-partial-messages --no-session-persistence --verbose`, wrapped in a
-  `timeout 180` guard.
-  - **Superseded finding (030, research.md R2):** an earlier read of this
-    template found `--dangerously-skip-permissions` here. The real SDK path
-    passes `--permission-mode <mode>` instead — sourced from
-    `PhaseRequest.build/3`'s `permission_mode` field (since 039,
-    `:bypass_permissions` for every session) — and
-    `--dangerously-skip-permissions` is not emitted. The per-phase
-    containment profiles and the PreToolUse hook layer were removed in 039;
-    the container is the boundary — see `docs/enforcement.md`.
-- Auth: one of `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` /
-  `CLAUDE_CODE_API_KEY` must be in the host env.
-- Compatibility probe: `claude --help` must show `--output-format`,
-  `stream-json`. Bake into orchestrator preflight.
-- `runtime_tools_required: ["claude"]`.
+- The `tool_call` event arrives with **empty `rawInput`** and `title: "Terminal"`; the command
+  (`rawInput.command`) and the title (`ls`) arrive on a later `tool_result`
+  (`tool_call_update`). The translator must merge updates by `toolCallId`.
+- **Tool name is carried**: `_meta.claudeCode.toolName` (`"Bash"`) on the tool events. The
+  `kind` map (research R4) is only the fallback for the permission request, which has no `_meta`.
+- `tool_result` events: three non-terminal updates, then one with `status: "completed"`,
+  `rawOutput` (the output string) and `content[].content.text` (the output in a code fence).
+  `_meta.claudeCode.toolResponse` has `stdout`, `stderr`, `interrupted`. Output for the gates
+  should be taken from `rawOutput`, not the fenced `content` text.
+- **stderr arrives** as `provider_event` with `"kind" => "acp_log"`, `"stream" => "stderr"`,
+  `"data"` (a line, e.g. `[session/query] sessionId=… resume=none apiType=native`).
 
-## Phase 3 findings (Jido agent runtime + model validation)
+## Signals no longer carried (conversation file format 3)
 
-- **CONFIRM #4 resolved:** `Jido.AgentServer.state/1` is public
-  (`{:ok, %State{}}`), and `call/3` returns `{:ok, agent}` with the routed
-  action's `{:ok, state_update}` merged into `agent.state`. The
-  runner-drives-agent design holds. Routed actions receive `signal.data` as
-  params and `context[:agent]` for current state.
-- **Standalone agents need `register_global: false`.** `AgentServer.start_link`
-  otherwise registers the id in `Jido.Registry`, which only exists under a Jido
-  instance (Phase 4). Until then, start agents with `register_global: false` and
-  address them by pid.
-- **Model must be an ALIAS, not a full string** (overturns the Phase 0 / user
-  "full strings" decision — forced by the SDK). The pinned `ClaudeAgentSDK`
-  validates `model` against its **bundled catalog**
-  (`CliSubprocessCore.ModelCatalog`), which currently accepts
-  `opus`/`sonnet`/`haiku` and `opus[1m]`/`sonnet[1m]`/`legacy-sonnet`. Full
-  current strings like `claude-opus-4-8` are **not** in the catalog and fail with
-  `{:unknown_model, ...}`. Config now uses aliases. For reproducibility, pin the
-  alias→full-model mapping via `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` env
-  vars (the adapter runtime contract forwards them) rather than hardcoding full
-  ids that the catalog rejects. Re-check when the SDK/catalog dep is bumped.
-- **Phases run as fresh sessions.** Each phase is a new `claude -p` invocation;
-  Spec Kit phase state lives in repo files, not the session. The runner captures
-  `session_id` into agent state (observability / future cancel) but never
-  resumes it into the next phase's request — threading it triggers the adapter's
-  `resume/3` path.
+Raw CLI frames are gone; the recorded vocabulary is the normalized events above. Not available
+any more: per-message `usage` tokens by class, the `result` frame's `total_cost_usd`/
+`num_turns`/`subtype`, the model id from the init frame. Rendered as absent, not faked.
 
-## Deferred to Phase 2 (needs org allowlist + spend approval)
+## Known limits
 
-- One real end-to-end `run(:claude, "/speckit.specify …", cwd: repo)` to observe
-  the live event stream ordering, the terminal result struct, and where the
-  session id lands (for `cancel/2`).
-- Verify per-phase model **full strings** resolve on the org allowlist
-  (`claude --model <string> -p "print your model id"`).
-- Confirm `analyze` JSON-tail parsing against a real transcript.
+- Turn limit (`max_turns`) has no equivalent and is retired; the session deadline bounds a run.
+- Tool allow/deny lists have no equivalent; see Q1.
+- Inline `--settings` has no equivalent; shell limits travel as `env` (Q4).
+- Per-class tokens are absent (Q3); every non-reported cost is an estimate on this provider.
+- The agent inherits the OS environment the VM was **started** with; a `System.put_env/2` made
+  after boot does not reach it (observed with the fake agent). The container's compose env is
+  set before the VM starts, so declared variables reach every session. The request `env`
+  overlay is read per session.
+- The launch `PATH` the agent receives equals the request's, minus the VM's own `erts-*/bin`
+  directory.
+
+## Disposition of the settings the contract cannot honour (feature 065, FR-011)
+
+| Setting | Disposition |
+|---|---|
+| Turn limit (`implement_max_turns`, `run.limits.implement_max_turns`) | **Removed.** Refused on every surface, naming the key: `target_file.py check` and `RunDefaults.decode/1` return a violation saying a chunk is bounded by `run.limits.implement_chunk_timeout_per_task_min`; an app env `:implement_max_turns` aborts boot (`RunDefaults.boot!/0`). `Config.implement_max_turns/0` and the implement prompt sentence are gone. Old records still load: `Report.format_reason(:exhausted)` and `PhaseResult.exhausted?/1` still match `error_max_turns`. |
+| Tool allow/deny lists (`@allowed_tools`, `@headless_disallowed`) | **Replaced.** No list is sent. `Agent Task ScheduleWakeup Monitor` are excluded by the permission responder where a request is raised and by the headless prompt rule where none is (Q1: a subagent spawn raises no request). |
+| Inline `--settings` (shell timeouts) | **Moved to the request `env`** (`ShellTimeouts.for_deadline/1`, plus the prefixed `PATH`). Limit: precedence against a target's `.claude/settings.json` `env` is not observed (Q4); the session deadline remains the hard bound. |
 
 ## Background-wait findings (feature 032, `claude` 2.1.287)
 
@@ -173,43 +166,33 @@ binary and isolated in `Autonomous.BackgroundMarker`.
 - **Shell timeouts.** The orchestrator sets `BASH_DEFAULT_TIMEOUT_MS` /
   `BASH_MAX_TIMEOUT_MS` per session from its deadline (`ShellTimeouts`):
   max = min(45 min, d − 5 min), default = min(30 min, max); deadlines ≤ 10 min
-  keep the built-ins. Delivered on the launch env and as `--settings` JSON.
-- **Precedence.** `--settings` is meant to win over the project's
-  `.claude/settings.json` `env`; the launch env does not. **Patched via fork:** upstream `jido_claude` (checked `main` `be65644`)
-  drops `:settings` in `normalize_map_keys/1` (not in `@option_keys`), so
-  `mix.exs` pins `rzcastilho/jido_claude` @ `1b5d54a` (upstream `51f8b6e` plus
-  the key). Go back to upstream once it carries it.
+  keep the built-ins. Delivered on the request `env` (065).
+- **Precedence.** Since 065 there is no inline `--settings`: the timeouts travel only in the request `env`, and precedence against a target's `.claude/settings.json` `env` is not observed (Q4). The `jido_claude` fork this paragraph used to describe is gone.
 - **`Monitor` tool.** A background watcher; excluded from every headless
   session (`@headless_disallowed`) alongside `Agent`, `Task`, `ScheduleWakeup`.
 
 
-## Session-death findings (feature 034, `claude_agent_sdk` pinned)
 
-**Re-check on every SDK bump** — `Autonomous.SessionExit` relies on exactly one
-fact below.
+## Checks per harness (feature 066, research R8)
 
-- **The SDK `Client` lives inside the stream.** `ClientStream.stream/3`
-  `start_link`s the `Client` in the stream's *start fun*, so it is linked to
-  whichever process pulls the stream — `PhaseSession.reduce/2`'s fold Task. A
-  client that stops abnormally (e.g. `{:initialize_failed, {:channel_exit, …}}`
-  when the CLI exits during initialize) kills that Task through the link.
-  `PhaseSession` therefore folds in an `async_nolink` Task under
-  `Autonomous.SessionSup`, so the death is a value (`{:exit, reason}`), not an
-  exit signal into the action.
-- **The CLI's message travels in a `stderr` field.** The exit term carries the
-  CLI's own stderr as a binary under a `:stderr` key, a few tuples deep
-  (`%ProcessExit{stderr: …}` in the incident). `SessionExit.classify/2` walks
-  the term generically for the first `stderr` binary and names no SDK struct.
-  If a bump moves it, the excerpt falls back to `inspect(reason)` — still
-  classified, just less readable.
-- **First event = initialized.** The SDK emits the CLI's `system/init` message
-  as the first stream element only after a successful initialize, so "no event
-  yet" distinguishes `:start_failed` from `:ended_early`.
+Every harness is described by `priv/harnesses/<name>.json` (field `checks`). A check that reads a
+CLI's *wording* applies only to a harness that lists it; one that does not list it gets the
+check's neutral value, never another harness's wording applied to its output. Checks that read
+git state, artifacts or call ids apply to every harness.
 
-## Attachments (feature 047)
+| Check | Reads | Claude Code | A harness without it |
+|---|---|---|---|
+| `workspace_trust` (`WorkspaceTrust`) | stderr lines about an untrusted workspace | applies (warns only, feature 039) | no observation, nothing to warn about |
+| `session_exit_stderr` (`SessionExit`) | the CLI's stderr after an early exit | applies: `{:session_died, …}` carries an excerpt | the death is still classified (`start_failed`/`ended_early`), with no excerpt |
+| `stranded_background` (`PhaseResult.stranded_background/1`) | the CLI's wording for a command moved to the background | applies: `{:backgrounded_command, …}` | none stranded; `backgrounded_commands/1` still lists what ran in the background |
+| branch drift (`BranchGuard`) | git branch after the session | all | all |
+| incomplete session (`PhaseResult.outstanding_work?/1`) | tool call ids without a result | all | all |
+| artifact substance (`ArtifactSubstance`) | `spec.md`, `plan.md`, `tasks.md` | all | all |
+| missing dependencies (`NeedsHuman`) | `## NEEDS HUMAN` in `spec.md` | all | all |
 
-`RunRequest.attachments` exists but the pinned `jido_claude` adapter does **not** forward it
-(no code in `deps/jido_claude/lib` reads it). Attachments are delivered by file instead: committed
-into the worktree and opened by the session with `Read` (PNG → `image` block, PDF → `document`
-block; probed on CLI 2.1.318). Such a read emits one `user` frame carrying the base64 twice, so
-`SdkProxy.prepare/1` sets `max_buffer_size` to `Config.session_max_line_bytes/0` for every session.
+Approval is the permission responder for every harness (`approval = "permission_responder"`);
+the tools it refuses are the description's `headless_disallowed`, in the harness's own
+vocabulary (`tools.native` maps its names to the canonical ones the console shows).
+Credentials: `credentials.env` and `credentials.login_files`. `HarnessReadiness` checks them, and
+that the CLI is installed, for every routed harness before a run starts (enforced in the
+container; a warning on a host).

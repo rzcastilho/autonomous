@@ -1,10 +1,11 @@
 defmodule Autonomous.FeatureRunnerTest do
-  # async: false — swaps the global :jido_claude sdk_module + a scenario flag.
+  # async: false — installs the global fake ACP provider config.
   use ExUnit.Case, async: false
 
   alias Jido.{AgentServer, Signal}
 
   alias Autonomous.{
+    FakeAcp,
     Feature,
     FeatureAgent,
     FeatureRunner,
@@ -13,209 +14,67 @@ defmodule Autonomous.FeatureRunnerTest do
     Worktree
   }
 
-  # Fake SDK that branches on the prompt so a single fake drives every phase.
-  # The scenario is read from app env so each test picks happy/escalate/halt.
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
+  # One scripted agent drives every phase. `rules` branch on the prompt (first match
+  # wins, so the specific ones come first) and the base session is what every other
+  # prompt gets. Like the real CLI, a session writes its phase's artifacts into its cwd
+  # (`phase_artifacts`) — the artifact gates read the tree, and a fake that writes
+  # nothing is exactly the false-green they exist to catch.
+  @clean_analyze ~s({"summary":"clean","findings":[]})
+  @plan_template Path.expand("../fixtures/templates/plan-template.md", __DIR__)
+  @escalate_clarify "Reviewed the spec.\n\n## NEEDS HUMAN\nProration semantics unspecified."
 
-    def query(prompt, options) do
-      # The real CLI writes files into its cwd; the artifact gate reads them, so
-      # the fake must too — otherwise every phase looks successful while writing
-      # nothing, which is exactly the false-green the gate exists to catch.
-      # `:test_artifact_hook` lets a test suppress one phase's artifact to
-      # exercise the gate.
-      case Application.get_env(:autonomous, :test_artifact_hook) do
-        nil -> Autonomous.FakeArtifacts.write(prompt, options)
-        hook when is_function(hook, 2) -> hook.(prompt, options)
-      end
+  # The artifacts of the prompt's phase, any extra side effects, then the reply and a cost.
+  defp turn(text, extra \\ []),
+    do: [%{phase_artifacts: true}] ++ extra ++ [%{text: text}, %{usage: %{cost: 0.10}}]
 
-      scenario = Application.get_env(:autonomous, :test_fake_scenario, :happy)
+  # `:lead` — sessions that run before the base one (launch order); `:rules` — rules that
+  # take precedence over the standard clarify/describe/analyze/converge replies.
+  defp configure_acp(opts \\ []) do
+    clarify =
+      Keyword.get(opts, :clarify, "Clarified: all ambiguities resolved from the constitution.")
 
-      cond do
-        # A session that never finishes: emits nothing and, like the SDK's
-        # `receive_next`, only halts once its (linked) transport is gone. The
-        # transport pid is reported to the test so it can assert the deadline
-        # cut shut it down through `terminate/2`.
-        scenario == :stuck_session ->
-          stuck_session_stream(Application.get_env(:autonomous, :test_stuck_notify))
+    analyze = Keyword.get(opts, :analyze, @clean_analyze)
 
-        scenario == :transient_once and first_call?() ->
-          transient_drop_messages()
+    converge =
+      Keyword.get(opts, :converge, "Tests green, committed.\n\n## CONVERGE: READY")
 
-        scenario == :remediation_transient_once and remediation_prompt?(prompt) and
-            first_call?() ->
-          transient_drop_messages()
+    standard = [
+      %{match: "clarify reviewer", steps: turn(clarify)},
+      %{
+        match: "pull-request description",
+        steps:
+          turn(
+            ~s|{"commit_message":"feat(001): built core ledger","pr_title":"Add core ledger","pr_body":"## Summary\\n- built the ledger"}|
+          )
+      },
+      %{match: "/speckit-analyze", steps: turn(analyze)},
+      %{match: "ready for human PR review", steps: turn(converge)}
+    ]
 
-        # A genuine (non-transient) remediation failure — never retried, stops
-        # the resume before the target phase runs (FR-006/SC-005).
-        # The 017 auto-remediation corrective step (distinct from 013's
-        # pre-phase remediation) errors, so the loop stops at
-        # :remediation_failed with the analyze run already recorded.
-        scenario == :auto_remediation_error and auto_remediation_prompt?(prompt) ->
-          [
-            %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-            %Message{
-              type: :result,
-              subtype: :error,
-              data: %{
-                session_id: "s",
-                result: "Corrective step failed: cannot resolve the finding.",
-                is_error: true,
-                total_cost_usd: nil
-              },
-              raw: %{}
-            }
-          ]
-
-        scenario == :remediation_error and remediation_prompt?(prompt) ->
-          [
-            %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-            %Message{
-              type: :result,
-              subtype: :error,
-              data: %{
-                session_id: "s",
-                result: "Remediation failed: unresolvable conflict in plan.md.",
-                is_error: true,
-                total_cost_usd: nil
-              },
-              raw: %{}
-            }
-          ]
-
-        true ->
-          text = response_text(prompt)
-
-          [
-            %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-            %Message{
-              type: :assistant,
-              data: %{session_id: "s", message: %{"content" => text}},
-              raw: %{}
-            },
-            %Message{
-              type: :result,
-              subtype: :success,
-              data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.10},
-              raw: %{}
-            }
-          ]
-      end
-    end
-
-    defp stuck_session_stream(notify) do
-      Stream.resource(
-        fn ->
-          {:ok, transport} = Agent.start_link(fn -> :transport end)
-          send(notify, {:fake_transport, transport})
-          transport
-        end,
-        fn transport ->
-          receive do
-          after
-            20 -> if Process.alive?(transport), do: {[], transport}, else: {:halt, transport}
-          end
-        end,
-        fn _ -> :ok end
-      )
-    end
-
-    defp remediation_prompt?(prompt), do: String.contains?(prompt, "Remediation for feature")
-
-    defp auto_remediation_prompt?(prompt),
-      do: String.contains?(prompt, "analyze auto-remediation loop")
-
-    # First call drops mid-response: an error result carrying a server-drop
-    # signature. Must be retried, not fail the feature.
-    defp transient_drop_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :error,
-          data: %{
-            session_id: "s",
-            result: "API Error: Server error mid-response.",
-            is_error: true,
-            total_cost_usd: nil
-          },
-          raw: %{}
-        }
-      ]
-    end
-
-    # True exactly once (the first query call), via a test-provided counter Agent.
-    defp first_call? do
-      case Application.get_env(:autonomous, :test_transient_counter) do
-        nil -> false
-        agent -> Agent.get_and_update(agent, fn n -> {n == 0, n + 1} end)
-      end
-    end
-
-    defp response_text(prompt) do
-      scenario = Application.get_env(:autonomous, :test_fake_scenario, :happy)
-
-      cond do
-        String.contains?(prompt, "clarify reviewer") ->
-          case scenario do
-            :escalate ->
-              "Reviewed the spec.\n\n## NEEDS HUMAN\nProration semantics unspecified."
-
-            # Reviewer converged and *mentions* the marker inline while saying it
-            # did NOT escalate — must not trip the line-anchored heading match.
-            :clarify_prose_marker ->
-              "Spec decisive. No `## NEEDS HUMAN` — nothing material left; all edge cases defaulted."
-
-            _ ->
-              "Clarified: all ambiguities resolved from the constitution."
-          end
-
-        String.contains?(prompt, "pull-request description") ->
-          ~s|{"commit_message":"feat(001): built core ledger","pr_title":"Add core ledger","pr_body":"## Summary\\n- built the ledger"}|
-
-        String.contains?(prompt, "/speckit-analyze") ->
-          case scenario do
-            :halt ->
-              ~s({"summary":"violation","findings":[{"severity":"critical","title":"float money"}]})
-
-            :bad_analyze ->
-              "No JSON here, just prose — malformed analyze output."
-
-            scen when scen in [:analyze_high, :auto_remediation_error] ->
-              ~s({"summary":"gaps","findings":[{"severity":"high","title":"plan.md missing"}]})
-
-            _ ->
-              ~s({"summary":"clean","findings":[]})
-          end
-
-        String.contains?(prompt, "ready for human PR review") ->
-          case scenario do
-            :converge_not_ready ->
-              "Branch is spec-only; acceptance criteria not satisfiable.\n\n## CONVERGE: NOT READY"
-
-            _ ->
-              "Tests green, committed.\n\n## CONVERGE: READY"
-          end
-
-        true ->
-          "Phase completed."
-      end
-    end
+    FakeAcp.configure(%{
+      sessions:
+        Keyword.get(opts, :lead, []) ++
+          [%{steps: turn("Phase completed."), stop_reason: "end_turn"}],
+      rules: Keyword.get(opts, :rules, []) ++ standard
+    })
   end
 
+  # A session that fails its turn at the model call (the transient server-drop shape).
+  defp dropped_session,
+    do: %{steps: [], prompt_error: "API Error: Server error mid-response."}
+
+  defp analyze_high,
+    do: ~s({"summary":"gaps","findings":[{"severity":"high","title":"plan.md missing"}]})
+
+  defp analyze_critical,
+    do: ~s({"summary":"violation","findings":[{"severity":"critical","title":"float money"}]})
+
   setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
-    Application.put_env(:autonomous, :test_fake_scenario, :happy)
-
-    on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-
-      Application.delete_env(:autonomous, :test_fake_scenario)
-    end)
-
+    configure_acp()
+    on_exit(&FakeAcp.reset/0)
+    # `phase_artifacts` writes into the session cwd, which is `Config.repo/0` for a run with no
+    # worktree: never let that be this checkout.
+    dry_run_repo()
     :ok
   end
 
@@ -280,7 +139,6 @@ defmodule Autonomous.FeatureRunnerTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["add", "-A"])
     git!(repo, ["commit", "-q", "-m", "base"])
 
@@ -346,6 +204,122 @@ defmodule Autonomous.FeatureRunnerTest do
     repo
   end
 
+  # 063: a session that cannot proceed in the fixed environment says so in this
+  # feature's spec.md. `match` (a prompt substring) picks which session writes the section.
+  @spec_rel "specs/001-core-ledger/spec.md"
+  @needs_human_spec "# Spec\n\n## NEEDS HUMAN\n\n- `libpq-dev` — headers for psycopg\n"
+
+  defp with_marker_hook(match) do
+    configure_acp(
+      rules: [
+        %{
+          match: match,
+          steps: turn("done", [%{write_file: %{path: @spec_rel, content: @needs_human_spec}}])
+        }
+      ]
+    )
+  end
+
+  test "missing dependency (063): an implement session that names one ends :escalated with the names" do
+    with_marker_hook("/speckit-implement")
+    wt = scaffolded_worktree()
+    {:ok, ledger} = Ledger.start_link(name: nil)
+
+    result = FeatureRunner.run(feature(), worktree: wt, ledger: ledger, notify: self())
+
+    reason = {:needs_human, {:missing_dependencies, ["libpq-dev"]}}
+    assert result.status == :escalated
+    assert result.reason == reason
+    assert_received {:feature_finished, "001", :escalated, ^reason}
+    # kept for the operator, never removed
+    assert File.dir?(wt.path)
+    # converge never ran
+    refute File.exists?(Path.join(wt.path, ".speckit_logs/07-converge.md"))
+  end
+
+  # ---- 063 US2: fix once and continue through the existing resume path ------
+
+  @fixed_env_marker "The environment of this session is fixed"
+
+  defp spec_path(wt), do: Path.join(wt.path, @spec_rel)
+
+  # A resumed run: every session behaves as usual, an implement session additionally runs
+  # `implement_steps`.
+  defp resume_acp(implement_steps \\ []),
+    do:
+      configure_acp(rules: [%{match: "/speckit-implement", steps: turn("done", implement_steps)}])
+
+  defp escalate_then_keep_worktree do
+    with_marker_hook("/speckit-implement")
+    wt = scaffolded_worktree()
+    first = FeatureRunner.run(feature(), worktree: wt, notify: self())
+    assert first.status == :escalated
+    {wt, first}
+  end
+
+  test "continue (063): a resume that leaves the section re-escalates with the same names, spec.md untouched" do
+    {wt, first} = escalate_then_keep_worktree()
+    before = File.read!(spec_path(wt))
+    resume_acp()
+
+    second = FeatureRunner.run(feature(), worktree: wt, notify: self(), start_phase: :implement)
+
+    assert second.status == :escalated
+    assert second.reason == first.reason
+    assert second.reason == {:needs_human, {:missing_dependencies, ["libpq-dev"]}}
+    # the orchestrator itself never edits or clears the section
+    assert File.read!(spec_path(wt)) == before
+  end
+
+  test "continue (063): a resumed session that clears the section proceeds without re-escalating" do
+    {wt, _first} = escalate_then_keep_worktree()
+
+    resume_acp([%{write_file: %{path: @spec_rel, content: "# Spec\n"}}])
+
+    second = FeatureRunner.run(feature(), worktree: wt, notify: self(), start_phase: :implement)
+
+    assert second.status == :done
+    refute File.dir?(wt.path)
+  end
+
+  test "continue (063): the resumed implement prompt carries the resume rule, also from an earlier :from phase" do
+    {wt, _} = escalate_then_keep_worktree()
+    resume_acp()
+
+    _ = FeatureRunner.run(feature(), worktree: wt, notify: self(), start_phase: :implement)
+    [implement | _] = Enum.filter(FakeAcp.prompts(), &String.contains?(&1, "/speckit-implement"))
+    assert implement =~ @fixed_env_marker
+    assert implement =~ "check each one first"
+    assert implement =~ "delete the whole section"
+
+    resume_acp()
+    _ = FeatureRunner.run(feature(), worktree: wt, notify: self(), start_phase: :tasks)
+    later = Enum.filter(FakeAcp.prompts(), &String.contains?(&1, "/speckit-implement"))
+    assert later != []
+    assert Enum.all?(later, &(&1 =~ "check each one first"))
+  end
+
+  test "continue (063): an :analyze checkpoint resumes analyze without the note; the next implement session decides" do
+    {wt, _} = escalate_then_keep_worktree()
+    before = File.read!(spec_path(wt))
+    resume_acp()
+
+    second = FeatureRunner.run(feature(), worktree: wt, notify: self(), start_phase: :analyze)
+
+    prompts = FakeAcp.prompts()
+    analyze = Enum.filter(prompts, &String.contains?(&1, "/speckit-analyze"))
+    implement = Enum.filter(prompts, &String.contains?(&1, "/speckit-implement"))
+
+    assert analyze != []
+    refute Enum.any?(analyze, &(&1 =~ @fixed_env_marker))
+    # the first implement session after it carries the rule and its scan decides
+    assert [first_implement | _] = implement
+    assert first_implement =~ @fixed_env_marker
+    assert second.status == :escalated
+    assert second.reason == {:needs_human, {:missing_dependencies, ["libpq-dev"]}}
+    assert File.read!(spec_path(wt)) == before
+  end
+
   test "happy path: runs the full pipeline to :done and removes the worktree" do
     wt = scaffolded_worktree()
     {:ok, ledger} = Ledger.start_link(name: nil)
@@ -360,7 +334,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "clarify escalation: stops at :escalated and keeps the worktree" do
-    Application.put_env(:autonomous, :test_fake_scenario, :escalate)
+    configure_acp(clarify: @escalate_clarify)
     wt = scaffolded_worktree()
 
     result = FeatureRunner.run(feature(), worktree: wt, notify: self())
@@ -371,7 +345,11 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "clarify that only mentions the marker in prose does not escalate" do
-    Application.put_env(:autonomous, :test_fake_scenario, :clarify_prose_marker)
+    configure_acp(
+      clarify:
+        "Spec decisive. No `## NEEDS HUMAN` — nothing material left; all edge cases defaulted."
+    )
+
     wt = scaffolded_worktree()
 
     result = FeatureRunner.run(feature(), worktree: wt, notify: self())
@@ -384,12 +362,10 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "clarify escalates on a spec-file NEEDS HUMAN even when its response is clean" do
+    # A prior phase (specify) leaves an unresolved marker in the spec; the clarify
+    # response (default replies) reads clean. The gate must catch the spec-file marker.
+    with_marker_hook("/speckit-specify")
     wt = scaffolded_worktree()
-    # A prior phase left an unresolved marker in the spec; the clarify response
-    # (scenario :happy) reads clean. The gate must catch the spec-file marker.
-    spec_dir = Path.join(wt.path, "specs/001-core-ledger")
-    File.mkdir_p!(spec_dir)
-    File.write!(Path.join(spec_dir, "spec.md"), "# Spec\n\n## NEEDS HUMAN\nQ1 unresolved\n")
 
     result = FeatureRunner.run(feature(), worktree: wt, notify: self())
 
@@ -399,14 +375,8 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "retries a transient phase failure, then runs to :done" do
-    {:ok, counter} = Agent.start_link(fn -> 0 end)
-    Application.put_env(:autonomous, :test_transient_counter, counter)
-    Application.put_env(:autonomous, :test_fake_scenario, :transient_once)
-
-    on_exit(fn ->
-      Application.delete_env(:autonomous, :test_transient_counter)
-      if Process.alive?(counter), do: Agent.stop(counter)
-    end)
+    # The first session (specify) drops mid-response.
+    configure_acp(lead: [dropped_session()])
 
     wt = scaffolded_worktree()
     result = FeatureRunner.run(feature(), worktree: wt, notify: self())
@@ -416,7 +386,7 @@ defmodule Autonomous.FeatureRunnerTest do
     # (019: every run authors a PR description via Describe.run/3 on :done,
     # unconditionally).
     assert result.status == :done
-    assert Agent.get(counter, & &1) == 9
+    assert length(FakeAcp.received()) == 9
   end
 
   test "stacked PR publish :done — describe authors the commit message + PR text" do
@@ -484,7 +454,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "analyze critical: stops at :halted and keeps the worktree" do
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
 
     result = FeatureRunner.run(feature(), worktree: wt, notify: self(), run_context: loop_off())
@@ -504,14 +474,26 @@ defmodule Autonomous.FeatureRunnerTest do
   # review", and the feature still reached :done and opened a PR for a spec-only
   # branch. Only checking the filesystem catches this.
 
-  defp fake_writing_all_but(skipped) do
-    scenario = fn prompt, opts ->
-      Autonomous.FakeArtifacts.write(prompt, opts, except: skipped)
-    end
+  @artifact_markers %{
+    specify: "/speckit-specify",
+    plan: "/speckit-plan",
+    tasks: "/speckit-tasks",
+    implement: "/speckit-implement"
+  }
 
-    Application.put_env(:autonomous, :test_artifact_hook, scenario)
-    on_exit(fn -> Application.delete_env(:autonomous, :test_artifact_hook) end)
+  # Rules (in phase order, ahead of the standard replies) whose sessions reply without
+  # leaving that phase's artifact behind.
+  defp writing_all_but_rules(skipped) do
+    for phase <- [:specify, :plan, :tasks, :implement], phase in skipped do
+      %{
+        match: Map.fetch!(@artifact_markers, phase),
+        steps: [%{text: "Phase completed."}, %{usage: %{cost: 0.10}}]
+      }
+    end
   end
+
+  defp fake_writing_all_but(skipped, opts \\ []),
+    do: configure_acp(Keyword.put(opts, :rules, writing_all_but_rules(skipped)))
 
   test "plan that returns success but writes no plan.md fails the feature" do
     fake_writing_all_but([:plan])
@@ -534,12 +516,22 @@ defmodule Autonomous.FeatureRunnerTest do
   # marched on and the emptiness surfaced from the *tasks* phase refusing to
   # work from it: a true message naming the wrong phase.
   test "plan that leaves the untouched template fails at :plan, never reaching :tasks" do
-    scenario = fn prompt, opts ->
-      Autonomous.FakeArtifacts.write(prompt, opts, template_passthrough: [:plan])
-    end
+    template = File.read!(@plan_template)
 
-    Application.put_env(:autonomous, :test_artifact_hook, scenario)
-    on_exit(fn -> Application.delete_env(:autonomous, :test_artifact_hook) end)
+    # `setup-plan.sh` leaves the template on disk and the plan as a copy of it.
+    configure_acp(
+      rules: [
+        %{
+          match: "/speckit-plan",
+          steps: [
+            %{write_file: %{path: ".specify/templates/plan-template.md", content: template}},
+            %{write_file: %{path: "specs/001-core-ledger/plan.md", content: template}},
+            %{text: "Phase completed."},
+            %{usage: %{cost: 0.10}}
+          ]
+        }
+      ]
+    )
 
     wt = scaffolded_worktree()
 
@@ -550,8 +542,8 @@ defmodule Autonomous.FeatureRunnerTest do
 
     # The chain stops at the phase that broke it: the fake writes tasks.md
     # whenever the tasks phase runs, and there is none.
-    assert File.regular?(Path.join(wt.path, "specs/001-fake/plan.md"))
-    refute File.exists?(Path.join(wt.path, "specs/001-fake/tasks.md"))
+    assert File.regular?(Path.join(wt.path, "specs/001-core-ledger/plan.md"))
+    refute File.exists?(Path.join(wt.path, "specs/001-core-ledger/tasks.md"))
 
     # kept for post-mortem, never removed
     assert File.dir?(wt.path)
@@ -606,14 +598,13 @@ defmodule Autonomous.FeatureRunnerTest do
   # not this net, is what judges substance. Seeded as part of the worktree's
   # initial commit, so it is genuinely present before `:tasks` starts.
   test "FR-014a: tasks.md already present at start, unchanged tree, still advances past :tasks" do
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
-    fake_writing_all_but([:tasks])
+    fake_writing_all_but([:tasks], analyze: analyze_critical())
     wt = scaffolded_worktree()
 
-    File.mkdir_p!(Path.join(wt.path, "specs/001-fake"))
+    File.mkdir_p!(Path.join(wt.path, "specs/001-core-ledger"))
 
     File.write!(
-      Path.join(wt.path, "specs/001-fake/tasks.md"),
+      Path.join(wt.path, "specs/001-core-ledger/tasks.md"),
       "# Tasks\n\n- [ ] T001 Do the thing\n"
     )
 
@@ -655,7 +646,7 @@ defmodule Autonomous.FeatureRunnerTest do
   # artifact requirement at all and never has — an unchanged tree there is
   # unremarkable, not evidence of anything.
   test "FR-015: an unarmed phase (:clarify) with an unchanged tree always advances" do
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -678,7 +669,11 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "converge reporting NOT READY fails the feature instead of reaching :done" do
-    Application.put_env(:autonomous, :test_fake_scenario, :converge_not_ready)
+    configure_acp(
+      converge:
+        "Branch is spec-only; acceptance criteria not satisfiable.\n\n## CONVERGE: NOT READY"
+    )
+
     wt = scaffolded_worktree()
 
     result = FeatureRunner.run(feature(), worktree: wt, notify: self())
@@ -689,7 +684,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "analyze high findings escalate for a human" do
-    Application.put_env(:autonomous, :test_fake_scenario, :analyze_high)
+    configure_acp(analyze: analyze_high())
     wt = scaffolded_worktree()
 
     result = FeatureRunner.run(feature(), worktree: wt, notify: self(), run_context: loop_off())
@@ -702,7 +697,7 @@ defmodule Autonomous.FeatureRunnerTest do
   # One knob: the severity threshold decides both when auto-remediation runs
   # and when the gate diverts to a human (amended Constitution Principle V).
   test "threshold :critical lets a High finding advance to implement, not escalate" do
-    Application.put_env(:autonomous, :test_fake_scenario, :analyze_high)
+    configure_acp(analyze: analyze_high())
     wt = scaffolded_worktree()
 
     test_pid = self()
@@ -733,7 +728,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "threshold :critical still halts the feature on a Critical finding" do
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
 
     result =
@@ -755,7 +750,18 @@ defmodule Autonomous.FeatureRunnerTest do
   # attempt_id — the stored analyze row showed the corrective step's outcome,
   # cost and transcript, and analyze's own record was lost.
   test "a failed corrective step does not overwrite the analyze run's own record" do
-    Application.put_env(:autonomous, :test_fake_scenario, :auto_remediation_error)
+    # The corrective step's turn fails; analyze itself keeps reporting the High finding.
+    configure_acp(
+      analyze: analyze_high(),
+      rules: [
+        %{
+          match: "analyze auto-remediation loop",
+          steps: [],
+          prompt_error: "Corrective step failed: cannot resolve the finding."
+        }
+      ]
+    )
+
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -787,7 +793,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "phase :analyze delegates to AnalyzeRunner — the loop runs below the gate (017)" do
-    Application.put_env(:autonomous, :test_fake_scenario, :analyze_high)
+    configure_acp(analyze: analyze_high())
     wt = scaffolded_worktree()
 
     test_pid = self()
@@ -825,7 +831,7 @@ defmodule Autonomous.FeatureRunnerTest do
   # ---- feature 021: exhaustion policy :proceed -------------------------------
 
   test "exhaustion policy :proceed advances past a persistent High finding, annotates the store, and decorates the :done reason" do
-    Application.put_env(:autonomous, :test_fake_scenario, :analyze_high)
+    configure_acp(analyze: analyze_high())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -876,7 +882,7 @@ defmodule Autonomous.FeatureRunnerTest do
   # ---- constitution 4.0.0: the policy governs Critical too -------------------
 
   test "exhaustion policy :proceed advances past a persistent Critical finding and records it as critical" do
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -907,7 +913,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "a Critical still halts under the default policy, with the worktree kept" do
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -925,7 +931,7 @@ defmodule Autonomous.FeatureRunnerTest do
   # The narrowest bound 4.0.0 keeps: `:proceed` alone is not enough — with no
   # loop to exhaust, a Critical halts exactly as it did before the amendment.
   test "exhaustion policy :proceed with auto-remediation disabled still halts a Critical" do
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -950,7 +956,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "exhaustion policy :escalate is byte-identical to the pre-021 escalation (SC-002)" do
-    Application.put_env(:autonomous, :test_fake_scenario, :analyze_high)
+    configure_acp(analyze: analyze_high())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -972,7 +978,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "no exhaustion_policy opt (default :escalate) is byte-identical to the pre-021 escalation (SC-002)" do
-    Application.put_env(:autonomous, :test_fake_scenario, :analyze_high)
+    configure_acp(analyze: analyze_high())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -990,7 +996,7 @@ defmodule Autonomous.FeatureRunnerTest do
   # FR-015: with auto-remediation disabled, the exhaustion policy has no
   # observable effect for either value — there is no loop to exhaust.
   test "exhaustion policy :proceed with auto-remediation disabled has no effect (FR-015)" do
-    Application.put_env(:autonomous, :test_fake_scenario, :analyze_high)
+    configure_acp(analyze: analyze_high())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -1015,7 +1021,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "pinning the loop off makes no remediation call and leaves the reason bare (SC-007a)" do
-    Application.put_env(:autonomous, :test_fake_scenario, :analyze_high)
+    configure_acp(analyze: analyze_high())
     wt = scaffolded_worktree()
 
     test_pid = self()
@@ -1047,14 +1053,15 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "malformed analyze JSON fails the feature at analyze (never a silent pass)" do
-    Application.put_env(:autonomous, :test_fake_scenario, :bad_analyze)
+    configure_acp(analyze: "No JSON here, just prose — malformed analyze output.")
+    dry_run_repo()
     result = FeatureRunner.run(feature(), notify: self())
     assert result.status == :failed
     assert result.reason == {:analyze, :error}
   end
 
   test "emits phase + terminal telemetry and records per-phase transcripts in the store" do
-    Application.put_env(:autonomous, :test_fake_scenario, :escalate)
+    configure_acp(clarify: @escalate_clarify)
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -1127,7 +1134,7 @@ defmodule Autonomous.FeatureRunnerTest do
   end
 
   test "the feature_run row reads :running while the feature is in flight, not the status it started from (018, store-backed)" do
-    Application.put_env(:autonomous, :test_fake_scenario, :escalate)
+    configure_acp(clarify: @escalate_clarify)
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -1162,7 +1169,7 @@ defmodule Autonomous.FeatureRunnerTest do
 
   @tag :integration
   test "commits the worktree once per phase — a phase-boundary commit exists after each phase that changed something" do
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
 
     FeatureRunner.run(feature(), worktree: wt, notify: self(), run_context: loop_off())
@@ -1242,7 +1249,7 @@ defmodule Autonomous.FeatureRunnerTest do
 
   @tag :integration
   test "on a kept terminal (:escalated), per-phase checkpoint commits remain — squash is not called" do
-    Application.put_env(:autonomous, :test_fake_scenario, :escalate)
+    configure_acp(clarify: @escalate_clarify)
     wt = scaffolded_worktree()
     {base_sha, 0} = System.cmd("git", ["-C", wt.repo, "rev-parse", "main"])
     base_sha = String.trim(base_sha)
@@ -1280,21 +1287,16 @@ defmodule Autonomous.FeatureRunnerTest do
   test "branch drift (027, US2): a session that leaves the orchestrator's branch fails, keeps the worktree, and writes no further git state" do
     wt = scaffolded_worktree()
 
-    hook = fn prompt, options ->
-      Autonomous.FakeArtifacts.write(prompt, options)
-
-      # The stubbed harness session's own effect — exactly what the mod-player
-      # incident's target-side hook did mid-`specify`: it moved HEAD off the
-      # branch the orchestrator expects.
-      if String.contains?(prompt, "/speckit-specify") do
-        System.cmd("git", ["checkout", "-b", "other"], cd: Map.get(options, :cwd))
-      end
-
-      :ok
-    end
-
-    Application.put_env(:autonomous, :test_artifact_hook, hook)
-    on_exit(fn -> Application.delete_env(:autonomous, :test_artifact_hook) end)
+    # The session's own effect — exactly what the mod-player incident's target-side hook
+    # did mid-`specify`: it moved HEAD off the branch the orchestrator expects.
+    configure_acp(
+      rules: [
+        %{
+          match: "/speckit-specify",
+          steps: turn("done", [%{shell: ["git", "checkout", "-b", "other"]}])
+        }
+      ]
+    )
 
     {branch_before, 0} = System.cmd("git", ["-C", wt.repo, "rev-parse", wt.branch])
 
@@ -1400,7 +1402,7 @@ defmodule Autonomous.FeatureRunnerTest do
   test "start_phase: :plan resumes mid-pipeline, skipping specify/clarify" do
     # :halt keeps the worktree (analyze critical -> :halted); :done removes it
     # entirely, which would defeat this assertion regardless of start phase.
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -1425,7 +1427,7 @@ defmodule Autonomous.FeatureRunnerTest do
   test "no start_phase: begins at :specify, step 1 (explicit no-regression)" do
     # :halt keeps the worktree (analyze critical -> :halted) so the recorded
     # attempt survives for inspection.
-    Application.put_env(:autonomous, :test_fake_scenario, :halt)
+    configure_acp(analyze: analyze_critical())
     wt = scaffolded_worktree()
     run_key = open_store_run()
 
@@ -1481,16 +1483,13 @@ defmodule Autonomous.FeatureRunnerTest do
     # that abandoned the session — the CLI ran on as an orphan for an hour.
     # The deadline now lives inside the action (`PhaseSession`), shuts the
     # transport down through `terminate/2`, and folds to a visible reason.
-    Application.put_env(:autonomous, :test_fake_scenario, :stuck_session)
-    Application.put_env(:autonomous, :test_stuck_notify, self())
-    on_exit(fn -> Application.delete_env(:autonomous, :test_stuck_notify) end)
+    FakeAcp.configure(FakeAcp.scenario(:stall))
+    dry_run_repo()
 
     result = FeatureRunner.run(feature(), phase_timeout: 200, notify: self())
 
     assert result.status == :failed
     assert_received {:feature_finished, "001", :failed, _}
-    assert_received {:fake_transport, transport}
-    refute Process.alive?(transport)
   end
 
   test "resume_phase stays fixed at the anchor phase as phase advances" do
@@ -1533,26 +1532,17 @@ defmodule Autonomous.FeatureRunnerTest do
 
   describe "pre-phase remediation" do
     test "runs exactly once, before the target phase, which then observes the remediated artifacts" do
-      Application.put_env(:autonomous, :test_fake_scenario, :halt)
       wt = scaffolded_worktree()
 
-      hook = fn prompt, options ->
-        cwd =
-          case options do
-            %{cwd: cwd} -> cwd
-            list when is_list(list) -> Keyword.get(list, :cwd)
-            _ -> nil
-          end
-
-        if cwd && String.contains?(prompt, "Remediation for feature") do
-          File.write!(Path.join(cwd, "REMEDIATED.marker"), "fixed\n")
-        else
-          Autonomous.FakeArtifacts.write(prompt, options)
-        end
-      end
-
-      Application.put_env(:autonomous, :test_artifact_hook, hook)
-      on_exit(fn -> Application.delete_env(:autonomous, :test_artifact_hook) end)
+      configure_acp(
+        analyze: analyze_critical(),
+        rules: [
+          %{
+            match: "Remediation for feature",
+            steps: [%{write_file: %{path: "REMEDIATED.marker", content: "fixed\n"}}]
+          }
+        ]
+      )
 
       test_pid = self()
       handler = "remediation-order-#{System.unique_integer([:positive])}"
@@ -1594,14 +1584,8 @@ defmodule Autonomous.FeatureRunnerTest do
     end
 
     test "a transient remediation failure is auto-retried and the resume proceeds" do
-      {:ok, counter} = Agent.start_link(fn -> 0 end)
-      Application.put_env(:autonomous, :test_transient_counter, counter)
-      Application.put_env(:autonomous, :test_fake_scenario, :remediation_transient_once)
-
-      on_exit(fn ->
-        Application.delete_env(:autonomous, :test_transient_counter)
-        if Process.alive?(counter), do: Agent.stop(counter)
-      end)
+      # The first session is the remediation: it drops mid-response.
+      configure_acp(lead: [dropped_session()])
 
       wt = scaffolded_worktree()
 
@@ -1615,11 +1599,20 @@ defmodule Autonomous.FeatureRunnerTest do
       # First remediation call dropped mid-response; retried once, then the
       # whole pipeline still reaches :done.
       assert result.status == :done
-      assert Agent.get(counter, & &1) == 2
+      assert Enum.count(FakeAcp.prompts(), &(&1 =~ "Remediation for feature")) == 2
     end
 
     test "a genuine remediation failure stops the resume before the target phase runs" do
-      Application.put_env(:autonomous, :test_fake_scenario, :remediation_error)
+      configure_acp(
+        rules: [
+          %{
+            match: "Remediation for feature",
+            steps: [],
+            prompt_error: "Remediation failed: unresolvable conflict in plan.md."
+          }
+        ]
+      )
+
       wt = scaffolded_worktree()
 
       result =
@@ -1635,6 +1628,26 @@ defmodule Autonomous.FeatureRunnerTest do
       # worktree kept for post-mortem, never removed
       assert File.dir?(wt.path)
       # the target phase (specify) never ran
+      refute File.exists?(Path.join(wt.path, ".speckit_logs/01-specify.md"))
+    end
+
+    test "a remediation session that names a missing dependency escalates, not :remediation_failed (063)" do
+      with_marker_hook("Remediation for feature")
+      wt = scaffolded_worktree()
+
+      result =
+        FeatureRunner.run(feature(),
+          worktree: wt,
+          notify: self(),
+          remediation_prompt: "Fix the money-type Critical."
+        )
+
+      reason = {:needs_human, {:missing_dependencies, ["libpq-dev"]}}
+      assert result.status == :escalated
+      assert result.reason == reason
+      assert_received {:feature_finished, "001", :escalated, ^reason}
+      assert File.dir?(wt.path)
+      # the target phase never ran
       refute File.exists?(Path.join(wt.path, ".speckit_logs/01-specify.md"))
     end
 

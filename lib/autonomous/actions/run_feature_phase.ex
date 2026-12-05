@@ -55,7 +55,6 @@ defmodule Autonomous.Actions.RunFeaturePhase do
   require Logger
 
   alias Autonomous.{
-    AgentRoot,
     AnalyzeResult,
     ArtifactSubstance,
     BranchGuard,
@@ -63,6 +62,7 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     ConversationSite,
     Cost,
     Ledger,
+    HarnessRoute,
     NeedsHuman,
     PhaseRequest,
     PhaseResult,
@@ -100,14 +100,14 @@ defmodule Autonomous.Actions.RunFeaturePhase do
 
     request =
       PhaseRequest.build(state.feature, phase,
-        stderr_collector: collector,
         cwd: worktree_path(state.worktree),
         resume_prompt: resume_prompt_for(state, phase, params),
         layout: state.layout,
         scope: scope,
         clarify_answers: if(phase == :clarify, do: Map.get(params, :operator_answers)),
         background_retry: Map.get(params, :background_retry),
-        deadline_ms: deadline_ms
+        deadline_ms: deadline_ms,
+        harness: HarnessRoute.resolve(phase, Map.get(state, :run_context))
       )
 
     {capture, request} =
@@ -116,54 +116,35 @@ defmodule Autonomous.Actions.RunFeaturePhase do
         request
       )
 
-    case Jido.Harness.run_request(:claude, request, []) do
-      {:ok, stream} ->
-        {result, refs} =
-          ConversationSite.reduce(capture, fn -> PhaseSession.reduce(stream, deadline_ms) end)
+    {result, refs} =
+      ConversationSite.reduce(capture, fn ->
+        PhaseSession.run(request, deadline_ms, ConversationSite.session_opts(capture, collector))
+      end)
 
-        AgentRoot.log_installs(state.feature, phase, result)
-        result = WorkspaceTrust.settle(result, collector)
+    result = WorkspaceTrust.settle(result, collector)
 
-        {outcome, signals} = classify(phase, result, state, scope)
+    {outcome, signals} = classify(phase, result, state, scope)
 
-        signals =
-          signals
-          |> put_artifact_absent_at_start(artifact_absent?)
-          |> PhaseResult.reset_background(Map.get(state, :last_signals))
-          |> PhaseResult.reset_session_died(Map.get(state, :last_signals))
+    signals =
+      signals
+      |> put_artifact_absent_at_start(artifact_absent?)
+      |> PhaseResult.reset_background(Map.get(state, :last_signals))
+      |> PhaseResult.reset_session_died(Map.get(state, :last_signals))
 
-        {amount, _source} = Cost.for_phase(phase, result)
-        record_cost(state.ledger, amount)
+    {amount, kind} = Cost.for_phase(phase, result)
+    record_cost(state.ledger, amount, kind)
 
-        {:ok,
-         %{
-           phase: phase,
-           last_result: result,
-           last_outcome: outcome,
-           last_signals: signals,
-           session_id: result.session_id || state.session_id,
-           conversations: refs,
-           cost_total: (state.cost_total || 0.0) + amount,
-           history: [entry(phase, outcome, amount, result) | state.history]
-         }}
-
-      {:error, reason} ->
-        WorkspaceTrust.Collector.stop(collector)
-        refs = ConversationSite.close_error(capture, reason)
-
-        {:ok,
-         %{
-           phase: phase,
-           conversations: refs,
-           last_outcome: :error,
-           last_signals:
-             %{}
-             |> PhaseResult.reset_background(Map.get(state, :last_signals))
-             |> PhaseResult.reset_session_died(Map.get(state, :last_signals)),
-           last_result: nil,
-           history: [%{phase: phase, outcome: :error, error: reason} | state.history]
-         }}
-    end
+    {:ok,
+     %{
+       phase: phase,
+       last_result: result,
+       last_outcome: outcome,
+       last_signals: signals,
+       session_id: result.session_id || state.session_id,
+       conversations: refs,
+       cost_total: (state.cost_total || 0.0) + amount,
+       history: [entry(phase, outcome, amount, kind, result) | state.history]
+     }}
   end
 
   defp conversation_opts(params) do
@@ -267,7 +248,23 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     {:error, %{session_died: PhaseResult.session_died(r)}}
   end
 
-  defp classify_after_drift(phase, %PhaseResult{status: :ok} = r, state, scope) do
+  # Missing-dependency gate (063, FR-010) — after drift and session death, ahead
+  # of the background-wait and incomplete-session gates. An unresolved
+  # `## NEEDS HUMAN` section in this feature's `spec.md` after an implement or
+  # converge session means the session could not proceed in the fixed
+  # environment; the session's own outcome is passed through untouched.
+  defp classify_after_drift(phase, %PhaseResult{} = r, state, scope)
+       when phase in [:implement, :converge] do
+    case NeedsHuman.Scan.missing_dependencies(state.worktree, state.feature) do
+      nil -> classify_after_scan(phase, r, state, scope)
+      names -> {outcome_of(r), %{missing_dependencies: names}}
+    end
+  end
+
+  defp classify_after_drift(phase, %PhaseResult{} = r, state, scope),
+    do: classify_after_scan(phase, r, state, scope)
+
+  defp classify_after_scan(phase, %PhaseResult{status: :ok} = r, state, scope) do
     case PhaseResult.stranded_background(r) do
       [_ | _] = cmds ->
         if phase in [:plan, :tasks] and gate_satisfied?(phase, state, scope) do
@@ -286,7 +283,7 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     end
   end
 
-  defp classify_after_drift(phase, %PhaseResult{} = r, state, scope),
+  defp classify_after_scan(phase, %PhaseResult{} = r, state, scope),
     do: classify_gate(phase, r, state, scope)
 
   defp classify_incomplete(phase, %PhaseResult{} = r, state, scope) do
@@ -543,20 +540,8 @@ defmodule Autonomous.Actions.RunFeaturePhase do
   # secondary net behind the clarify response check, and escalating on a file we
   # cannot even identify as this feature's would block good runs. No worktree
   # (dry runs / tests) → false, unchanged.
-  defp spec_has_needs_human?(%{path: path}, feature) when is_binary(path) do
-    case SpecDir.file(path, feature, "spec.md") do
-      nil ->
-        false
-
-      file ->
-        case File.read(file) do
-          {:ok, content} -> NeedsHuman.present?(content)
-          _ -> false
-        end
-    end
-  end
-
-  defp spec_has_needs_human?(_worktree, _feature), do: false
+  defp spec_has_needs_human?(worktree, feature),
+    do: NeedsHuman.Scan.missing_dependencies(worktree, feature) != nil
 
   # A run that did not reach a successful terminal event is an error outcome
   # (covers :error and :incomplete).
@@ -567,8 +552,8 @@ defmodule Autonomous.Actions.RunFeaturePhase do
 
   # A session death (034) also records its error, so every dead attempt —
   # including one that is then retried — stays visible in the history.
-  defp entry(phase, outcome, amount, %PhaseResult{} = result) do
-    base = %{phase: phase, outcome: outcome, cost: amount}
+  defp entry(phase, outcome, amount, kind, %PhaseResult{} = result) do
+    base = %{phase: phase, outcome: outcome, cost: amount, cost_kind: kind}
 
     case result.error do
       {:session_died, _, _} = error -> Map.put(base, :error, error)
@@ -579,6 +564,6 @@ defmodule Autonomous.Actions.RunFeaturePhase do
   defp worktree_path(%{path: path}), do: path
   defp worktree_path(_), do: Autonomous.Config.repo()
 
-  defp record_cost(nil, _amount), do: :ok
-  defp record_cost(ledger, amount), do: Ledger.record(ledger, nil, amount)
+  defp record_cost(nil, _amount, _kind), do: :ok
+  defp record_cost(ledger, amount, kind), do: Ledger.record(ledger, nil, amount, kind)
 end

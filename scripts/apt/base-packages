@@ -1,0 +1,14 @@
+# Default system packages for every orchestrator image.
+#
+# Installed in the Dockerfile `base` stage, so local dev/release builds AND the
+# CI-built images published to GHCR all carry them. Each package grows every image:
+# add only what most targets need (compilers, make). Per-target extras belong in
+# `image.apt` of the target's `.autonomous.toml` (feature 064: the build flag is retired).
+#
+# One Debian package name per line; `#` comments and blank lines are ignored.
+# The grammar matches `image.apt` (test/autonomous/base_apt_packages_guard_test.exs).
+# The installed list is recorded in the image at /etc/autonomous/base-apt-packages.
+
+# C/C++ toolchain: cgo, `go test -race`, native extensions.
+build-essential
+make

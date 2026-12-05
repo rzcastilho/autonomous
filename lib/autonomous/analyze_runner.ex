@@ -25,8 +25,8 @@ defmodule Autonomous.AnalyzeRunner do
 
   alias Autonomous.{
     AnalyzeResult,
-    Config,
     Cost,
+    HarnessRoute,
     PhaseResult,
     PhaseSession,
     PhaseStep,
@@ -126,6 +126,18 @@ defmodule Autonomous.AnalyzeRunner do
   defp remediate_then_reanalyze(ctx, state, findings) do
     {agent, outcome} = remediate(ctx, state, findings)
 
+    # 063: a remediation session that named a missing dependency in `spec.md`
+    # escalates the feature, whatever its own outcome. Analyze is not re-run.
+    case agent.state.last_signals do
+      %{missing_dependencies: names} ->
+        escalate(ctx, state, agent, {:needs_human, {:missing_dependencies, names}})
+
+      _ ->
+        continue_after_remediation(ctx, state, agent, outcome)
+    end
+  end
+
+  defp continue_after_remediation(ctx, state, agent, outcome) do
     # The remediation step's own outcome goes back through the pure table so
     # rows 3 (remediation failed) and 4 (drain) — and their documented
     # 3-before-4 order — are decided in one place. Any other row is the
@@ -193,7 +205,8 @@ defmodule Autonomous.AnalyzeRunner do
       ended_at: ended_at,
       duration_ms: DateTime.diff(ended_at, state.analyze_started_at, :millisecond),
       outcome: agent.state.last_outcome,
-      model: Config.model_for(:analyze),
+      model: HarnessRoute.model_for(:analyze, Map.get(agent.state, :run_context)),
+      harness: HarnessRoute.resolve(:analyze, Map.get(agent.state, :run_context)),
       cost_usd: cost_amount,
       cost_kind: cost_kind,
       session_id: agent.state.session_id,
@@ -240,7 +253,8 @@ defmodule Autonomous.AnalyzeRunner do
     instruction =
       Remediation.instruction(findings, attempt: attempt, limit: limit, threshold: threshold)
 
-    prompt = Prompts.load("analyze_remediation") <> "\n\n---\n" <> instruction
+    harness = HarnessRoute.resolve(:auto_remediation, Map.get(ctx, :run_context))
+    prompt = Prompts.render("analyze_remediation", harness) <> "\n\n---\n" <> instruction
     meta = remediation_meta(ctx, state, findings)
     started_at = DateTime.utc_now()
 
@@ -367,6 +381,7 @@ defmodule Autonomous.AnalyzeRunner do
       duration_ms: DateTime.diff(ended_at, started_at, :millisecond),
       outcome: outcome,
       model: state.settings.model,
+      harness: HarnessRoute.resolve(:auto_remediation, Map.get(ctx, :run_context)),
       cost_usd: cost_amount,
       cost_kind: cost_kind,
       session_id: agent.state.session_id,
@@ -462,6 +477,23 @@ defmodule Autonomous.AnalyzeRunner do
   end
 
   defp halt_log_reason(:superseded), do: "superseded by a new run"
+
+  # 063: same shape as `halt/4`, but the feature ends `:escalated`.
+  defp escalate(ctx, state, agent, reason) do
+    Logger.info(
+      "feature #{ctx.feature.id} analyze auto-remediation escalated — " <>
+        Autonomous.Report.format_reason(reason)
+    )
+
+    patch(agent,
+      last_outcome: :error,
+      last_signals: %{},
+      terminal_reason: {:escalated, reason},
+      analyze_remediation: provenance(state),
+      analyze_runs: state.analyze_runs,
+      analyze_attempt_recorded?: true
+    )
+  end
 
   defp fail(ctx, state, agent) do
     Logger.warning(

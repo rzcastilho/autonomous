@@ -17,7 +17,15 @@ defmodule Autonomous.Web.RunDetailLive do
 
   use Autonomous.Web, :live_view
 
-  alias Autonomous.{Config, ConsoleProjection, PublishOutcome}
+  alias Autonomous.{
+    Config,
+    ConsoleProjection,
+    Cost,
+    HarnessCatalog,
+    PublishOutcome,
+    SettingSource
+  }
+
   alias Autonomous.Web.{RunSettingsView, RunStateView, TranscriptMarkup}
 
   @impl true
@@ -216,6 +224,10 @@ defmodule Autonomous.Web.RunDetailLive do
 
   defp attachment_rows(f), do: Autonomous.Web.AttachmentsView.rows(f)
 
+  # ---- issue (051) ----------------------------------------------------------
+
+  defp issue_row(f), do: Autonomous.Web.IssueView.row(f)
+
   # ---- advanced-with-findings (021, contracts/advanced-record.md §4.2) ------
 
   defp finding_severity(finding), do: Map.get(finding, "severity", "unknown")
@@ -258,7 +270,12 @@ defmodule Autonomous.Web.RunDetailLive do
       </p>
 
       <div :if={@detail} data-run-detail={@run_id}>
-        <.run_header run={@detail.run} settings={@detail.settings} amendments={@detail.amendments} />
+        <.run_header
+          run={@detail.run}
+          settings={@detail.settings}
+          sources={Map.get(@detail, :sources)}
+          amendments={@detail.amendments}
+        />
 
         <div class="run-detail-actions">
           <button type="button" phx-click="export" class="btn-secondary" data-action="export">
@@ -281,7 +298,7 @@ defmodule Autonomous.Web.RunDetailLive do
               <span class="transcript-live" data-live="true"></span>
               live session
             </a>
-            <span :if={f.terminal_reason} class="escalation-reason">
+            <span :if={f.terminal_reason not in [nil, :done]} class="escalation-reason">
               reason: {format_reason(f.terminal_reason)}
             </span>
           </div>
@@ -293,6 +310,7 @@ defmodule Autonomous.Web.RunDetailLive do
                   <th>Phase</th>
                   <th>Outcome</th>
                   <th>Model</th>
+                  <th>Harness</th>
                   <th>Cost</th>
                   <th>Duration</th>
                   <th>Started</th>
@@ -305,8 +323,11 @@ defmodule Autonomous.Web.RunDetailLive do
                   <tr data-attempt={attempt_ref(a)}>
                     <td>{a.phase} #{pad_ordinal(a.ordinal)}</td>
                     <td>{a.outcome}</td>
-                    <td>{a.model}</td>
-                    <td>${format_money(a.cost_usd)}</td>
+                    <td data-model={a.model}>{a.model}</td>
+                    <td data-harness={attempt_harness(a)}>{attempt_harness_label(a)}</td>
+                    <td data-cost-kind={Map.get(a, :cost_kind)}>
+                      ${format_money(a.cost_usd)}{cost_kind_suffix(a)}
+                    </td>
                     <td>{format_elapsed(a.duration_ms)}</td>
                     <td>{format_datetime(a.started_at)}</td>
                     <td data-conversation-cell>
@@ -333,7 +354,7 @@ defmodule Autonomous.Web.RunDetailLive do
                     class="transcript-row"
                     data-transcript-row={attempt_ref(a)}
                   >
-                    <td colspan="8">
+                    <td colspan="9">
                       <div class="transcript-panel" data-transcript={@transcript.ref}>
                         <div class="checkpoint-box-label">Transcript</div>
                         <p :if={@transcript[:error]} class="field-error">
@@ -346,6 +367,9 @@ defmodule Autonomous.Web.RunDetailLive do
                     </td>
                   </tr>
                 <% end %>
+                <tr :if={f.phase_attempts == []} data-attempts-empty>
+                  <td colspan="9" class="cell-empty">no phase attempts yet</td>
+                </tr>
               </tbody>
             </table>
 
@@ -410,6 +434,15 @@ defmodule Autonomous.Web.RunDetailLive do
 
               <div :if={clarify_exhausted_evidence(f)} class="clarify-block" data-round="exhausted">
                 {clarify_exhausted_label(f)}
+              </div>
+            </div>
+
+            <div :if={row = issue_row(f)} data-issue>
+              <div class="run-context-label">Issue</div>
+              <div class="issue-row">
+                <a :if={row.url} class="issue-number" href={row.url}>{row.number}</a>
+                <span :if={!row.url} class="issue-number">{row.number}</span>
+                <span class="issue-title cell-truncate" title={row.title}>{row.title}</span>
               </div>
             </div>
 
@@ -506,6 +539,7 @@ defmodule Autonomous.Web.RunDetailLive do
   # leaked its `__given__` bookkeeping key onto the page.
   attr(:run, :map, required: true)
   attr(:settings, :map, required: true)
+  attr(:sources, :map, default: nil)
   attr(:amendments, :list, required: true)
 
   defp run_header(assigns) do
@@ -556,7 +590,20 @@ defmodule Autonomous.Web.RunDetailLive do
         </div>
       </div>
 
-      <.record_block label="run settings" fields={RunSettingsView.rows(@settings)} />
+      <div class="record-block" data-run-settings>
+        <div class="record-block-label">run settings</div>
+        <dl class="record-block-fields">
+          <%= for {key, value, source} <- RunSettingsView.rows(@settings, @sources) do %>
+            <dt>{key}</dt>
+            <dd data-source={source && Atom.to_string(source)}>
+              {value}
+              <span :if={source} class="run-context-chip" data-source-label>
+                {SettingSource.label(source)}
+              </span>
+            </dd>
+          <% end %>
+        </dl>
+      </div>
 
       <div :if={@amendments != []} data-amendments>
         <div class="run-context-label">Amendments</div>
@@ -591,6 +638,9 @@ defmodule Autonomous.Web.RunDetailLive do
 
   defp format_legacy_reason({:empty_checkpoint, phase}), do: "#{phase} committed no change"
 
+  defp format_legacy_reason({:needs_human, {:missing_dependencies, _}} = reason),
+    do: Autonomous.Report.format_reason(reason)
+
   defp format_legacy_reason({:backgrounded_command, _, _} = reason),
     do: Autonomous.Report.format_reason(reason)
 
@@ -601,4 +651,28 @@ defmodule Autonomous.Web.RunDetailLive do
     do: Autonomous.Report.format_reason(reason)
 
   defp format_legacy_reason(reason), do: inspect(reason)
+
+  # 065: a figure that is not a provider-reported one says how it was known. A reported
+  # (`:actual`) or pre-065 record renders exactly as before.
+  # 066: the harness an attempt ran on. A row written before 066 (no key, or `nil`) ran on the
+  # built-in default harness, the only one that existed.
+  defp attempt_harness(attempt),
+    do: Map.get(attempt, :harness) || HarnessCatalog.default_name()
+
+  # An attempt of a harness this build no longer ships shows its recorded name.
+  defp attempt_harness_label(attempt) do
+    name = attempt_harness(attempt)
+
+    case HarnessCatalog.fetch(name) do
+      {:ok, description} -> description.label
+      _ -> name
+    end
+  end
+
+  defp cost_kind_suffix(attempt) do
+    case Map.get(attempt, :cost_kind) do
+      kind when kind in [:tokens, :estimate] -> " (#{Cost.label(kind)})"
+      _ -> ""
+    end
+  end
 end

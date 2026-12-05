@@ -5,7 +5,7 @@ defmodule Autonomous.PersistenceFailureTest do
   # breaker instead (018, contracts/persistence-failure.md § Test plan, SC-013).
   use Autonomous.StoreCase, async: false
 
-  alias Autonomous.{Coordinator, Feature, FeatureRunner, RepoIdentity, RunContext}
+  alias Autonomous.{Coordinator, FakeAcp, Feature, FeatureRunner, RepoIdentity, RunContext}
 
   @coordinator Autonomous.Coordinator
 
@@ -172,7 +172,6 @@ defmodule Autonomous.PersistenceFailureTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["add", "-A"])
     git!(repo, ["commit", "-q", "-m", "base"])
 
@@ -182,42 +181,18 @@ defmodule Autonomous.PersistenceFailureTest do
     wt
   end
 
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(_prompt, _options) do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => "Phase completed."}},
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "s",
-            result: "Phase completed.",
-            is_error: false,
-            total_cost_usd: 0.01
-          },
-          raw: %{}
-        }
-      ]
-    end
-  end
-
   @tag :integration
   test "a store failure between phases halts the feature after the phase that completed, not mid-phase" do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
+    FakeAcp.configure(%{
+      sessions: [
+        %{
+          steps: [%{phase_artifacts: true}, %{text: "Phase completed."}, %{usage: %{cost: 0.01}}],
+          stop_reason: "end_turn"
+        }
+      ]
+    })
 
-    on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-    end)
+    on_exit(&FakeAcp.reset/0)
 
     run_key = open_run("o:persistence-failure-feature-runner", ["001"])
     wt = scaffolded_worktree()

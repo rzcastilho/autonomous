@@ -8,6 +8,7 @@ defmodule Autonomous.Store.Writer do
   the error is returned — no function raises into the caller (FR-010).
   """
 
+  alias Autonomous.CredentialMask
   alias Autonomous.Store.{Health, Ids, Migrations, Mnesia, Records}
 
   @terminal_statuses [:done, :escalated, :halted, :failed, :ended_by_supersession]
@@ -34,9 +35,13 @@ defmodule Autonomous.Store.Writer do
           ],
           required(:settings) => map(),
           required(:scope) => term(),
-          required(:layout) => map()
+          required(:layout) => map(),
+          optional(:sources) => %{binary() => binary()} | nil
         }) :: {:ok, binary()} | {:error, term()}
-  def open_run(repo_id, %{features: features, settings: settings, scope: scope, layout: layout})
+  def open_run(
+        repo_id,
+        %{features: features, settings: settings, scope: scope, layout: layout} = attrs
+      )
       when is_binary(repo_id) do
     run_transaction(fn ->
       seq = next_seq!(repo_id)
@@ -47,7 +52,7 @@ defmodule Autonomous.Store.Writer do
 
       now = DateTime.utc_now()
 
-      Mnesia.write(
+      write_masked(
         Records.encode(%Records.Run{
           key: run_key,
           repo_id: repo_id,
@@ -70,16 +75,17 @@ defmodule Autonomous.Store.Writer do
         })
       )
 
-      Mnesia.write(
+      write_masked(
         Records.encode(%Records.RunSettings{
           run_key: run_key,
           settings: settings,
-          captured_at: now
+          captured_at: now,
+          sources: Map.get(attrs, :sources)
         })
       )
 
       Enum.each(features, fn f ->
-        Mnesia.write(
+        write_masked(
           Records.encode(%Records.FeatureRun{
             key: Ids.feature_key(repo_id, run_id, f.feature_id),
             run_key: run_key,
@@ -97,7 +103,8 @@ defmodule Autonomous.Store.Writer do
             started_at: nil,
             ended_at: nil,
             spec_number: nil,
-            attachments: attachment_records(f)
+            attachments: attachment_records(f),
+            issue: issue_record(f)
           })
         )
       end)
@@ -130,7 +137,7 @@ defmodule Autonomous.Store.Writer do
 
         case Mnesia.read(:speckit_feature_run, key, :write) do
           [] ->
-            Mnesia.write(
+            write_masked(
               Records.encode(%Records.FeatureRun{
                 key: key,
                 run_key: run_key,
@@ -148,7 +155,8 @@ defmodule Autonomous.Store.Writer do
                 started_at: nil,
                 ended_at: nil,
                 spec_number: nil,
-                attachments: attachment_records(f)
+                attachments: attachment_records(f),
+                issue: issue_record(f)
               })
             )
 
@@ -159,6 +167,15 @@ defmodule Autonomous.Store.Writer do
 
       :ok
     end)
+  end
+
+  # 051: the issue link as a plain map (`nil`/absent ⇒ `nil`, "no issue").
+  defp issue_record(f) do
+    case Map.get(f, :issue) do
+      %Autonomous.Issue.Link{} = l -> Autonomous.Issue.Link.to_record(l)
+      %{} = m -> m
+      _ -> nil
+    end
   end
 
   # 047: the manifest as plain maps (`nil`/absent ⇒ `[]`, "no attachments").
@@ -194,7 +211,7 @@ defmodule Autonomous.Store.Writer do
 
       feature_key = Ids.feature_key(repo_id, run_id, attempt.feature_id)
 
-      Mnesia.write(
+      write_masked(
         Records.encode(%Records.PhaseAttempt{
           attempt_id: attempt_id,
           run_key: run_key,
@@ -213,7 +230,8 @@ defmodule Autonomous.Store.Writer do
           substep: Map.get(attempt, :substep),
           session_id: Map.get(attempt, :session_id),
           error: Map.get(attempt, :error),
-          conversations: Map.get(attempt, :conversations, [])
+          conversations: Map.get(attempt, :conversations, []),
+          harness: Map.get(attempt, :harness)
         })
       )
 
@@ -248,7 +266,7 @@ defmodule Autonomous.Store.Writer do
       feature_key = Ids.feature_key(repo_id, run_id, r.feature_id)
       attempt_id = Ids.attempt_id(repo_id, run_id, r.feature_id, :auto_remediation, r.ordinal)
 
-      Mnesia.write(
+      write_masked(
         Records.encode(%Records.PhaseAttempt{
           attempt_id: attempt_id,
           run_key: run_key,
@@ -267,11 +285,12 @@ defmodule Autonomous.Store.Writer do
           substep: Map.get(pa, :substep),
           session_id: Map.get(pa, :session_id),
           error: Map.get(pa, :error),
-          conversations: Map.get(pa, :conversations, [])
+          conversations: Map.get(pa, :conversations, []),
+          harness: Map.get(pa, :harness)
         })
       )
 
-      Mnesia.write(
+      write_masked(
         Records.encode(%Records.RemediationAttempt{
           id: Ids.ordinal_id(repo_id, run_id, r.feature_id, r.ordinal),
           run_key: run_key,
@@ -335,7 +354,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_feature_run, tuple) do
             {:ok, feature} ->
-              Mnesia.write(
+              write_masked(
                 Records.encode(%{
                   feature
                   | status: :running,
@@ -386,7 +405,7 @@ defmodule Autonomous.Store.Writer do
                   pr_description: Keyword.get(opts, :pr_description) || feature.pr_description
               }
 
-              Mnesia.write(Records.encode(updated))
+              write_masked(Records.encode(updated))
               if status == :done, do: Mnesia.delete(:speckit_checkpoint, feature_key)
               :ok
 
@@ -417,7 +436,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_feature_run, tuple) do
             {:ok, feature} ->
-              Mnesia.write(Records.encode(%{feature | pr_url: url}))
+              write_masked(Records.encode(%{feature | pr_url: url}))
               :ok
 
             {:error, damaged} ->
@@ -445,7 +464,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_feature_run, tuple) do
             {:ok, %Records.FeatureRun{spec_number: nil} = feature} ->
-              Mnesia.write(Records.encode(%{feature | spec_number: n}))
+              write_masked(Records.encode(%{feature | spec_number: n}))
               :ok
 
             {:ok, %Records.FeatureRun{spec_number: existing}} ->
@@ -484,13 +503,13 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_feature_run, tuple) do
             {:ok, feature} ->
-              Mnesia.write(Records.encode(%{feature | status: :awaiting_answers}))
+              write_masked(Records.encode(%{feature | status: :awaiting_answers}))
 
               seq = next_clarify_seq(run_key, feature_id)
               started_at = DateTime.utc_now()
               deadline_at = DateTime.add(started_at, round_info.answer_timeout_s, :second)
 
-              Mnesia.write(
+              write_masked(
                 Records.encode(%Records.ClarifyRound{
                   key: Ids.ordinal_id(repo_id, run_id, feature_id, seq),
                   run_key: run_key,
@@ -541,7 +560,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_feature_run, tuple) do
             {:ok, feature} ->
-              Mnesia.write(Records.encode(%{feature | status: :running}))
+              write_masked(Records.encode(%{feature | status: :running}))
               :ok
 
             {:error, damaged} ->
@@ -577,7 +596,7 @@ defmodule Autonomous.Store.Writer do
               now = DateTime.utc_now()
 
               if DateTime.compare(now, deadline_at) == :lt do
-                Mnesia.write(
+                write_masked(
                   Records.encode(%{
                     round
                     | outcome: :answered,
@@ -624,7 +643,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_clarify_round, tuple) do
             {:ok, %Records.ClarifyRound{outcome: :open} = round} ->
-              Mnesia.write(
+              write_masked(
                 Records.encode(%{round | outcome: outcome, closed_at: DateTime.utc_now()})
               )
 
@@ -656,7 +675,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_clarify_round, tuple) do
             {:ok, round} ->
-              Mnesia.write(Records.encode(%{round | applied_at: round.applied_at || applied_at}))
+              write_masked(Records.encode(%{round | applied_at: round.applied_at || applied_at}))
               :ok
 
             {:error, damaged} ->
@@ -687,7 +706,7 @@ defmodule Autonomous.Store.Writer do
             {:ok, feature} ->
               questions_raw = close_open_round(run_key, feature_id)
 
-              Mnesia.write(
+              write_masked(
                 Records.encode(%{
                   feature
                   | status: :escalated,
@@ -698,7 +717,7 @@ defmodule Autonomous.Store.Writer do
 
               ordinal = next_escalation_ordinal(run_key, feature_id)
 
-              Mnesia.write(
+              write_masked(
                 Records.encode(%Records.Escalation{
                   id: Ids.ordinal_id(repo_id, run_id, feature_id, ordinal),
                   run_key: run_key,
@@ -739,7 +758,7 @@ defmodule Autonomous.Store.Writer do
         nil
 
       %Records.ClarifyRound{} = round ->
-        Mnesia.write(
+        write_masked(
           Records.encode(%{round | outcome: :interrupted, closed_at: DateTime.utc_now()})
         )
 
@@ -756,7 +775,7 @@ defmodule Autonomous.Store.Writer do
     run_transaction(fn ->
       ordinal = next_escalation_ordinal(run_key, escalation.feature_id)
 
-      Mnesia.write(
+      write_masked(
         Records.encode(%Records.Escalation{
           id: Ids.ordinal_id(repo_id, run_id, escalation.feature_id, ordinal),
           run_key: run_key,
@@ -783,7 +802,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_escalation, tuple) do
             {:ok, escalation} ->
-              Mnesia.write(Records.encode(%{escalation | resolution: resolution}))
+              write_masked(Records.encode(%{escalation | resolution: resolution}))
               :ok
 
             {:error, damaged} ->
@@ -802,7 +821,7 @@ defmodule Autonomous.Store.Writer do
     run_transaction(fn ->
       ordinal = next_amendment_ordinal(run_key)
 
-      Mnesia.write(
+      write_masked(
         Records.encode(%Records.SettingsAmendment{
           id: Ids.amendment_id(repo_id, run_id, ordinal),
           run_key: run_key,
@@ -832,7 +851,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_run, tuple) do
             {:ok, %Records.Run{state: :in_flight} = run} ->
-              Mnesia.write(
+              write_masked(
                 Records.encode(%{
                   run
                   | state: :parked,
@@ -857,6 +876,60 @@ defmodule Autonomous.Store.Writer do
   end
 
   @doc """
+  Record where a resumed run's settings came from (feature 059, contracts/store-schema-v11.md):
+  merges `updates` (string key => label) into the run's `sources`, one transaction. Keys not in
+  `updates` keep their stored entry; `settings` is never rewritten. A missing settings row aborts
+  `{:absent, run_key}`.
+  """
+  @spec record_resume_sources(run_key(), %{binary() => binary()}) :: :ok | {:error, term()}
+  def record_resume_sources(run_key, updates) when is_map(updates) do
+    run_transaction(fn ->
+      case Mnesia.read(:speckit_run_settings, run_key, :write) do
+        [tuple] ->
+          case Records.decode(:speckit_run_settings, tuple) do
+            {:ok, %Records.RunSettings{} = row} ->
+              write_masked(
+                Records.encode(%{row | sources: Map.merge(row.sources || %{}, updates)})
+              )
+
+              :ok
+
+            {:error, damaged} ->
+              Mnesia.abort(damaged)
+          end
+
+        [] ->
+          Mnesia.abort({:absent, run_key})
+      end
+    end)
+  end
+
+  @doc """
+  Put a run's `sources` back exactly as `sources` (including `nil`) — the undo of
+  `record_resume_sources/2` when the continue it belonged to fails to start (feature 035's
+  field-for-field re-park).
+  """
+  @spec replace_sources(run_key(), map() | nil) :: :ok | {:error, term()}
+  def replace_sources(run_key, sources) do
+    run_transaction(fn ->
+      case Mnesia.read(:speckit_run_settings, run_key, :write) do
+        [tuple] ->
+          case Records.decode(:speckit_run_settings, tuple) do
+            {:ok, %Records.RunSettings{} = row} ->
+              write_masked(Records.encode(%{row | sources: sources}))
+              :ok
+
+            {:error, damaged} ->
+              Mnesia.abort(damaged)
+          end
+
+        [] ->
+          Mnesia.abort({:absent, run_key})
+      end
+    end)
+  end
+
+  @doc """
   Resume a parked run (FR-019a), one transaction: `:parked -> :in_flight`,
   clearing `stopped_by`/`stopped_reason` — the same `run_id` continues rather
   than a new run opening.
@@ -868,7 +941,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_run, tuple) do
             {:ok, %Records.Run{state: :parked} = run} ->
-              Mnesia.write(
+              write_masked(
                 Records.encode(%{
                   run
                   | state: :in_flight,
@@ -907,7 +980,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_run, tuple) do
             {:ok, %Records.Run{state: :in_flight} = run} ->
-              Mnesia.write(
+              write_masked(
                 Records.encode(%{
                   run
                   | state: :parked,
@@ -960,7 +1033,7 @@ defmodule Autonomous.Store.Writer do
               :ok
 
             {:ok, run} ->
-              Mnesia.write(Records.encode(%{run | continue_restore_failure: value}))
+              write_masked(Records.encode(%{run | continue_restore_failure: value}))
               :ok
 
             {:error, damaged} ->
@@ -1000,7 +1073,7 @@ defmodule Autonomous.Store.Writer do
                   continue_restore_failure: nil
               }
 
-              Mnesia.write(Records.encode(updated))
+              write_masked(Records.encode(updated))
               mark_pending_never_started!(run_key)
               :ok
 
@@ -1038,7 +1111,7 @@ defmodule Autonomous.Store.Writer do
                   record_complete?: Keyword.get(opts, :record_complete?, true)
               }
 
-              Mnesia.write(Records.encode(updated))
+              write_masked(Records.encode(updated))
               :ok
 
             {:error, damaged} ->
@@ -1131,7 +1204,7 @@ defmodule Autonomous.Store.Writer do
         [tuple] ->
           case Records.decode(:speckit_run, tuple) do
             {:ok, run} ->
-              Mnesia.write(
+              write_masked(
                 Records.encode(%{run | record_complete?: false, halt_reason: halt_reason})
               )
 
@@ -1168,7 +1241,7 @@ defmodule Autonomous.Store.Writer do
         [] -> {1, nil, nil}
       end
 
-    Mnesia.write({:speckit_seq, repo_id, seq + 1, origin, local_path})
+    write_masked({:speckit_seq, repo_id, seq + 1, origin, local_path})
     seq
   end
 
@@ -1210,7 +1283,7 @@ defmodule Autonomous.Store.Writer do
     |> Enum.each(fn tuple ->
       case Records.decode(:speckit_feature_run, tuple) do
         {:ok, %Records.FeatureRun{status: :pending} = feature} ->
-          Mnesia.write(Records.encode(%{feature | status: :never_started}))
+          write_masked(Records.encode(%{feature | status: :never_started}))
 
         _ ->
           :ok
@@ -1221,7 +1294,7 @@ defmodule Autonomous.Store.Writer do
   end
 
   defp supersede_run!(%Records.Run{} = run, new_run_id) do
-    Mnesia.write(Records.encode(%{run | state: :superseded, superseded_by: new_run_id}))
+    write_masked(Records.encode(%{run | state: :superseded, superseded_by: new_run_id}))
 
     :speckit_feature_run
     |> Mnesia.index_read(run.key, :run_key)
@@ -1229,7 +1302,7 @@ defmodule Autonomous.Store.Writer do
       case Records.decode(:speckit_feature_run, tuple) do
         {:ok, %Records.FeatureRun{status: status} = feature}
         when status not in @terminal_statuses ->
-          Mnesia.write(
+          write_masked(
             Records.encode(%{
               feature
               | status: :ended_by_supersession,
@@ -1246,7 +1319,7 @@ defmodule Autonomous.Store.Writer do
   defp write_cost_entry(_id, _run_key, nil), do: :ok
 
   defp write_cost_entry(id, run_key, %{amount_usd: amount, kind: kind}) do
-    Mnesia.write(
+    write_masked(
       Records.encode(%Records.CostEntry{
         id: id,
         run_key: run_key,
@@ -1260,7 +1333,7 @@ defmodule Autonomous.Store.Writer do
   defp write_checkpoint(_run_key, _feature_key, nil), do: :ok
 
   defp write_checkpoint(run_key, feature_key, checkpoint) do
-    Mnesia.write(
+    write_masked(
       Records.encode(%Records.Checkpoint{
         key: feature_key,
         run_key: run_key,
@@ -1287,7 +1360,7 @@ defmodule Autonomous.Store.Writer do
       [tuple] ->
         case Records.decode(:speckit_feature_run, tuple) do
           {:ok, feature} ->
-            Mnesia.write(Records.encode(%{feature | advanced_with_findings: record}))
+            write_masked(Records.encode(%{feature | advanced_with_findings: record}))
 
           {:error, damaged} ->
             Mnesia.abort(damaged)
@@ -1301,7 +1374,7 @@ defmodule Autonomous.Store.Writer do
   defp write_transcript(_attempt_id, nil), do: :ok
 
   defp write_transcript(attempt_id, body) when is_binary(body) do
-    Mnesia.write(
+    write_masked(
       Records.encode(%Records.Transcript{
         attempt_id: attempt_id,
         body: body,
@@ -1349,4 +1422,14 @@ defmodule Autonomous.Store.Writer do
   end
 
   defp normalize_questions({:freeform, text}), do: {:freeform, text}
+
+  # The one edge every record passes through before it is stored (feature 060, FR-012): exact
+  # credential values — publishing and registry tokens — become `[masked:NAME]` in every
+  # session-text field (transcripts, failure reasons and excerpts, escalations, clarify
+  # rounds, checkpoints, park reasons). Ids, atoms and numbers are untouched. With no
+  # credential in the environment the record is written as is. Call only from inside a
+  # transaction, like `Mnesia.write/1`.
+  defp write_masked(record) when is_tuple(record) do
+    Mnesia.write(CredentialMask.mask(record, CredentialMask.pairs()))
+  end
 end

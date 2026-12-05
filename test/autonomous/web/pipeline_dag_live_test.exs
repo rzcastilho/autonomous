@@ -17,6 +17,9 @@ defmodule Autonomous.Web.PipelineDagLiveTest do
   @duplicate_dir Path.expand("../../fixtures/breakdown_duplicate", __DIR__)
 
   setup do
+    # Tests here feed views by hand; a reconcile tick would wipe that state.
+    Autonomous.ConsoleProjectionQuiet.quiet_reconcile()
+
     prior = %{
       repo: Application.get_env(:autonomous, :repo),
       breakdown_dir: Application.get_env(:autonomous, :breakdown_dir)

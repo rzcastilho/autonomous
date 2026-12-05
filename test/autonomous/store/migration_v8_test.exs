@@ -9,14 +9,16 @@ defmodule Autonomous.Store.MigrationV8Test do
     assert is_function(fun, 0)
   end
 
-  test "conversations is the last phase-attempt attribute and defaults the struct to nil" do
-    assert List.last(Schema.table(:speckit_phase_attempt).attributes) == :conversations
+  test "conversations precedes harness and defaults the struct to nil" do
+    assert Schema.table(:speckit_phase_attempt).attributes |> Enum.take(-2) ==
+             [:conversations, :harness]
+
     assert %Records.PhaseAttempt{}.conversations == nil
   end
 
   test "a v7 tuple plus a trailing nil decodes as a pre-040 attempt (conversations: nil)" do
     attrs = Schema.table(:speckit_phase_attempt).attributes
-    v7 = Enum.reject(attrs, &(&1 == :conversations))
+    v7 = Enum.reject(attrs, &(&1 in [:conversations, :harness]))
 
     tuple =
       List.to_tuple([
@@ -35,7 +37,10 @@ defmodule Autonomous.Store.MigrationV8Test do
           end)
       ])
 
-    migrated = Tuple.insert_at(tuple, tuple_size(tuple), nil)
+    migrated =
+      tuple
+      |> Tuple.insert_at(tuple_size(tuple), nil)
+      |> then(&Tuple.insert_at(&1, tuple_size(&1), nil))
 
     assert {:ok, %Records.PhaseAttempt{conversations: nil, phase: :plan}} =
              Records.decode(:speckit_phase_attempt, migrated)

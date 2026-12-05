@@ -29,6 +29,7 @@ defmodule Autonomous.FeatureRunner do
     Cost,
     Describe,
     FeatureAgent,
+    HarnessRoute,
     InteractiveClarify,
     NeedsHuman,
     PhaseResult,
@@ -140,6 +141,7 @@ defmodule Autonomous.FeatureRunner do
       start_task_phase: Keyword.get(opts, :start_task_phase),
       reset_implement_sessions: Keyword.get(opts, :reset_implement_sessions, false),
       remediation_settings: remediation_settings!(run_context),
+      run_context: run_context,
       run_key: run_key,
       stack_base: stack_base,
       # 029: the mode's settings, resolved once per run from the run's
@@ -169,7 +171,8 @@ defmodule Autonomous.FeatureRunner do
               phase: start_phase,
               resume_prompt: resume_prompt,
               remediation_prompt: remediation_prompt,
-              remediation_model: remediation_model
+              remediation_model: remediation_model,
+              run_context: run_context
             },
             timeout
           )
@@ -177,7 +180,7 @@ defmodule Autonomous.FeatureRunner do
         {status, reason, agent} =
           case maybe_run_remediation(pid, feature, timeout, remediation_prompt, run_key, engine) do
             {:error, agent} ->
-              {:failed, remediation_failure_reason(agent), agent}
+              remediation_terminal(agent)
 
             :ok ->
               loop(
@@ -197,7 +200,10 @@ defmodule Autonomous.FeatureRunner do
           end
 
         call(pid, "feature.finalize", %{status: status, reason: reason}, timeout)
-        {message, pr} = commit_message_and_pr(feature, status, worktree, layout, run_key, engine)
+
+        {message, pr} =
+          commit_message_and_pr(feature, status, worktree, layout, run_key, engine, run_context)
+
         handle_worktree(feature, status, reason, worktree, message, stack_base)
 
         if drained?(status, reason) do
@@ -266,7 +272,9 @@ defmodule Autonomous.FeatureRunner do
           false
         )
 
-      if agent.state.last_outcome == :error, do: {:error, agent}, else: :ok
+      if agent.state.last_outcome == :error or missing_dependencies?(agent),
+        do: {:error, agent},
+        else: :ok
     end
   end
 
@@ -380,6 +388,21 @@ defmodule Autonomous.FeatureRunner do
     do: {:session_died, {:remediation, 1}, d}
 
   defp remediation_failure_reason(_agent), do: :remediation_failed
+
+  # 063: a remediation session that named a missing dependency escalates the
+  # feature (the target phase never runs); any other failure stays `:failed`.
+  defp remediation_terminal(agent) do
+    case agent.state.last_signals do
+      %{missing_dependencies: names} ->
+        {:escalated, {:needs_human, {:missing_dependencies, names}}, agent}
+
+      _ ->
+        {:failed, remediation_failure_reason(agent), agent}
+    end
+  end
+
+  defp missing_dependencies?(agent),
+    do: match?(%{missing_dependencies: _}, agent.state.last_signals)
 
   # ---- loop ---------------------------------------------------------------
 
@@ -889,7 +912,13 @@ defmodule Autonomous.FeatureRunner do
   # already represents N sessions, not one. Every other phase is unchanged.
   defp run_step(pid, feature, :implement, step, timeout, worktree, layout, step_opts) do
     chunk_opts =
-      Map.take(step_opts, [:start_task_phase, :reset_implement_sessions, :run_key, :stack_base])
+      Map.take(step_opts, [
+        :start_task_phase,
+        :reset_implement_sessions,
+        :run_key,
+        :stack_base,
+        :run_context
+      ])
 
     run_chunked_phase(pid, feature, step, timeout, worktree, layout, chunk_opts)
   end
@@ -909,7 +938,8 @@ defmodule Autonomous.FeatureRunner do
       timeout: timeout,
       step: step,
       settings: Map.fetch!(step_opts, :remediation_settings),
-      run_key: Map.get(step_opts, :run_key)
+      run_key: Map.get(step_opts, :run_key),
+      run_context: Map.get(step_opts, :run_context)
     })
   end
 
@@ -940,7 +970,7 @@ defmodule Autonomous.FeatureRunner do
     meta = %{
       feature_id: feature.id,
       phase: :implement,
-      model: Config.model_for(:implement),
+      model: HarnessRoute.model_for(:implement, Map.get(chunk_opts, :run_context)),
       step: step
     }
 
@@ -982,6 +1012,7 @@ defmodule Autonomous.FeatureRunner do
   # reason reaches the checkpoint/console instead of that generic tuple.
   defp terminal_override(%{terminal_reason: {:halted, _} = t}), do: t
   defp terminal_override(%{terminal_reason: {:failed, _} = t}), do: t
+  defp terminal_override(%{terminal_reason: {:escalated, _} = t}), do: t
   defp terminal_override(_st), do: nil
 
   # Exhausted auto-remediation names itself in the gate's reason (FR-006,
@@ -1166,7 +1197,15 @@ defmodule Autonomous.FeatureRunner do
   # and the git history it describes always agree. Claude-authored via
   # `Describe.run/3` (019: every run publishes a PR, unconditionally). A
   # describe failure logs and falls back — never blocks.
-  defp commit_message_and_pr(feature, :done, %Worktree{} = wt, layout, run_key, engine) do
+  defp commit_message_and_pr(
+         feature,
+         :done,
+         %Worktree{} = wt,
+         layout,
+         run_key,
+         engine,
+         run_context
+       ) do
     fallback = "speckit: feature #{feature.id} pipeline artifacts (done)"
     started_at = DateTime.utc_now()
 
@@ -1179,12 +1218,14 @@ defmodule Autonomous.FeatureRunner do
 
     {described, capture} =
       try do
-        Describe.run_captured(feature, wt, layout, identity)
+        Describe.run_captured(feature, wt, layout, identity,
+          harness: HarnessRoute.resolve(:describe, run_context)
+        )
       after
         ContainerEngine.after_boundary(feature, :describe, engine)
       end
 
-    record_describe_attempt(run_key, feature, started_at, described, capture)
+    record_describe_attempt(run_key, feature, started_at, described, capture, run_context)
 
     case described do
       {:ok, d} ->
@@ -1197,7 +1238,7 @@ defmodule Autonomous.FeatureRunner do
     end
   end
 
-  defp commit_message_and_pr(feature, status, _wt, _layout, _run_key, _engine) do
+  defp commit_message_and_pr(feature, status, _wt, _layout, _run_key, _engine, _run_context) do
     {"speckit: feature #{feature.id} pipeline artifacts (#{status})", nil}
   end
 
@@ -1205,18 +1246,17 @@ defmodule Autonomous.FeatureRunner do
   # (ordinal 1) carrying its conversation ref(s) — but no cost entry, so run
   # spend is unchanged. Best-effort like the step itself: it never alters the
   # feature's status or the describe fallback.
-  defp record_describe_attempt(nil, _feature, _started_at, _described, _capture), do: :ok
+  defp record_describe_attempt(nil, _feature, _started_at, _described, _capture, _run_context),
+    do: :ok
 
-  defp record_describe_attempt(_run_key, _feature, _started_at, _described, %{
-         session: nil,
-         refs: []
-       }),
-       do: :ok
-
-  defp record_describe_attempt(run_key, feature, started_at, described, %{
-         session: session,
-         refs: refs
-       }) do
+  defp record_describe_attempt(
+         run_key,
+         feature,
+         started_at,
+         described,
+         %{session: session, refs: refs},
+         run_context
+       ) do
     ended_at = DateTime.utc_now()
     result = session || %PhaseResult{status: :error}
     {cost_amount, cost_kind} = describe_cost(result)
@@ -1233,7 +1273,8 @@ defmodule Autonomous.FeatureRunner do
           ended_at: ended_at,
           duration_ms: DateTime.diff(ended_at, started_at, :millisecond),
           outcome: if(match?({:ok, _}, described), do: :ok, else: :error),
-          model: Config.model_for(:describe),
+          model: HarnessRoute.model_for(:describe, run_context),
+          harness: HarnessRoute.resolve(:describe, run_context),
           cost_usd: cost_amount,
           cost_kind: cost_kind,
           session_id: result.session_id,
@@ -1328,6 +1369,7 @@ defmodule Autonomous.FeatureRunner do
       duration_ms: DateTime.diff(ended_at, started_at, :millisecond),
       outcome: st.last_outcome,
       model: model_for_record(phase, st),
+      harness: HarnessRoute.resolve(phase, Map.get(st, :run_context)),
       cost_usd: cost_amount,
       cost_kind: cost_kind,
       session_id: st.session_id,
@@ -1389,5 +1431,5 @@ defmodule Autonomous.FeatureRunner do
   # resolved) — recorded from agent state instead of raising on an unrouted
   # phase.
   defp model_for_record(:remediation, st), do: Map.get(st, :remediation_model) || "unspecified"
-  defp model_for_record(phase, _st), do: Config.model_for(phase)
+  defp model_for_record(phase, st), do: HarnessRoute.model_for(phase, Map.get(st, :run_context))
 end

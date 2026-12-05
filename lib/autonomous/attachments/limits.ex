@@ -11,6 +11,15 @@ defmodule Autonomous.Attachments.Limits do
           | {:too_large, non_neg_integer(), pos_integer()}
           | {:total_too_large, non_neg_integer(), pos_integer()}
 
+  @headroom 524_288
+
+  @doc """
+  Largest per-file size whose `Read` (base64 on one line, counted twice) fits `frame`
+  bytes with 512 KiB of headroom: `floor((frame - 512 KiB) / 2 * 3/4)` (feature 065, R10).
+  """
+  @spec max_file_bytes(pos_integer()) :: non_neg_integer()
+  def max_file_bytes(frame), do: max(div((frame - @headroom) * 3, 8), 0)
+
   @doc "Is `count` files within the per-run file cap?"
   @spec check_count(non_neg_integer(), pos_integer()) :: :ok | {:error, reason()}
   def check_count(count, max \\ Config.attachment_max_files()) do

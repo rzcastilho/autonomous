@@ -1,7 +1,7 @@
 defmodule Autonomous.ConversationRecorder do
   @moduledoc """
-  One temporary process per agent session (feature 040, R3): receives the raw
-  CLI frames the `SdkProxy` tap `send/2`s, and for each entry — in a single
+  One temporary process per agent session (feature 040, R3): receives the normalized
+  harness events `send/2`ed to it as `{:event, event}` (feature 065, format 3), and for each entry — in a single
   callback — masks credentials, assigns `seq`, pushes the catch-up window,
   appends to the conversation file and broadcasts on
   `"conversation:<id>"`. Serving `:catch_up` from the same mailbox is what makes
@@ -70,6 +70,9 @@ defmodule Autonomous.ConversationRecorder do
           entries: 0,
           error: nil,
           session_id: nil,
+          run: nil,
+          tokens: %{},
+          cost_usd: nil,
           stderr:
             StderrBound.new(Config.conversation_stderr_head(), Config.conversation_stderr_tail())
         }
@@ -77,7 +80,6 @@ defmodule Autonomous.ConversationRecorder do
         state =
           state
           |> emit(ConversationEntry.new(:start, start_body(identity, opts)))
-          |> emit(ConversationEntry.new(:prompt, %{"text" => Keyword.get(opts, :prompt, "")}))
 
         {:ok, state}
 
@@ -86,39 +88,21 @@ defmodule Autonomous.ConversationRecorder do
     end
   end
 
-  defp start_body(identity, opts),
-    do: Map.put(ConversationIdentity.to_map(identity), "model", Keyword.get(opts, :model))
+  defp start_body(identity, opts) do
+    identity
+    |> ConversationIdentity.to_map()
+    |> Map.put("model", Keyword.get(opts, :model))
+    |> Map.put("prompt", Keyword.get(opts, :prompt, ""))
+  end
 
   @impl true
-  def handle_info({:frame, frame}, state) do
-    state = note_session_id(state, frame)
-
-    {:noreply,
-     frame
-     |> ConversationEntry.from_frame()
-     |> Enum.reduce(state, &emit(&2, &1))}
+  def handle_info({:event, event}, state) do
+    {:noreply, record(note(state, event), event)}
   rescue
-    # Capture must never take anything down; an unprocessable frame is a gap we
+    # Capture must never take anything down; an unprocessable event is a gap we
     # report, not a crash.
     e -> {:noreply, %{state | error: state.error || {:frame_failed, Exception.message(e)}}}
   end
-
-  # CLI stderr (feature 043): the head is recorded as it arrives, the rest is
-  # held in a bounded tail and flushed at close.
-  def handle_info({:stderr, line}, state) when is_binary(line) do
-    case StderrBound.push(state.stderr, line) do
-      {:emit, line, bound} ->
-        {:noreply, emit(%{state | stderr: bound}, ConversationEntry.stderr(line))}
-
-      {:held, bound} ->
-        {:noreply, %{state | stderr: bound}}
-    end
-  rescue
-    e -> {:noreply, %{state | error: state.error || {:stderr_failed, Exception.message(e)}}}
-  end
-
-  def handle_info({:stderr, _other}, state),
-    do: {:noreply, %{state | error: state.error || {:stderr_failed, "non-binary stderr line"}}}
 
   def handle_info(_other, state), do: {:noreply, state}
 
@@ -134,14 +118,9 @@ defmodule Autonomous.ConversationRecorder do
   def handle_call({:close, outcome, session_id, drain?}, _from, state) do
     state =
       state
+      |> flush_run()
       |> flush_stderr()
-      |> emit(
-        ConversationEntry.new(:end, %{
-          "outcome" => ConversationOutcome.encode(outcome),
-          "session_id" => session_id || state.session_id,
-          "drain_requested" => drain? == true
-        })
-      )
+      |> emit(ConversationEntry.new(:end, end_body(state, outcome, session_id, drain?)))
 
     ConversationFile.close(state.handle)
     Registry.unregister(@registry, state.id)
@@ -176,11 +155,111 @@ defmodule Autonomous.ConversationRecorder do
   defp unwrap({:ok, entry}), do: {:ok, entry}
   defp unwrap(:not_in_window), do: :not_in_window
 
-  defp note_session_id(%{session_id: nil} = state, %{raw: %{"session_id" => sid}})
-       when is_binary(sid),
-       do: %{state | session_id: sid}
+  # The `end` entry: the outcome in the system's vocabulary plus the accounting the
+  # session reported (format 3). `cost_kind` is `reported` only when a usage event
+  # carried a cost; unknown stays absent, never zero.
+  defp end_body(state, outcome, session_id, drain?) do
+    encoded = ConversationOutcome.encode(outcome)
 
-  defp note_session_id(state, _frame), do: state
+    %{
+      "outcome" => encoded,
+      "status" => status(outcome),
+      "session_id" => session_id || state.session_id,
+      "drain_requested" => drain? == true
+    }
+    |> put_unless_empty("tokens", state.tokens)
+    |> put_unless_nil("cost_usd", state.cost_usd)
+    |> put_unless_nil("cost_kind", if(state.cost_usd, do: "reported"))
+    |> put_unless_nil("error", error_of(outcome))
+  end
+
+  defp status(:completed), do: "completed"
+  defp status(:deadline_exceeded), do: "deadline"
+  defp status(_failure), do: "failed"
+
+  defp error_of({:error, reason}) when is_binary(reason), do: reason
+  defp error_of({:error, reason}), do: inspect(reason)
+  defp error_of(_), do: nil
+
+  defp put_unless_empty(map, _key, value) when value == %{}, do: map
+  defp put_unless_empty(map, key, value), do: Map.put(map, key, value)
+
+  defp put_unless_nil(map, _key, nil), do: map
+  defp put_unless_nil(map, key, value), do: Map.put(map, key, value)
+
+  # ---- events ---------------------------------------------------------------
+
+  defp note(%{session_id: nil} = state, %{session_id: sid}) when is_binary(sid),
+    do: %{state | session_id: sid}
+
+  defp note(state, _event), do: state
+
+  # Contiguous deltas of one kind coalesce into one entry, flushed before any other
+  # entry is written (and at close).
+  defp record(state, %{type: type, payload: %{"text" => text}})
+       when type in [:output_text_delta, :thinking_delta] and is_binary(text) do
+    kind = if type == :output_text_delta, do: :text, else: :thinking
+
+    case state.run do
+      {^kind, parts} ->
+        %{state | run: {kind, [parts, text]}}
+
+      nil ->
+        %{state | run: {kind, [text]}}
+
+      _other ->
+        %{flush_run(state) | run: {kind, [text]}}
+    end
+  end
+
+  defp record(state, %{type: :stderr, payload: %{"line" => line}}) when is_binary(line) do
+    state = flush_run(state)
+
+    case StderrBound.push(state.stderr, line) do
+      {:emit, line, bound} -> emit(%{state | stderr: bound}, ConversationEntry.stderr(line))
+      {:held, bound} -> %{state | stderr: bound}
+    end
+  end
+
+  defp record(state, %{type: :usage, payload: payload} = event) do
+    state = flush_run(state)
+    state = tally(state, payload)
+    Enum.reduce(ConversationEntry.from_event(event), state, &emit(&2, &1))
+  end
+
+  defp record(state, event) do
+    case ConversationEntry.from_event(event) do
+      [] -> state
+      entries -> Enum.reduce(entries, flush_run(state), &emit(&2, &1))
+    end
+  end
+
+  defp flush_run(%{run: nil} = state), do: state
+
+  defp flush_run(%{run: {kind, parts}} = state) do
+    text = IO.iodata_to_binary(parts)
+    emit(%{state | run: nil}, ConversationEntry.run(kind, text))
+  end
+
+  @token_fields ~w(input_tokens output_tokens cache_read_input_tokens cache_creation_input_tokens)
+
+  defp tally(state, payload) do
+    tokens =
+      Enum.reduce(@token_fields, state.tokens, fn f, acc ->
+        case payload[f] do
+          n when is_number(n) -> Map.update(acc, f, n, &(&1 + n))
+          _ -> acc
+        end
+      end)
+
+    cost =
+      case payload["cost_usd"] do
+        n when is_number(n) -> (state.cost_usd || 0) + n
+        _ -> state.cost_usd
+      end
+
+    %{state | tokens: tokens, cost_usd: cost}
+  end
 
   # Mask → seq → window → append → broadcast, one entry at a time.
   defp emit(state, %ConversationEntry{} = entry) do

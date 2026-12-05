@@ -18,6 +18,7 @@ defmodule Autonomous.ContainerEngineCliTest do
     File.mkdir_p!(xdg)
     File.mkdir_p!(repo)
     {_, 0} = System.cmd("git", ["init", "-q", repo])
+    Autonomous.TargetFileCase.seed!(repo)
     on_exit(fn -> File.rm_rf!(base) end)
 
     docker = StubDocker.install(base, opts)
@@ -36,47 +37,46 @@ defmodule Autonomous.ContainerEngineCliTest do
     System.cmd("sh", [@wrapper | args], env: env, stderr_to_stdout: true)
   end
 
-  defp argvs(ctx), do: StubDocker.argvs(ctx.docker)
+  # The viewer needs `desktop = true` in the target file since feature 055.
+  defp declare_desktop(ctx) do
+    Autonomous.TargetFileCase.write_target_file(
+      ctx.repo,
+      "version = 1\n[image.capabilities]\ndesktop = true\n",
+      commit: true
+    )
+  end
+
+  defp declare_docker(ctx, extra \\ "") do
+    Autonomous.TargetFileCase.write_target_file(
+      ctx.repo,
+      "version = 1\n[image.capabilities]\ndocker = true\n" <> extra,
+      commit: true
+    )
+  end
+
+  # Feature 053 adds a target-image start step; this suite asserts the older contracts.
+  defp argvs(ctx), do: StubDocker.argvs_without_target_image(ctx.docker)
 
   defp index(argvs, fragment), do: Enum.find_index(argvs, &String.contains?(&1, fragment))
 
   describe "build" do
-    test "--docker passes WITH_DOCKER=1, adds the engine overlay and also builds the engine image" do
-      ctx = setup_env()
-      assert {_, 0} = run(ctx, ["build", "--docker"])
-
-      assert argvs(ctx) == [
-               "compose -p autonomous-bootstrap #{@files} build dev engine"
-             ]
-
-      assert StubDocker.calls(ctx.docker) =~ "env WITH_DOCKER=[1] SEGMENT=[bootstrap]"
-    end
-
-    test "--docker --release builds both agent images and the engine" do
-      ctx = setup_env()
-      assert {_, 0} = run(ctx, ["build", "--release", "--docker"])
-      assert ["compose -p autonomous-bootstrap " <> rest] = argvs(ctx)
-      assert rest =~ "build dev release engine"
-    end
-
-    test "without --docker the call is exactly the pre-046 one and WITH_DOCKER is unset" do
+    test "build has no engine service, overlay or build input (feature 064)" do
       ctx = setup_env()
       assert {_, 0} = run(ctx, ["build"])
       assert argvs(ctx) == ["compose -p autonomous-bootstrap -f compose.yaml build dev"]
       assert StubDocker.calls(ctx.docker) =~ "env WITH_DOCKER=[] SEGMENT=[]"
       refute StubDocker.calls(ctx.docker) =~ "engine"
+
+      ctx = setup_env()
+      assert {_, 0} = run(ctx, ["build", "--release"])
+      assert argvs(ctx) == ["compose -p autonomous-bootstrap -f compose.yaml build dev release"]
     end
 
-    test "Compose older than 2.24.4 refuses --docker with exit 3" do
-      ctx = setup_env(compose_version: "2.20.0")
-      assert {out, 3} = run(ctx, ["build", "--docker"])
-      assert out =~ "2.24.4"
+    test "--docker is retired on build" do
+      ctx = setup_env()
+      assert {out, 2} = run(ctx, ["build", "--docker"])
+      assert out =~ "retired option(s) --docker: declare image.capabilities.docker"
       assert argvs(ctx) == []
-    end
-
-    test "a development Compose version string (v2.36.0-desktop.1) is accepted" do
-      ctx = setup_env(compose_version: "v2.36.0-desktop.1")
-      assert {_, 0} = run(ctx, ["build", "--docker"])
     end
   end
 
@@ -99,30 +99,45 @@ defmodule Autonomous.ContainerEngineCliTest do
       end
     end
 
-    test "usage lists --docker and --engine and the new exit codes' options" do
+    test "usage lists --engine but no longer --docker" do
       ctx = setup_env()
       assert {out, 2} = run(ctx, ["help"])
-      assert out =~ "--docker"
+      refute out =~ ~r/^\s+--docker\b/m
       assert out =~ "--engine"
+    end
+
+    test "--docker is the retired refusal on shell, console and release" do
+      for cmd <- ~w(shell console release) do
+        ctx = setup_env()
+        assert {out, 2} = run(ctx, [cmd, "--target", ctx.repo, "--docker"])
+        assert out =~ "retired option(s) --docker: declare image.capabilities.docker"
+        assert argvs(ctx) == []
+      end
     end
   end
 
-  describe "console --docker start sequence" do
+  describe "console with docker = true start sequence" do
     defp console(ctx, extra \\ [], env \\ []),
       do: run(ctx, ["console", "--target", ctx.repo] ++ extra, env)
+
+    # The sidecar is declared in the target file (feature 064): there is no flag.
+    defp docker_console(ctx, extra \\ [], env \\ []) do
+      declare_docker(ctx)
+      console(ctx, extra, env)
+    end
 
     test "preconditions, then the sidecar alone, then the agent, with the overlay only after the identity lookup" do
       ctx =
         setup_env(agent_exit: 78, agent_logs: "autonomous: the container engine did not answer")
 
-      assert {_, 78} = console(ctx, ["--docker"])
+      assert {_, 78} = docker_console(ctx)
       a = argvs(ctx)
 
       identity = index(a, " identity")
       refute Enum.at(a, identity) =~ "compose.engine.yaml"
 
       engine_image = index(a, "image inspect autonomous-engine:local")
-      client = index(a, "run --rm --entrypoint sh autonomous-dev:local -c")
+      client = index(a, "run --rm --entrypoint sh autonomous-target-#{@segment}:")
 
       sidecar =
         index(a, "#{@files} up -d --no-build --pull never --wait --wait-timeout 60 engine")
@@ -138,45 +153,50 @@ defmodule Autonomous.ContainerEngineCliTest do
 
     test "AUTONOMOUS_ENGINE_TIMEOUT is the --wait-timeout bound" do
       ctx = setup_env(agent_exit: 78)
-      console(ctx, ["--docker"], [{"AUTONOMOUS_ENGINE_TIMEOUT", "7"}])
+      docker_console(ctx, [], [{"AUTONOMOUS_ENGINE_TIMEOUT", "7"}])
       assert Enum.any?(argvs(ctx), &(&1 =~ "--wait --wait-timeout 7 engine"))
     end
 
     test "the instance segment reaches Compose for the storage-volume label" do
       ctx = setup_env(agent_exit: 78)
-      console(ctx, ["--docker"])
+      docker_console(ctx)
       assert StubDocker.calls(ctx.docker) =~ "SEGMENT=[#{@segment}]"
     end
 
     test "an image without the docker client is refused with 5 before any container or volume" do
       ctx = setup_env(client: 1)
-      assert {out, 5} = console(ctx, ["--docker"])
+      assert {out, 5} = docker_console(ctx)
       assert out =~ "no docker client"
-      assert out =~ "build --docker"
+      assert out =~ "image.capabilities.docker"
+      refute out =~ "build --docker"
       a = argvs(ctx)
       refute Enum.any?(a, &(&1 =~ " up "))
       refute Enum.any?(a, &(&1 =~ "volume create"))
     end
 
-    test "a missing engine image is refused with 5 before any container or volume" do
-      ctx = setup_env(missing_images: ["autonomous-engine:local"])
-      assert {out, 5} = console(ctx, ["--docker"])
-      assert out =~ "autonomous-engine:local not found"
-      refute Enum.any?(argvs(ctx), &(&1 =~ " up "))
+    test "a missing local engine image is built on demand before the sidecar starts" do
+      ctx = setup_env(agent_exit: 78, missing_images: ["autonomous-engine:local"])
+      assert {out, 78} = docker_console(ctx)
+      assert out =~ "autonomous-engine:local building"
+      a = StubDocker.argvs(ctx.docker)
+      build = index(a, "build --progress=plain --target engine")
+      sidecar = index(a, "--wait --wait-timeout 60 engine")
+      assert build && sidecar && build < sidecar
+      refute out =~ "build --docker"
     end
 
     test "Compose older than 2.24.4 is refused with 3 before any docker call" do
       ctx = setup_env(compose_version: "2.20.0")
-      assert {out, 3} = console(ctx, ["--docker"])
+      assert {out, 3} = docker_console(ctx)
       assert out =~ "2.24.4"
-      assert argvs(ctx) == []
+      assert Enum.reject(argvs(ctx), &(&1 =~ "info --format")) == []
     end
 
     test "a sidecar the host refuses to run privileged is removed and refused with 77" do
       ctx =
         setup_env(engine_up: {1, "Error response from daemon: privileged mode is forbidden"})
 
-      assert {out, 77} = console(ctx, ["--docker"])
+      assert {out, 77} = docker_console(ctx)
       assert out =~ "privileged container"
       assert out =~ "Docker Desktop"
       a = argvs(ctx)
@@ -193,7 +213,7 @@ defmodule Autonomous.ContainerEngineCliTest do
           engine_logs: "rootlesskit: operation not permitted"
         )
 
-      assert {_, 77} = console(ctx, ["--docker"])
+      assert {_, 77} = docker_console(ctx)
     end
 
     test "an engine that never becomes healthy is removed and refused with 78, naming the log and the remedy" do
@@ -203,7 +223,7 @@ defmodule Autonomous.ContainerEngineCliTest do
           engine_logs: "dockerd: no space left on device"
         )
 
-      assert {out, 78} = console(ctx, ["--docker"])
+      assert {out, 78} = docker_console(ctx)
       assert out =~ "no space left on device"
       assert out =~ "within 60s"
       assert out =~ "reset-cache --target"
@@ -216,7 +236,7 @@ defmodule Autonomous.ContainerEngineCliTest do
 
     test "the sidecar failing on a busy console port keeps today's exit 76" do
       ctx = setup_env(engine_up: {1, "Bind for 127.0.0.1:4000 failed: port is already allocated"})
-      assert {out, 76} = console(ctx, ["--docker"], [])
+      assert {out, 76} = docker_console(ctx, [], [])
       assert out =~ "already in use"
       assert index(argvs(ctx), "rm -sf engine")
     end
@@ -228,7 +248,7 @@ defmodule Autonomous.ContainerEngineCliTest do
           agent_logs: "autonomous: the container engine did not answer within 60s"
         )
 
-      assert {out, 78} = console(ctx, ["--docker"])
+      assert {out, 78} = docker_console(ctx)
       assert out =~ "did not answer"
       downs = Enum.filter(argvs(ctx), &(&1 =~ " down"))
       assert [down] = downs
@@ -238,23 +258,31 @@ defmodule Autonomous.ContainerEngineCliTest do
 
     test "release --docker uses the release image and service" do
       ctx = setup_env(agent_exit: 78)
-      run(ctx, ["release", "--target", ctx.repo, "--docker"])
+      declare_docker(ctx)
+      run(ctx, ["release", "--target", ctx.repo])
       a = argvs(ctx)
       assert index(a, "image inspect autonomous-release:local")
-      assert index(a, "run --rm --entrypoint sh autonomous-release:local -c")
+      assert index(a, "run --rm --entrypoint sh autonomous-target-#{@segment}:")
       assert index(a, "#{@files} up -d --no-build --pull never release")
     end
 
     test "--viewer with --docker swaps in the engine viewer overlay" do
       ctx = setup_env(agent_exit: 78)
-      console(ctx, ["--docker", "--viewer"])
+
+      Autonomous.TargetFileCase.write_target_file(
+        ctx.repo,
+        "version = 1\n[image.capabilities]\ndesktop = true\ndocker = true\n",
+        commit: true
+      )
+
+      console(ctx, ["--viewer"])
       up = Enum.find(argvs(ctx), &(&1 =~ "--wait-timeout"))
       assert up =~ "-f compose.engine.yaml -f compose.engine-viewer.yaml"
       refute Enum.any?(argvs(ctx), &(&1 =~ "compose.desktop-viewer.yaml" and &1 =~ " up "))
     end
   end
 
-  describe "console without --docker is unchanged" do
+  describe "console without docker = true is unchanged" do
     test "no engine image check, no client check, no overlay, no --wait, no sidecar teardown" do
       ctx = setup_env(agent_exit: 78)
       assert {_, 78} = console(ctx)
@@ -275,6 +303,7 @@ defmodule Autonomous.ContainerEngineCliTest do
 
     test "--viewer still adds the desktop viewer overlay" do
       ctx = setup_env(agent_exit: 78)
+      declare_desktop(ctx)
       console(ctx, ["--viewer"])
 
       assert Enum.any?(
@@ -284,10 +313,11 @@ defmodule Autonomous.ContainerEngineCliTest do
     end
   end
 
-  describe "shell --docker" do
+  describe "shell with docker = true" do
     test "starts the sidecar, runs the session without exec, and removes the sidecar afterwards" do
       ctx = setup_env()
-      assert {_, 0} = run(ctx, ["shell", "--target", ctx.repo, "--docker"])
+      declare_docker(ctx)
+      assert {_, 0} = run(ctx, ["shell", "--target", ctx.repo])
       a = argvs(ctx)
 
       sidecar = index(a, "--wait --wait-timeout 60 engine")
@@ -301,13 +331,14 @@ defmodule Autonomous.ContainerEngineCliTest do
 
     test "a refused sidecar never reaches the session and is still removed" do
       ctx = setup_env(engine_up: {1, "privileged mode is forbidden"})
-      assert {_, 77} = run(ctx, ["shell", "--target", ctx.repo, "--docker"])
+      declare_docker(ctx)
+      assert {_, 77} = run(ctx, ["shell", "--target", ctx.repo])
       a = argvs(ctx)
       assert index(a, "rm -sf engine")
       refute index(a, " run --rm -T dev shell")
     end
 
-    test "without --docker the session is the pre-046 foreground run with --service-ports" do
+    test "without docker = true the session is the pre-046 foreground run with --service-ports" do
       ctx = setup_env()
       assert {_, 0} = run(ctx, ["shell", "--target", ctx.repo])
       a = argvs(ctx)
@@ -434,12 +465,12 @@ defmodule Autonomous.ContainerEngineCliTest do
       assert out =~ "could not remove volume v"
     end
 
-    test "combines with --volume: both are handled, declared volumes via the declaration" do
+    test "combines with --volume: both are handled, declared volumes via the target file" do
       ctx = setup_env(engine_ls: ["autonomous-t-1a2b_autonomous-engine"])
-      decl = Path.join([ctx.xdg, "autonomous", "targets", "t-1a2b", "volumes.toml"])
-      File.mkdir_p!(Path.dirname(decl))
 
-      File.write!(decl, """
+      File.write!(Path.join(ctx.repo, ".autonomous.toml"), """
+      version = 1
+
       [[volume]]
       name = "cache"
       path = "/var/lib/autonomous/volumes/cache"

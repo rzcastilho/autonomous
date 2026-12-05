@@ -3,13 +3,19 @@
 # contracts/compose-services.md. Identity is derived only in Elixir
 # (`mix autonomous.instance`); this script never recomputes it.
 #
-#   dev image:     entrypoint <shell|console|test [mix test args]|segment|identity>
-#   release image: entrypoint <release|segment|identity>
+#   dev image:     entrypoint <shell|console|test [mix test args]|segment|identity|init-session>
+#   release image: entrypoint <release|segment|identity|init-session>
 #
 # The image decides the shape: the release image carries /app/bin/autonomous and
 # no mise; the dev image is the opposite.
 #
-# Exit codes: 75 = target already served by another instance (lock held).
+# `init-session` (feature 061) is the one-off container of `scripts/autonomous init`: the same
+# pre-VM steps a session needs, then `Autonomous.Init.Cli.main/0`; no instance lock, no
+# instance.json, no cookie, no display. Inputs: AUTONOMOUS_INIT_STATE, AUTONOMOUS_INIT_ATTEMPT (1, 2, or publish: feature 062, the container that
+# pushes and opens the pull request, no session).
+#
+# Exit codes: 75 = target already served by another instance (lock held); 2 = init-session
+# inputs missing or invalid.
 set -eu
 
 cmd="${1:-shell}"
@@ -21,6 +27,109 @@ export SHELL="${SHELL:-/bin/sh}"
 say() { printf 'autonomous: %s\n' "$*" >&2; }
 warn() { printf 'autonomous: warning: %s\n' "$*" >&2; }
 die() { say "$*"; exit 1; }
+
+# ---- Target image PATH (feature 053) -------------------------------------------------
+# The target image puts its managers' `path` directories first in the image PATH and lists
+# them in AUTONOMOUS_TARGET_PATH. This step takes them out again (first match each, order of
+# the rest kept), so every helper below (python3, node, git, gh, mise) and the VM run on the
+# base toolchain: a manager that ships its own python3 or erl must not decide what boots the
+# orchestrator. Sessions get the directories back, first, from their launch env
+# (Autonomous.SessionPath). `docker exec` shells do not pass through here and keep the image
+# PATH. AUTONOMOUS_TARGET_PATH empty or unset: nothing changes.
+target_path_strip() {
+  [ -n "${AUTONOMOUS_TARGET_PATH:-}" ] || return 0
+  # Lists are split with parameter expansion, not IFS, so word splitting stays untouched.
+  tps_path="$PATH"
+  tps_dirs="$AUTONOMOUS_TARGET_PATH:"
+  while [ -n "$tps_dirs" ]; do
+    tps_dir="${tps_dirs%%:*}"
+    tps_dirs="${tps_dirs#*:}"
+    [ -n "$tps_dir" ] || continue
+    tps_new=""
+    tps_done=0
+    tps_rest="$tps_path:"
+    while [ -n "$tps_rest" ]; do
+      tps_entry="${tps_rest%%:*}"
+      tps_rest="${tps_rest#*:}"
+      if [ "$tps_done" = 0 ] && [ "$tps_entry" = "$tps_dir" ]; then
+        tps_done=1
+        continue
+      fi
+      tps_new="${tps_new:+$tps_new:}$tps_entry"
+    done
+    tps_path="$tps_new"
+  done
+  PATH="$tps_path"
+  export PATH
+}
+
+# Runs before every other step, the account step included.
+target_path_strip
+
+# ---- Account entry for an arbitrary uid (feature 050) -------------------------------
+# Docker adds no passwd entry for `--user <uid>:<gid>`. Without one OpenSSH exits, git
+# has no default identity, Node's os.userInfo() throws and HOME is `/`. When the uid has
+# no entry, answer those lookups from a per-container passwd/group pair with nss_wrapper
+# (LD_PRELOAD is ignored by setuid binaries, so `su` still reads the real /etc/passwd:
+# no privilege path). No system file is made writable. A uid that already has an entry
+# (every local build, 1000 on a published image) makes this a no-op.
+account_identity() {
+  ai_uid="$(id -u)"
+  ai_gid="$(id -g)"
+  # Without getent (a minimal PATH, as in the step tests) the lookup cannot be made: no-op.
+  command -v getent >/dev/null 2>&1 || return 0
+  if getent passwd "$ai_uid" >/dev/null 2>&1; then
+    return 0
+  fi
+  ai_lib=""
+  for ai_f in /usr/lib/*/libnss_wrapper.so /usr/lib/libnss_wrapper.so; do
+    [ -e "$ai_f" ] && { ai_lib="$ai_f"; break; }
+  done
+  [ -n "$ai_lib" ] \
+    || die "no account entry for uid $ai_uid:$ai_gid and libnss_wrapper.so is missing from this image"
+  ai_dir="${AUTONOMOUS_NSS_DIR:-/tmp/autonomous-nss}"
+  if ! { mkdir -p "$ai_dir" \
+    && { grep -v '^autonomous:' /etc/passwd || true; } > "$ai_dir/passwd.$$" \
+    && printf 'autonomous:x:%s:%s:autonomous:/home/autonomous:/bin/bash\n' "$ai_uid" "$ai_gid" >> "$ai_dir/passwd.$$" \
+    && cat /etc/group > "$ai_dir/group.$$" \
+    && { awk -F: -v g="$ai_gid" '$3 == g { found = 1 } END { exit !found }' "$ai_dir/group.$$" \
+         || printf 'autonomous-%s:x:%s:\n' "$ai_gid" "$ai_gid" >> "$ai_dir/group.$$"; } \
+    && mv -f "$ai_dir/passwd.$$" "$ai_dir/passwd" \
+    && mv -f "$ai_dir/group.$$" "$ai_dir/group"; } 2>/dev/null; then
+    rm -f "$ai_dir/passwd.$$" "$ai_dir/group.$$" 2>/dev/null || true
+    die "cannot write the account files for uid $ai_uid:$ai_gid under $ai_dir"
+  fi
+  NSS_WRAPPER_PASSWD="$ai_dir/passwd"
+  NSS_WRAPPER_GROUP="$ai_dir/group"
+  LD_PRELOAD="libnss_wrapper.so${LD_PRELOAD:+:$LD_PRELOAD}"
+  export NSS_WRAPPER_PASSWD NSS_WRAPPER_GROUP LD_PRELOAD
+  if [ -z "${HOME:-}" ] || [ "$HOME" = / ]; then
+    HOME=/home/autonomous
+    USER=autonomous
+    export HOME USER
+  fi
+}
+
+# Runs before every other step (including the smoke hooks below, which read $HOME).
+account_identity
+
+# ---- ACP adapter (feature 065) ---------------------------------------------------
+# jido_harness v3 spawns `claude-agent-acp` for every session. An image built before 065
+# lacks it: refuse here, naming the package, rather than fail at the first phase.
+acp_adapter() {
+  command -v claude-agent-acp >/dev/null 2>&1 \
+    || die "claude-agent-acp is not installed in this image (npm @agentclientprotocol/claude-agent-acp); rebuild the image"
+  acp_version="$(claude-agent-acp --version 2>/dev/null | tr -d '[:space:]')"
+  [ -n "$acp_version" ] \
+    || die "claude-agent-acp is installed but reports no version; rebuild the image"
+  printf 'autonomous: claude-agent-acp %s\n' "$acp_version" >&2
+}
+
+# Smoke hook: run only the ACP adapter check (feature 065).
+if [ "$cmd" = "acp-adapter" ]; then
+  acp_adapter
+  exit 0
+fi
 
 # ---- Host CLI config seeding (feature 034, --with-login) -----------------------
 # The host's ~/.claude.json is mounted read-only at a seed path, never at
@@ -117,18 +226,69 @@ PY
   fi
 }
 
-# Advertise agent root (feature 037) only after a positive check. A value from
-# .env or compose is never honoured: always unset first, export only when
-# `sudo -n true` succeeds. An image without sudo (the default) stays silent.
-agent_root() {
-  unset AUTONOMOUS_AGENT_ROOT
-  if command -v sudo >/dev/null 2>&1; then
-    if sudo -n true >/dev/null 2>&1; then
-      export AUTONOMOUS_AGENT_ROOT=1
-      say "agent root: available (sessions may sudo apt-get/apt install)"
+# Publishing credential report (feature 048). Local probes only, no network; exactly one
+# `publishing:` line, then one warning per missing piece. Warns only — the orchestrator
+# preflight refuses a run that has no usable credential. The one refusal here is a
+# forwarded agent socket the container user cannot use (a certain misconfiguration). The
+# four variables stay in place: the VM captures and removes them at boot (runtime.exs).
+publish_credentials() {
+  local sock agent keys token login gh_dir n owner mode
+  sock="${SSH_AUTH_SOCK:-}"
+  agent=absent
+  keys=-
+  if [ "${AUTONOMOUS_SSH_AGENT:-}" = 0 ]; then
+    agent=disabled
+  elif [ -n "$sock" ] && [ -S "$sock" ]; then
+    if n="$(ssh-add -l 2>/dev/null)"; then
+      agent=forwarded
+      keys="$(printf '%s\n' "$n" | grep -c .)"
     else
-      warn "agent root built in but 'sudo -n true' failed for uid $(id -u); not advertised"
+      case "$?" in
+        1) agent=forwarded; keys=0 ;;
+        *) agent=unusable ;;
+      esac
     fi
+  fi
+
+  token=unset
+  if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then token=set; fi
+
+  # The login is probed without the token, which would otherwise answer for it.
+  login=absent
+  if env -u GH_TOKEN -u GITHUB_TOKEN gh auth token --hostname github.com >/dev/null 2>&1; then
+    login=present
+  else
+    gh_dir="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}"
+    if [ -f "$gh_dir/hosts.yml" ] && grep -q '^github\.com:' "$gh_dir/hosts.yml" 2>/dev/null; then
+      login=keyring-only
+    fi
+  fi
+
+  say "publishing: ssh-agent=$agent keys=$keys github-host-key=pinned gh-login=$login GH_TOKEN=$token"
+
+  if [ "$agent" = unusable ]; then
+    owner="$(stat -c '%u' "$sock" 2>/dev/null || echo '?')"
+    mode="$(stat -c '%a' "$sock" 2>/dev/null || echo '?')"
+    die "SSH agent socket $sock is not usable by uid $(id -u) (socket owner $owner, mode $mode); fix the host socket permissions or start with --no-ssh-agent"
+  fi
+
+  if [ "$token" = unset ]; then
+    case "$agent" in
+      absent | disabled)
+        warn "pushes will fail: no SSH agent forwarded; start one and ssh-add a key, or set GH_TOKEN in .env" ;;
+      forwarded)
+        if [ "$keys" = 0 ]; then
+          warn "SSH agent has no keys; run ssh-add on the host, or set GH_TOKEN in .env"
+        fi ;;
+    esac
+    case "$login" in
+      absent)
+        warn "PR creation will fail: no gh login; run gh auth login on the host, or set GH_TOKEN in .env" ;;
+      keyring-only)
+        warn "host gh login is in the OS keyring and not readable here; set GH_TOKEN in .env" ;;
+    esac
+  elif [ "$agent" = absent ] || [ "$agent" = disabled ]; then
+    say "no SSH agent; pushes fall back to HTTPS with GH_TOKEN"
   fi
 }
 
@@ -141,7 +301,7 @@ container_engine() {
   unset AUTONOMOUS_CONTAINER_ENGINE AUTONOMOUS_CONTAINER_ENGINE_VERSION
   [ "${AUTONOMOUS_CONTAINER_ENGINE_REQUESTED:-}" = 1 ] || return 0
   if ! command -v docker >/dev/null 2>&1; then
-    say "the container engine was requested but this image has no docker client (build with scripts/autonomous build --docker)"
+    say "the container engine was requested but this image has no docker client (declare image.capabilities.docker = true in .autonomous.toml)"
     exit 78
   fi
   ce_bound="${AUTONOMOUS_ENGINE_TIMEOUT:-60}"
@@ -185,6 +345,18 @@ if [ "$cmd" = "vm-handover" ]; then
   vm_exec "$@"
 fi
 
+# Smoke hook: report the PATH that every later step (and the VM) sees (feature 053).
+if [ "$cmd" = "target-path" ]; then
+  printf 'PATH=%s\n' "$PATH"
+  exit 0
+fi
+
+# Smoke hook: run only the account step and report the resolved identity (feature 050).
+if [ "$cmd" = "account-identity" ]; then
+  printf 'user=%s home=%s\n' "$(id -un)" "${HOME:-}"
+  exit 0
+fi
+
 # Smoke hook: seed and stop, before any build or identity work.
 if [ "$cmd" = "seed-config" ]; then
   seed_cli_config
@@ -198,10 +370,9 @@ if [ "$cmd" = "trust-config" ]; then
   exit 0
 fi
 
-# Smoke hook: run only the agent-root step and report what it decided.
-if [ "$cmd" = "agent-root" ]; then
-  agent_root
-  printf 'AUTONOMOUS_AGENT_ROOT=%s\n' "${AUTONOMOUS_AGENT_ROOT:-0}"
+# Smoke hook: run only the publishing credential report (feature 048).
+if [ "$cmd" = "publish-credentials" ]; then
+  publish_credentials
   exit 0
 fi
 
@@ -237,12 +408,26 @@ prepare_build() {
 RELEASE_BIN="${AUTONOMOUS_RELEASE_BIN:-/app/bin/autonomous}"
 if [ -x "$RELEASE_BIN" ]; then shape=release; else shape=dev; fi
 
+# Feature 061: refuse bad `init-session` inputs (2) before any work.
+if [ "$cmd" = "init-session" ]; then
+  case "${AUTONOMOUS_INIT_STATE:-}" in
+    /?*) ;;
+    *) say "AUTONOMOUS_INIT_STATE must be an absolute directory path"; exit 2 ;;
+  esac
+  [ -d "$AUTONOMOUS_INIT_STATE" ] \
+    || { say "AUTONOMOUS_INIT_STATE $AUTONOMOUS_INIT_STATE is not a directory"; exit 2; }
+  case "${AUTONOMOUS_INIT_ATTEMPT:-}" in
+    1 | 2 | publish) ;;
+    *) say "AUTONOMOUS_INIT_ATTEMPT must be 1, 2 or publish"; exit 2 ;;
+  esac
+fi
+
 case "$shape:$cmd" in
-  dev:shell | dev:console | dev:segment | dev:identity) MIX_ENV=dev ;;
+  dev:shell | dev:console | dev:segment | dev:identity | dev:init-session) MIX_ENV=dev ;;
   dev:test) MIX_ENV=test ;;
-  release:release | release:segment | release:identity) ;;
-  dev:*) die "unknown command '$cmd' for the dev image (shell|console|test|segment|identity)" ;;
-  release:*) die "unknown command '$cmd' for the release image (release|segment|identity)" ;;
+  release:release | release:segment | release:identity | release:init-session) ;;
+  dev:*) die "unknown command '$cmd' for the dev image (shell|console|test|segment|identity|init-session)" ;;
+  release:*) die "unknown command '$cmd' for the release image (release|segment|identity|init-session)" ;;
 esac
 
 if [ "$shape" = dev ]; then
@@ -273,7 +458,8 @@ derive_identity() {
 # a secret. Looking an identity up serves no HTTP, so give it a placeholder for
 # that call only; `release` (which does serve) never gets one and refuses by name.
 secret="${AUTONOMOUS_SECRET_KEY_BASE:-}"
-if [ "$shape" = release ] && { [ "$cmd" = segment ] || [ "$cmd" = identity ]; } \
+if [ "$shape" = release ] \
+  && { [ "$cmd" = segment ] || [ "$cmd" = identity ] || [ "$cmd" = init-session ]; } \
   && [ "${#secret}" -lt 64 ]; then
   AUTONOMOUS_SECRET_KEY_BASE="identity-lookup-only-$(printf '%064d' 0)"
   export AUTONOMOUS_SECRET_KEY_BASE
@@ -300,6 +486,21 @@ while IFS= read -r line; do
 done <<EOF
 $identity
 EOF
+
+# ---- 1b. init-session (feature 061): session steps only -------------------------
+# Same pre-VM steps, in the same order, as an instance start; no lock, no owner record, no
+# cookie, no display. The container is one-off (`run --rm`); the host holds the init lock.
+if [ "$cmd" = "init-session" ]; then
+  acp_adapter
+  publish_credentials
+  seed_cli_config
+  trust_workspaces
+  container_engine
+  if [ "$shape" = dev ]; then
+    vm_exec mix autonomous.init
+  fi
+  exec "$RELEASE_BIN" eval 'Autonomous.Init.Cli.main()'
+fi
 
 # ---- 2. Take the per-target lock --------------------------------------------
 instance_dir="$(dirname "$AUTONOMOUS_INSTANCE_LOCK")"
@@ -347,23 +548,20 @@ if [ ! -f "$AUTONOMOUS_COOKIE_PATH" ]; then
 fi
 chmod 600 "$AUTONOMOUS_COOKIE_PATH"
 
-# ---- 4. Git / gh credentials (FR-013, FR-014) ---------------------------------
-# Remotes are often SSH; the container has no SSH key, so push over HTTPS.
-git config --global url."https://github.com/".pushInsteadOf git@github.com:
-if [ -n "${GH_TOKEN:-}" ]; then
-  gh auth setup-git || warn "gh auth setup-git failed; pushes may be rejected"
-else
-  warn "GH_TOKEN is not set; publishing (push + gh pr create) will fail"
-fi
+# ---- 3z. ACP adapter present (feature 065) ----------------------------------------
+acp_adapter
+
+# ---- 4. Publishing credentials (feature 048) ---------------------------------
+# No global git config is written (no pushInsteadOf rewrite, no `gh auth setup-git`):
+# the orchestrator chooses SSH-agent or HTTPS-token per git invocation
+# (Autonomous.PublishAuth.command_env/3), and sessions get neither.
+publish_credentials
 
 # ---- 4b. Private copy of the host CLI config (feature 034) -----------------------
 seed_cli_config
 
 # ---- 4c. Trust the repo + worktree root for agent sessions (feature 036) ---------
 trust_workspaces
-
-# ---- 4d. Agent root: verify sudo and advertise it (feature 037) ------------------
-agent_root
 
 # ---- 4e. Container engine: probe, sweep and advertise it (feature 046) ----------
 container_engine
@@ -382,10 +580,10 @@ say "instance $AUTONOMOUS_NODE_NAME serving $AUTONOMOUS_REPO"
 # ---- 6. Virtual display (FR-025, opt-in) ----------------------------------------
 # AUTONOMOUS_DISPLAY=1 starts Xvfb for desktop-application tests;
 # AUTONOMOUS_DISPLAY_VIEWER=1 also serves it through noVNC on 6080 (the wrapper's
-# --viewer publishes that on loopback only). Needs a --desktop image.
+# --viewer publishes that on loopback only). Needs image.capabilities.desktop = true.
 if [ "${AUTONOMOUS_DISPLAY:-}" = 1 ] || [ "${AUTONOMOUS_DISPLAY_VIEWER:-}" = 1 ]; then
   command -v Xvfb >/dev/null 2>&1 \
-    || die "AUTONOMOUS_DISPLAY needs an image built with --desktop (scripts/autonomous build --desktop)"
+    || die "AUTONOMOUS_DISPLAY needs the desktop capability: set image.capabilities.desktop = true in .autonomous.toml"
   Xvfb :99 -screen 0 "${AUTONOMOUS_DISPLAY_SIZE:-1280x800x24}" -nolisten tcp >/dev/null 2>&1 &
   export DISPLAY=:99
   i=0

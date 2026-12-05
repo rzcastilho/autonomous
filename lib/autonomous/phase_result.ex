@@ -3,25 +3,30 @@ defmodule Autonomous.PhaseResult do
   Normalized outcome of running one pipeline phase, folded from the harness
   event stream by `reduce/1`.
 
-  The fold is agnostic to whether the adapter streams or buffers — it consumes
-  the returned enumerable uniformly (Phase 0 finding: the Claude adapter
-  streams). Event `type` atoms are the vocabulary emitted by
-  `Jido.Claude.Mapper`:
+  The fold consumes the normalized session events `Autonomous.Harness` emits
+  (feature 065, `contracts/harness-boundary.md`):
 
   * `:session_started`   — carries `session_id`
   * `:output_text_delta` — assistant text chunk (`payload["text"]`)
   * `:thinking_delta`    — reasoning chunk (captured count only)
   * `:tool_call`         — `payload` `%{"name","input","call_id"}`
-  * `:tool_result`       — `payload` `%{"output","call_id","is_error"}`
-  * `:usage`             — `payload` `%{"cost_usd","input_tokens",...}`
-  * `:session_completed` — `payload` `%{"result","num_turns","is_error",...}`
-  * `:session_failed`    — `payload` `%{"error","subtype"}`
+  * `:tool_result`       — `payload` `%{"output","call_id","is_error","input"}`
+  * `:usage`             — `payload` `%{"cost_usd","input_tokens",...}` (keys only when present)
+  * `:stderr`            — `payload` `%{"line"}`; kept (bounded), never read by a gate
+  * `:permission`        — `payload` `%{"name","decision"}`; counted, never read by a gate
+  * `:session_completed` — `payload` `%{"result","is_error","stop_reason"}`
+  * `:session_failed`    — `payload` `%{"error","subtype","ready","fatal"}`
 
   Provider-extended / unknown types are counted in `event_count` but otherwise
   ignored — `reduce/1` never crashes on an unrecognized event.
   """
 
   alias Autonomous.{BackgroundMarker, PhaseResult}
+
+  # The wording-dependent checks of a harness's description (`HarnessDescription.checks`,
+  # feature 066) that apply to this result. A result built without a request (tests, folds of a
+  # bare stream) runs every check, as every session did before 066.
+  @all_checks [:workspace_trust, :session_exit_stderr, :stranded_background]
 
   defstruct final_text: "",
             session_id: nil,
@@ -33,7 +38,15 @@ defmodule Autonomous.PhaseResult do
             subtype: nil,
             num_turns: nil,
             event_count: 0,
-            untrusted_workspace: nil
+            untrusted_workspace: nil,
+            tokens: %{input: 0, output: 0, cache_read: 0, cache_write: 0},
+            stderr: [],
+            permissions: %{approve: 0, deny: 0},
+            failure: nil,
+            model: nil,
+            cost_kind: nil,
+            harness: nil,
+            checks: @all_checks
 
   @type tool_event :: %{kind: :call | :result, payload: map()}
 
@@ -53,8 +66,26 @@ defmodule Autonomous.PhaseResult do
           subtype: String.t() | nil,
           num_turns: non_neg_integer() | nil,
           event_count: non_neg_integer(),
-          untrusted_workspace: Autonomous.WorkspaceTrust.observation() | nil
+          untrusted_workspace: Autonomous.WorkspaceTrust.observation() | nil,
+          tokens: tokens(),
+          stderr: [String.t()],
+          permissions: %{approve: non_neg_integer(), deny: non_neg_integer()},
+          failure: map() | nil,
+          model: String.t() | nil,
+          cost_kind: :actual | :tokens | :estimate | nil,
+          harness: String.t() | nil,
+          checks: [atom()]
         }
+
+  @type tokens :: %{
+          input: non_neg_integer(),
+          output: non_neg_integer(),
+          cache_read: non_neg_integer(),
+          cache_write: non_neg_integer()
+        }
+
+  # Stderr lines kept for the death excerpt and the trust gate; older lines are dropped.
+  @stderr_keep 50
 
   # Internal accumulator so the public struct stays clean.
   defmodule Acc do
@@ -69,7 +100,11 @@ defmodule Autonomous.PhaseResult do
               error: nil,
               subtype: nil,
               num_turns: nil,
-              count: 0
+              count: 0,
+              tokens: %{input: 0, output: 0, cache_read: 0, cache_write: 0},
+              stderr: [],
+              permissions: %{approve: 0, deny: 0},
+              failure: nil
   end
 
   # Substrings (lower-cased) that mark a transient server/API failure worth
@@ -313,8 +348,14 @@ defmodule Autonomous.PhaseResult do
   `transient?/1`.
   """
   @spec stranded_background(t() | nil) :: [String.t()]
-  def stranded_background(%__MODULE__{status: :ok} = r) do
-    for %BackgroundedCommand{resolved?: false, command: c} <- backgrounded_commands(r), do: c
+  def stranded_background(%__MODULE__{status: :ok, checks: checks} = r) do
+    if :stranded_background in checks do
+      for %BackgroundedCommand{resolved?: false, command: c} <- backgrounded_commands(r), do: c
+    else
+      # The harness's description does not list this check: its tool output is not parsed
+      # for another harness's wording (feature 066, R8).
+      []
+    end
   end
 
   def stranded_background(_), do: []
@@ -322,7 +363,8 @@ defmodule Autonomous.PhaseResult do
   # A result event whose output carries a marker, or whose call was explicit.
   defp backgrounding_entry({%{kind: :result, payload: p}, idx}, calls, _indexed) do
     call = Map.get(calls, p["call_id"], %{})
-    input = Map.get(call, "input", %{})
+    # The command may arrive only on the result (065: tool_call updates carry it).
+    input = Map.merge(Map.get(call, "input") || %{}, Map.get(p, "input") || %{})
 
     case BackgroundMarker.parse(p["output"]) do
       {:ok, m} ->
@@ -436,7 +478,7 @@ defmodule Autonomous.PhaseResult do
   end
 
   @doc """
-  Fold an enumerable of `%Jido.Harness.Event{}` into a `%PhaseResult{}`.
+  Fold an enumerable of normalized session events into a `%PhaseResult{}`.
 
   `final_text` prefers the terminal `:session_completed` result string; if the
   run produced only streamed deltas it falls back to the concatenated
@@ -468,7 +510,23 @@ defmodule Autonomous.PhaseResult do
 
   defp reduce_type(:usage, event, acc) do
     p = payload(event)
-    %{acc | usage: p, cost_usd: acc.cost_usd || Map.get(p, "cost_usd")}
+
+    %{
+      acc
+      | usage: p,
+        cost_usd: acc.cost_usd || Map.get(p, "cost_usd"),
+        tokens: add_tokens(acc.tokens, p)
+    }
+  end
+
+  defp reduce_type(:stderr, event, acc) do
+    line = payload(event) |> Map.get("line", "")
+    %{acc | stderr: Enum.take([line | acc.stderr], @stderr_keep)}
+  end
+
+  defp reduce_type(:permission, event, acc) do
+    key = if Map.get(payload(event), "decision") == "deny", do: :deny, else: :approve
+    %{acc | permissions: Map.update!(acc.permissions, key, &(&1 + 1))}
   end
 
   defp reduce_type(:session_completed, event, acc) do
@@ -487,11 +545,18 @@ defmodule Autonomous.PhaseResult do
 
   defp reduce_type(:session_failed, event, acc) do
     p = payload(event)
-    %{acc | status: :error, error: Map.get(p, "error"), subtype: Map.get(p, "subtype")}
+
+    %{
+      acc
+      | status: :error,
+        error: Map.get(p, "error"),
+        subtype: Map.get(p, "subtype"),
+        failure: Map.take(p, ["fatal", "ready", "process", "error"])
+    }
   end
 
-  # :thinking_delta, :session_started, :provider_event, and any unknown type:
-  # counted (above) but not otherwise reduced.
+  # :thinking_delta, :session_started, and any unknown type: counted (above) but not
+  # otherwise reduced.
   defp reduce_type(_other, _event, acc), do: acc
 
   # ---- finalize -----------------------------------------------------------
@@ -513,9 +578,38 @@ defmodule Autonomous.PhaseResult do
       error: acc.error,
       subtype: acc.subtype,
       num_turns: acc.num_turns,
-      event_count: acc.count
+      event_count: acc.count,
+      tokens: acc.tokens,
+      stderr: Enum.reverse(acc.stderr),
+      permissions: acc.permissions,
+      failure: acc.failure
     }
   end
+
+  @token_keys [
+    input: "input_tokens",
+    output: "output_tokens",
+    cache_read: "cache_read_input_tokens",
+    cache_write: "cache_creation_input_tokens"
+  ]
+
+  defp add_tokens(tokens, payload) do
+    Enum.reduce(@token_keys, tokens, fn {class, key}, acc ->
+      case Map.get(payload, key) do
+        n when is_number(n) -> Map.update!(acc, class, &(&1 + trunc(n)))
+        _ -> acc
+      end
+    end)
+  end
+
+  @doc """
+  Token counts summed over the session's `:usage` events, `%{input:, output:, cache_read:,
+  cache_write:}` (zeros when the provider reported none — claude-agent-acp 0.70.0 reports
+  none, `docs/harness-contract.md` Q3).
+  """
+  @spec tokens(t() | nil) :: tokens()
+  def tokens(%__MODULE__{tokens: tokens}), do: tokens
+  def tokens(_), do: %{input: 0, output: 0, cache_read: 0, cache_write: 0}
 
   # ---- accessors tolerant of struct or plain map events -------------------
 

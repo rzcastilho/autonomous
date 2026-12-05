@@ -17,6 +17,42 @@ defmodule Autonomous.LedgerTest do
     assert Ledger.spent(l) == 27.5
   end
 
+  describe "cost kinds (065)" do
+    test "record/4 keeps the total and splits it by kind" do
+      l = start()
+      Ledger.record(l, nil, 1.0, :actual)
+      Ledger.record(l, nil, 0.5, :tokens)
+      assert Ledger.record(l, nil, 2.0, :estimate) == 3.5
+
+      assert Ledger.spent(l) == 3.5
+      assert Ledger.shares(l) == %{actual: 1.0, tokens: 0.5, estimate: 2.0}
+    end
+
+    test "record/3 counts as reported" do
+      l = start()
+      Ledger.record(l, nil, 4)
+      assert Ledger.shares(l) == %{actual: 4, tokens: 0, estimate: 0}
+    end
+
+    test "an unknown kind is refused" do
+      l = start()
+      assert_raise FunctionClauseError, fn -> apply(Ledger, :record, [l, nil, 1, :guess]) end
+    end
+
+    test "restore_shares/2 seeds from recorded entries and never lowers a live share" do
+      l = start()
+      Ledger.record(l, nil, 5.0, :estimate)
+      :ok = Ledger.restore_shares(l, %{actual: 3.0, estimate: 2.0})
+      assert Ledger.shares(l) == %{actual: 3.0, tokens: 0, estimate: 5.0}
+    end
+
+    test "snapshot/1 stays committed only" do
+      l = start()
+      Ledger.record(l, nil, 1.0, :estimate)
+      assert Ledger.snapshot(l) == %{committed: 1.0}
+    end
+  end
+
   test "very large spend is simply accumulated (nothing trips)" do
     l = start()
     Ledger.record(l, nil, 10_000.0)

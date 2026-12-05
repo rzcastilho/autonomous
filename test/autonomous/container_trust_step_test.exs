@@ -11,14 +11,22 @@ defmodule Autonomous.ContainerTrustStepTest do
     root = Path.join(base, "worktrees")
     File.mkdir_p!(home)
     File.mkdir_p!(repo)
+    bin = Path.join(base, "bin")
+    File.mkdir_p!(bin)
+
+    # The step captures python's stderr; under mise `python3` is a shim whose
+    # rate-limit warnings would end up in that capture, so use the real interpreter.
+    {py, 0} = System.cmd("python3", ["-c", "import sys; print(sys.executable)"])
+    File.ln_s!(String.trim(py), Path.join(bin, "python3"))
     on_exit(fn -> File.rm_rf!(base) end)
-    {:ok, home: home, repo: repo, root: root, config: Path.join(home, ".claude.json")}
+    {:ok, home: home, repo: repo, root: root, bin: bin, config: Path.join(home, ".claude.json")}
   end
 
   defp run_step(ctx, overrides \\ %{}) do
     env =
       %{
         "HOME" => ctx.home,
+        "PATH" => ctx.bin <> ":" <> System.get_env("PATH"),
         "AUTONOMOUS_REPO" => ctx.repo,
         "AUTONOMOUS_WORKTREE_ROOT" => ctx.root,
         "AUTONOMOUS_CLI_CONFIG_SEED" => Path.join(ctx.home, "no-seed.json")

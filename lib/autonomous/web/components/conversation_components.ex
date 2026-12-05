@@ -88,7 +88,14 @@ defmodule Autonomous.Web.ConversationComponents do
             <pre class="conv-text" data-format="mono">{@row.body}</pre>
           </details>
         <% :divider -> %>
-          <div class="conv-divider" data-format="mono">{@row.summary}</div>
+          <details :if={@row.format == :plain} class="conv-fold conv-raw">
+            <summary>
+              <span class="conv-divider" data-format="mono">{@row.summary}</span>
+            </summary>
+            <pre class="conv-text" data-format="plain">{@row.body}</pre>
+            <.omitted row={@row} expand_event={@expand_event} />
+          </details>
+          <div :if={@row.format != :plain} class="conv-divider" data-format="mono">{@row.summary}</div>
         <% :end -> %>
           <div class="conv-end">
             <span class="conv-label">end</span>

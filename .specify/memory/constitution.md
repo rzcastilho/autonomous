@@ -1,5 +1,327 @@
 <!--
 Sync Impact Report
+Version change: 18.0.0 → 18.1.0
+Bump rationale: MINOR. Feature 066 (harness routing per phase). Guidance is
+  materially expanded; nothing is removed or made stricter for a target that
+  declares no harness route (every request, prompt, image tag, report and PR body
+  stays byte-identical to 18.0.0).
+Modified principles:
+  - V Human-in-the-Loop Escalation: the `[run]` paragraph lists the harness routes
+    (`run.harness.default`, `run.harness.<key>`) among the per-run settings an
+    operator may declare in `.autonomous.toml`; they are captured with their source.
+Modified sections:
+  - Development Workflow: the worktree bullet requires the integration directory of
+    each routed harness to travel into the worktree (not "the target's own
+    `.claude/` content").
+  - Technology Stack → Backend: harness descriptions are data under
+    `priv/harnesses/`; `claude-agent-acp` remains the only adapter in the image.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+Follow-up TODOs: none.
+
+Prior report (18.0.0):
+Version change: 17.0.1 → 18.0.0
+Bump rationale: MAJOR (same class as 8.0.0 through 17.0.0). Feature 065 (harness
+  contract v3). Principle III's stated mechanism changes (permission responder
+  instead of `bypass_permissions`; the headless-tool exclusion is a prompt rule,
+  because the observed harness raises no permission request for those tools).
+  Principle IV's measurement order gains a tokens tier. Principle II's
+  retired-settings list gains a per-session turn limit.
+Modified principles:
+  - I: contracts isolated are the jido_harness v3 / ACP surface, not the claude CLI.
+  - II: retired-settings examples gain "a per-session turn limit".
+  - III: containment mechanism wording (responder; prompt-rule exclusions; env).
+  - IV: cost source order and labelling.
+Modified sections:
+  - Technology Stack → Backend: harness dependency and ACP adapter pin.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+Follow-up TODOs: re-observe Q1 in the container (T013).
+
+Prior report (17.0.1):
+Version change: 17.0.0 → 17.0.1
+Bump rationale: PATCH. Documentation refresh after feature 064: the historical
+  implementation plan `docs/autonomous-implementation-plan.md` is deleted (its
+  scope stopped at feature 019). The Development Workflow bullet that named it
+  the source of truth for scope, sequencing and exit criteria now names the
+  numbered feature specifications instead. No guarantee changes.
+Modified principles: none.
+Modified sections:
+  - Development Workflow: source-of-truth bullet.
+  - Governance: "the implementation plan" now reads "the feature plans".
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+Follow-up TODOs: none.
+
+Prior report (17.0.0):
+Version change: 16.0.0 → 17.0.0
+Bump rationale: MAJOR (same class as 8.0.0 through 16.0.0). Feature 064 (retire
+  build flags). Principle III no longer permits creating the container-engine
+  sidecar through an option: `docker = true` in `.autonomous.toml` is the only
+  way. Principle II's retired-settings list gains build-time capability and
+  package options (`--web`, `--desktop`, `--android`, `--docker`, `--apt`).
+  Backward-incompatible MUST changes are MAJOR under Governance.
+Modified principles:
+  - II Fail Loud at Boundaries: retired-settings examples gain "a build-time
+    capability or system-package option".
+  - III Container-Bounded Execution: the sidecar is created only through
+    `docker = true`; limits (5)-(8) unchanged.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+Follow-up TODOs: none.
+
+Prior report (16.0.0):
+Version change: 15.0.0 → 16.0.0
+Bump rationale: MAJOR (same class as 8.0.0 through 15.0.0). Feature 063 (fixed
+  environment and agent root removal). Principle III gains a MUST NOT (no
+  privilege escalation in an orchestrator-built image; no way for a session to
+  install packages or toolchains) and Principle V extends the mandatory
+  `## NEEDS HUMAN` escalation past clarify. Backward-incompatible MUST changes
+  are MAJOR under Governance.
+Modified principles:
+  - II Fail Loud at Boundaries: retired-settings examples gain "a build-time
+    privilege option".
+  - III Container-Bounded Execution: new bullet, a session's environment is
+    fixed; a change is made in `.autonomous.toml` and takes effect after merge
+    and restart.
+  - V Human-in-the-Loop Escalation: an unresolved `## NEEDS HUMAN` section in
+    this feature's `spec.md` escalates after implement, converge and
+    remediation sessions; the orchestrator never edits or clears it.
+    Interactive clarify stays clarify-only.
+Added sections: none.
+Removed sections: none (agent root lived only in the 6.1.0 and 7.0.0 reports,
+  kept as history).
+Templates requiring updates: none.
+  ⚠ CLAUDE.md, docs/runbook.md, docs/container.md and docs/enforcement.md:
+     pending in feature 063 polish task T051.
+Follow-up TODOs: none.
+
+Prior report (15.0.0):
+Version change: 14.0.0 → 15.0.0
+Bump rationale: MAJOR (same class as 8.0.0 through 14.0.0). Feature 062 (init
+  opens a pull request). Principle III limits (1) and (3) are relaxed for the
+  operator-invoked `init` command: it now publishes its commit. A
+  backward-incompatible change to a MUST-level limit is MAJOR under Governance.
+Modified principles:
+  - III Container-Bounded Execution: limit (1) lets `init` read the proposed
+    `.autonomous.toml` from its own dedicated worktree also to describe it in
+    the pull request body. Limit (3) says `init` proposes the file as one commit
+    on the dedicated branch and publishes it as a pull request: the
+    orchestrator's publishing step pushes only that branch, never with force,
+    and opens one pull request whose body is fixed text plus the agent's masked
+    closing message. The agent's session never holds the publishing credential.
+    The publishing-credentials bullet is unchanged.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+  ⚠ CLAUDE.md, docs/runbook.md, docs/container.md and docs/enforcement.md:
+     pending in feature 062 polish tasks (T033, T034).
+Follow-up TODOs: none.
+
+Prior report (14.0.0):
+Version change: 13.0.0 → 14.0.0
+Bump rationale: MAJOR (same class as 8.0.0 through 13.0.0). Feature 061 (init
+  generates the target file). Principle III limits (1), (2), (3) and (8) are
+  relaxed for the operator-invoked `init` command, and the Persistence
+  conversation-file clause gains a session class with no Mnesia record. A
+  backward-incompatible change to a MUST-level limit is MAJOR under Governance.
+Modified principles:
+  - III Container-Bounded Execution: limit (1) lets `init` read the proposed
+    `.autonomous.toml` and the manager `files` it names from its own dedicated
+    worktree, only to validate and build it. Limit (2) names `init` as the one
+    command that runs a session for a target without the file. Limit (3) says
+    `init` proposes the file as one commit on a dedicated branch (the pull
+    request is a later slice), the one write the orchestrator makes into a
+    target. Limit (8) accepts that `init`'s proof build hands declared registry
+    tokens to build steps an agent wrote and no human has reviewed, and `init`
+    prints one line per variable it hands over.
+  - Technology Stack → Persistence: an `init` session's conversation file has no
+    Mnesia record; the path `init` prints is its receipt (owner-only, under the
+    transcript root).
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+  ⚠ CLAUDE.md, docs/runbook.md, docs/container.md and docs/enforcement.md:
+     pending in feature 061 polish tasks (T055-T058).
+Follow-up TODOs: none.
+
+Prior report (13.0.0):
+Version change: 12.0.1 → 13.0.0
+Bump rationale: MAJOR (same class as 8.0.0 through 12.0.0). Feature 060 (private
+  registries). Principle III's limit (5), that declared commands run "with no
+  credential", is relaxed, and sessions gain one credential class they did not
+  have before. A backward-incompatible change to a MUST-level limit is MAJOR
+  under Governance.
+Modified principles:
+  - III Container-Bounded Execution: limit (5) now lets a build step read the
+    token of a declared registry, delivered as a build secret for that step only
+    and verified absent from every image layer. New limit (8): the file may
+    declare `[[registry]]` (a package registry, distinct from the image registry
+    of feature 049) and never a credential; tokens come only from the host
+    variable `AUTONOMOUS_REGISTRY_TOKEN_<NAME>`, reach agent services and every
+    orchestrator session, never the engine sidecar, and are masked wherever
+    recorded. The publishing-credentials bullet is unchanged. Apart from the
+    agent CLI's own authentication, registry tokens are the only credential class
+    a session receives.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+  ⚠ CLAUDE.md, docs/runbook.md, docs/container.md and docs/enforcement.md:
+     pending in feature 060 polish tasks (T034, T035).
+Follow-up TODOs: none.
+
+Prior report (12.0.1):
+Version change: 12.0.0 → 12.0.1
+Bump rationale: PATCH. Feature 059 (run defaults in the target file).
+  Clarifies what "explicit" and "per run" mean in Principle V when a value comes
+  from the target file's `[run]` table. No guarantee changes: a built-in default
+  still never turns interactive clarify on, never raises the threshold and never
+  advances past a Critical.
+Modified principles:
+  - V Human-in-the-Loop Escalation: new paragraph. A per-run setting (interactive
+    clarify, threshold, auto-remediation loop and attempt limit, exhaustion
+    policy) may be declared in `.autonomous.toml` `[run]`. It counts as an
+    explicit per-run choice because it is captured into the run record with
+    source `file` and shown on every run surface.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+  ⚠ CLAUDE.md and docs/runbook.md: pending in feature 059 polish tasks
+     (T036, T037).
+Follow-up TODOs: none.
+
+Prior report (12.0.0):
+Version change: 11.0.0 → 12.0.0
+Bump rationale: MAJOR (same class as 8.0.0 through 11.0.0). Feature 058 (volumes
+  in the target file). Principle III's limit (6), that the file "MUST NOT name a
+  device, a privilege, a mount, or recipe content", is narrowed: the file may now
+  declare named volumes (`[[volume]]`), which the orchestrator mounts into agent
+  services. A backward-incompatible change to a MUST-level limit is MAJOR under
+  Governance.
+Modified principles:
+  - III Container-Bounded Execution: limit (6) opens with "Apart from (7)"; new
+    limit (7): the file may declare Docker named volumes only. Each is labelled
+    with the target segment, mounted only into agent services (never the engine
+    sidecar), at a validated container path that is not protected, and never as
+    a host path or bind mount. An entry may set only non-reserved variables and
+    `PATH` directories inside its own path.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+  ✅ CLAUDE.md, README.md, docs/container.md, docs/runbook.md and
+     docs/enforcement.md updated in the same change (feature 058 polish tasks).
+Follow-up TODOs: none.
+
+Prior report (11.0.0):
+Version change: 10.0.0 → 11.0.0
+Bump rationale: MAJOR (same class as 8.0.0, 9.0.0 and 10.0.0). Feature 055
+  (capabilities in the target image). Principle III's limit that the sidecar is
+  created "only [by] the operator's explicit `--docker` option" is loosened: a
+  `docker = true` capability in `.autonomous.toml` now creates it too, and an
+  `android = true` capability now selects `/dev/kvm` passthrough for the agent
+  container. A backward-incompatible change to a MUST-level limit is MAJOR under
+  Governance.
+Modified principles:
+  - III Container-Bounded Execution: (a) the container-engine sidecar is created
+    by the operator's `--docker` option or by `docker = true` in the operator's
+    `.autonomous.toml`; (b) new limit (6) on what the file may switch on: only
+    orchestrator-owned capability recipes, whose only start-time effects are the
+    rootless engine sidecar (`docker`) and `/dev/kvm` passthrough (`android`).
+    The file can name no device, privilege, mount or recipe content. The agent
+    container still gains no privilege for the sidecar.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+  ✅ CLAUDE.md, docs/container.md, docs/runbook.md and docs/enforcement.md
+     updated in the same change (feature 055 polish tasks).
+Follow-up TODOs: none.
+
+Prior report (10.0.0):
+Version change: 9.0.0 → 10.0.0
+Bump rationale: MAJOR (same class as 8.0.0 and 9.0.0). Feature 053 (target
+  image build). Principle III's limit "nothing else under the target configures
+  it" is loosened, and target-declared commands become executable. The manager
+  `files` that `.autonomous.toml` names are now read and copied into an image
+  build, and the commands the file declares run at build, as root. A backward-
+  incompatible change to a MUST-level limit is MAJOR under Governance.
+Modified principles:
+  - III Container-Bounded Execution: (a) manager `files` named by
+    `.autonomous.toml` are build inputs, copied verbatim and never interpreted
+    by the orchestrator; (b) target-declared commands run only inside an image
+    build, as root, with no host path, no credential and no privilege beyond
+    the build.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+  ✅ CLAUDE.md, docs/container.md, docs/runbook.md and docs/enforcement.md
+     updated in the same change (feature 053 polish tasks).
+Follow-up TODOs: none.
+
+Prior report (9.0.0):
+Version change: 8.0.0 → 9.0.0
+Bump rationale: MAJOR. Feature 052 (target file and start refusal). Principle
+  III's MUST NOT "depend on" a target-repo configuration file is removed: the
+  orchestrator now reads exactly one file, `.autonomous.toml`, from the
+  operator's `--target` checkout, and a start against a target without it is
+  refused (wrapper exit 83). A MUST NOT is removed and a new refusal is added,
+  hence MAJOR (same class as 8.0.0). The orchestrator still writes no
+  configuration into a target or its worktrees, except through an
+  operator-invoked `init` that proposes the file as a pull request.
+Modified principles:
+  - III Container-Bounded Execution: the "no target-repo pack" bullet is
+    replaced by the three limits (one file, operator checkout only, never a
+    feature worktree; refusal when absent; no writes except operator-invoked
+    `init` as a pull request).
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+  ✅ CLAUDE.md, docs/container.md, docs/runbook.md and docs/enforcement.md
+     updated in the same change.
+Follow-up TODOs: `init` (proposes the file as a pull request) ships in a later
+  slice; the exit-83 message already names it.
+
+Prior report (8.0.0):
+Version change: 7.3.1 → 8.0.0
+Bump rationale: MAJOR. The target-repo pack is removed as a governed object:
+  the orchestrator supplies no pack file into a feature worktree (the marker
+  and `.claude/settings.local.json` were inert — every session runs with
+  bypassed permissions and receives its shell timeouts through the launch
+  environment and inline settings), and preflight no longer inspects a pack
+  the target commits (marker contract, legacy scope-guard hook, deny list).
+  The MUST "a run MUST NOT start against a pack that does not meet the
+  current pack contract" is removed, hence MAJOR. It is replaced by: the
+  orchestrator MUST NOT write any configuration file into a target or its
+  worktrees, and MUST NOT depend on one.
+Modified principles:
+  - III Container-Bounded Execution: pack bullet replaced (no pack, nothing
+    written, nothing inspected); interactive-session bullet reworded.
+  - Development Workflow: worktree bullet (no orchestrator file added).
+  - II Fail Loud at Boundaries: code reference only (`TargetPack.verify` is
+    now `TargetPreflight.verify`); no rule changes.
+Templates requiring updates: none.
+  ✅ docs/enforcement.md, docs/runbook.md, docs/container.md, README.md and
+     CLAUDE.md updated in the same change.
+Follow-up TODOs: none.
+
+Prior report (7.3.1):
+Version change: 7.3.0 → 7.3.1
+Bump rationale: PATCH. Feature 048 (host SSH agent + read-only gh login,
+  research R10). Clarifies where Principle III's boundary sits for publishing
+  credentials; no MUST is added or removed.
+Modified principles:
+  - III Container-Bounded Execution: one bullet added (agent socket and
+    read-only gh login mounted into agent services only, never the engine
+    sidecar, never key material; session launch envs carry no publishing
+    credential).
+Templates requiring updates: none.
+  ✅ docs and CLAUDE.md updated by feature 048's own tasks (T036–T039).
+Follow-up TODOs: none.
+
+Prior report (7.3.0):
 Version change: 7.2.0 → 7.3.0
 Bump rationale: MINOR. Feature 046 (container engine sidecar, research R10).
   An opt-in container-engine sidecar is the first container in the runtime
@@ -495,8 +817,8 @@ Prior report (1.0.0):
 
 The pure logic layer (`Feature`, `Config`, `Pipeline`, `Release`, `Backlog`,
 and the `Ledger` cost accumulator) MUST NOT depend on the CLI, the harness, or Jido. All fast-moving
-external contracts (jido_harness structs, the `claude` CLI surface, model
-catalog aliases) MUST be isolated behind an explicit boundary so pure logic never
+external contracts (the harness library `jido_harness` v3 and the Agent Client
+Protocol, each provider's ACP adapter surface, model catalog aliases) MUST be isolated behind an explicit boundary so pure logic never
 encodes a guess about them. Decision surfaces MUST be side-effect free: gate
 signals are extracted upstream and passed in as arguments, not read inside the
 transition logic.
@@ -508,7 +830,7 @@ without a CLI or a worktree, and confines every contract drift to one adapter.
 ### II. Fail Loud at Boundaries
 
 Invalid input MUST be rejected at the edge, never carried silently inward.
-Preflight verification (`TargetPack.verify`) MUST fail while a target repo is
+Preflight verification (`TargetPreflight.verify`) MUST fail while a target repo is
 unready (template constitution marker present, or uncommitted scaffold).
 Parsers MAY salvage recoverable partial output, but MUST NOT invent data to
 paper over a malformed contract.
@@ -521,7 +843,8 @@ otherwise be carried inward silently:
   Execution order has exactly one input — the operator's numbering — so an
   ambiguity in it MUST NOT be resolved by picking a file arbitrarily.
 - **Retired settings.** A setting the system no longer honours (a run-mode
-  flag, a concurrency limit, a spend budget, a containment profile) MUST be refused on every surface that can supply
+  flag, a concurrency limit, a spend budget, a containment profile, a build-time privilege option,
+  a build-time capability or system-package option, a per-session turn limit) MUST be refused on every surface that can supply
   it — start options, environment variables, and stored configuration alike —
   rather than accepted and ignored. Accepting a value the system will not act
   on is indistinguishable, to an operator, from acting on it.
@@ -540,35 +863,97 @@ an upgraded install — and therefore the cases where silence is most costly.
 Headless sessions run without a human to approve tool calls. There is exactly
 **one** containment behaviour for orchestrator-started sessions:
 
-- every phase gets the same full tool set (file writes, Bash, network) under
-  `bypass_permissions`. The only tool exclusions are the headless subagent,
-  scheduling and background-watcher (`Monitor`) tools, which exist to keep
-  sessions from ending while they wait on background work, not to contain
-  them;
+- every phase gets the same full tool set (file writes, Bash, network). Every
+  permission request a session raises is granted by the orchestrator (the
+  session's permission responder), with no per-tool containment. The only tool
+  exclusions are the headless subagent, scheduling and background-watcher
+  (`Monitor`) tools, which exist to keep sessions from ending while they wait on
+  background work, not to contain them. The harness raises no permission request
+  for those tools (observed, claude-agent-acp 0.70.0), so the exclusion is a
+  rule in the session prompt, enforced by the incomplete-session gate, not by
+  denial. The shell limits travel as the session request env (no inline
+  settings);
 - the **container** (`scripts/autonomous`) is the supported runtime and the
   outer boundary. A run that starts outside it MUST log a loud warning naming
   the supported runtime and stating that sessions run with full access and no
   in-tree deny list — and then proceed. The warning MUST NOT be turned into a
   silent default, and it MUST NOT block;
-- a run MUST NOT start against a target-repo pack — committed or
-  orchestrator-supplied — that does not meet the current pack contract. The
-  orchestrator supplies the pack into each worktree, untracked; a committed
-  pack is optional and, when present, MUST meet the contract or preflight
-  fails loudly naming both remedies (update the tracked file, or remove it
-  from version control so the orchestrator supplies it). Supplying the pack
-  MUST NOT modify a tracked file;
+- there is no target-repo pack, and the orchestrator reads exactly one target
+  file, under three limits. (1) It reads `.autonomous.toml` from the operator's
+  `--target` checkout only — never from a feature worktree, except that `init`
+  reads the file it proposed, and the manager `files` it names, from its own
+  dedicated worktree, only to validate, build and describe it in the pull
+  request body — and nothing else
+  under the target configures it, apart from the manager `files` it names (4): session permissions and shell timeouts travel
+  on the session request itself, and whatever a target commits under `.claude/`
+  besides its Spec Kit skills is the target's own and is not inspected by
+  preflight. (2) A start (`shell`, `console`, `release`) against a target
+  without the file MUST be refused before any container, network or volume
+  exists; `init` is the one command that runs a session for a target without
+  the file. (3) The orchestrator MUST NOT write any configuration file into a
+  target repo or its worktrees, except through an operator-invoked `init` that
+  proposes the file as one commit on a dedicated branch and publishes it as a
+  pull request: the orchestrator's publishing step (never the agent's session,
+  which holds no publishing credential) pushes only that branch, never with
+  force, and opens one pull request whose body is fixed text plus the agent's
+  masked closing message; that commit and that pull request are the only
+  writes the orchestrator makes into a target. (4) The manager `files` that
+  `.autonomous.toml` names are build inputs: the orchestrator copies them
+  verbatim into the target image build and hashes their bytes, and MUST NOT
+  interpret them. (5) Commands the file declares (`install`, `run`, `setup`)
+  run only inside an image build, as root, with no host path mounted, no
+  credential and no privilege beyond the build, except the token of a declared
+  registry (8), which a build step MAY read as a build secret for that step
+  only, verified absent from every image layer; they MUST NOT run in a session
+  container or on the host;
+- publishing credentials MUST reach only the orchestrator: the host SSH agent
+  socket and the read-only host `gh` login are mounted into agent services
+  (never the engine sidecar) and never as key material (no `~/.ssh`, no key
+  file); orchestrator-session launch environments MUST carry no publishing
+  credential;
 - a Claude Code session that a human starts interactively in a target repo is
-  not an orchestrator session. The supplied pack files exist only in feature
-  worktrees, so such a session never sees them; the pack MUST NOT add denials
-  to it, and it stays under the human's own Claude Code permission settings
+  not an orchestrator session. The orchestrator leaves no file behind for it
+  to read, and it stays under the human's own Claude Code permission settings
   and prompts;
 - an opt-in **container-engine sidecar** MAY hold elevated privileges, because
-  it is a separate container that only the operator's explicit `--docker`
-  option creates. The agent container MUST NOT gain any privilege, capability,
-  device or socket mount for it; the host engine's control socket MUST NEVER be
-  mounted into any container; and the engine that sessions control MUST run
-  rootless, so that privilege requested through it (`--privileged`, `--device`,
-  host namespaces) cannot reach the host;
+  it is a separate container that only the operator creates: through
+  `docker = true` in the operator's `.autonomous.toml` (6), the only way to
+  create it (the `--docker` option is retired). The agent container MUST NOT gain any privilege,
+  capability, device or socket mount for it; the host engine's control socket
+  MUST NEVER be mounted into any container; and the engine that sessions
+  control MUST run rootless, so that privilege requested through it
+  (`--privileged`, `--device`, host namespaces) cannot reach the host. (6) The
+  file may switch on only orchestrator-owned capability recipes (`web`,
+  `desktop`, `android`, `docker`), and the only start-time effects a recipe may
+  have are the rootless engine sidecar (`docker`) and `/dev/kvm` passthrough to
+  the agent container (`android`). Apart from (7), the file MUST NOT name a
+  device, a privilege, a mount, or recipe content; a recipe's script is part of
+  the orchestrator and is read only for a capability the file switches on. (7)
+  The file may declare named volumes (`[[volume]]`). The orchestrator creates
+  each one as a Docker named volume labelled with the target segment, mounts it
+  only into agent services (never the engine sidecar), at a validated container
+  path that is not a protected path (the target repository, the state root, the
+  orchestrator source and install, the agent configuration), and never as a
+  host path or bind mount. A volume entry may set only non-reserved variables
+  and `PATH` directories inside its own path. (8) The file may declare package
+  registries (`[[registry]]`: `name`, `ecosystem`, `url`, optional `scope`; not
+  the image registry of the published images) and MUST NOT carry a credential
+  for one, in any key or in the URL. A registry's token comes only from the host
+  variable `AUTONOMOUS_REGISTRY_TOKEN_<NAME>`. It reaches agent services and
+  every orchestrator session, never the engine sidecar, and is masked wherever
+  the orchestrator records session text. Apart from the agent CLI's own
+  authentication, registry tokens are the only credential class a session
+  receives. `init`'s proof build is the start's own build, run on a file an
+  agent wrote and no human has reviewed: it hands the declared tokens to those
+  steps (accepted; the layer scan still applies) and prints one line per
+  variable it hands over;
+- a session's environment is fixed. An orchestrator-built image MUST NOT give
+  the session user any privilege escalation (no passwordless `sudo`, no setuid
+  helper added for it). A session's environment is exactly what the operator's
+  `.autonomous.toml` declares and the image built from it; a session MUST NOT be
+  offered a way to install system packages or toolchains. A change to the
+  environment is made in that file; in a feature branch it takes effect after
+  the change is merged and the orchestrator restarted;
 - the correctness gates (branch drift, artifact substance, incomplete
   session, analyze, clarify) and the session deadlines are not containment.
   They are unaffected by this principle.
@@ -586,8 +971,9 @@ is simpler and tells the operator the truth about where the boundary is.
 
 ### IV. Cost Transparency; Drain, Don't Kill
 
-Cost MUST be measured for every phase attempt — actual reported spend
-preferred, the per-phase estimate only when actuals are unavailable — and
+Cost MUST be measured for every phase attempt — reported spend preferred, then
+tokens times the configured per-model price, the per-phase estimate only when
+neither is available, and every figure labelled with its source — and
 rolled up per feature and per run in the `Ledger` cost accumulator. Cost MUST
 be shown on every operator surface that describes a run (Principle VII). Cost
 MUST NOT gate any work: no phase, chunk, remediation attempt, clarify wait or
@@ -613,6 +999,13 @@ failure. The clarify gate MUST escalate a feature to `:escalated` on an
 unresolved `## NEEDS HUMAN` marker in `spec.md`, except where a run has opted
 into the **interactive clarify** wait below. That wait asks the human sooner;
 it does not resolve anything without one.
+
+The escalation is not limited to clarify. After every implement, converge and
+remediation session, an unresolved `## NEEDS HUMAN` section in this feature's
+`spec.md` MUST escalate the feature to `:escalated`, naming what the section
+names (a missing dependency of the fixed environment is the expected case). The
+orchestrator MUST NOT edit or clear that section; only a session or a human does.
+The interactive-clarify wait below stays clarify-only.
 
 A run MAY opt into **interactive clarify**. Instead of escalating, the gate then
 puts the feature into a non-terminal `:awaiting_answers` state and asks a human
@@ -692,6 +1085,21 @@ obligations that MUST hold:
 - the record surfaced to the PR reviewer MUST name the advance as a
   constitution violation advanced past, and MUST state that no automated gate
   remains in front of it.
+
+A per-run setting above (interactive clarify, the threshold, the auto-remediation
+loop and its attempt limit, the exhaustion policy) MAY be declared once in the
+operator's `.autonomous.toml` `[run]` table. Such a value counts as an explicit,
+per-run choice because it is captured into the run record at start with its
+source (`file`) and shown on every surface that describes the run. A built-in
+default is never an explicit choice: interactive clarify stays off and the
+exhaustion policy stays *escalate* unless a run option or the file sets them.
+
+The harness a session runs on is a per-run setting of the same kind: `run.harness.default`
+and `run.harness.<key>` in the same table, or the `harness` run option, route each phase
+and each non-phase session to a harness described under `priv/harnesses/`. A route is
+captured into the run record with its source and shown on every surface that describes the
+run; a route absent everywhere resolves to the built-in default harness, which is not an
+explicit choice.
 
 Escalated and halted features MUST retain their worktree for post-mortem;
 only `:done` features remove it. A human resolution path (`resolve/1`) MUST
@@ -862,10 +1270,16 @@ Discipline). Erlang/OTP MAY be mise-managed; when pinned, it lives in
 - **OTP** is the control plane: a per-run `Coordinator` (plain `GenServer`)
   supervises `Task`-based feature runners; `Ledger` is the cost-accumulator
   `GenServer`; the app tree runs `Ledger` + a `Task.Supervisor`.
-- **Jido** (`~> 2.2`) provides the agent framework; `jido_harness` and
-  `jido_claude` are the data-plane harness wrapping the `claude` CLI. Both are
-  pinned to GitHub SHAs with `override: true` on the harness — they are NOT on
-  Hex; re-check Hex monthly and bump SHAs deliberately (never float to HEAD).
+- **Jido** (`~> 2.2`) provides the agent framework; `jido_harness` (v3, Agent
+  Client Protocol) is the data-plane harness; there is no per-provider package.
+  It is pinned to a GitHub `main` SHA, NOT on Hex; re-check Hex monthly and bump
+  the SHA deliberately (never float to HEAD). Its native process helper needs a
+  C/C++ toolchain at build, and the provider's ACP adapter package
+  (`claude-agent-acp`) is pinned in the image and guarded equal to the harness
+  profile's pin. Harness descriptions
+  are data under `priv/harnesses/` (one JSON file per harness, read by the
+  orchestrator and by `scripts/target_file.py`); `claude-agent-acp` remains the
+  only adapter in the image.
 - New backend work MUST prefer OTP primitives already in the tree over new
   external dependencies. Durable run state lives in **Mnesia** — see Persistence
   below. There is no external database service and no ORM (no Ecto).
@@ -883,6 +1297,9 @@ is held in **Mnesia**, which ships with Erlang/OTP.
   file MUST be owner-only (directories `0700`, file `0600`), MUST NOT live inside
   a target repository's working tree, MUST NOT be loaded by any listing, and a
   recorded-but-missing file MUST be reported as missing, never papered over.
+  An `init` session (feature 061) has no Mnesia record by design: its
+  conversation file lives under the transcript root, owner-only like every
+  other, and the path `init` prints is its receipt.
 - Deployment is **single-node and machine-local**. Distributed Mnesia,
   replication, and multi-node clustering are out of scope; run state does not
   cross machines.
@@ -1009,11 +1426,12 @@ four permitted keyframes.
   clarify re-run carrying a human's answers from an interactive clarify round
   (Principle V) is the human's resolution, not a retry past them.
 - Each feature runs in its own git worktree on a `feature/NNN-slug` branch, one
-  feature at a time; the committed `.specify/` scaffold and the target's own
-  `.claude/` content MUST travel into each worktree, the orchestrator pack is
-  supplied into it, and `specify init` MUST NEVER be run inside a worktree.
-- The implementation plan (`docs/autonomous-implementation-plan.md`) is
-  the source of truth for scope, sequencing, and exit criteria.
+  feature at a time; the committed `.specify/` scaffold and the integration
+  directory of each routed harness (`.claude/skills` for Claude Code) MUST travel
+  into each worktree, the orchestrator adds no file of its own to it, and
+  `specify init` MUST NEVER be run inside a worktree.
+- Each feature's specification and plan under `specs/NNN-*/` are the source
+  of truth for that feature's scope, sequencing, and exit criteria.
 
 ## Governance
 
@@ -1025,7 +1443,7 @@ or materially expanded section, PATCH for clarifications. Any deviation from a
 principle MUST be recorded in the plan's Complexity Tracking with the need and
 the rejected simpler alternative — as the deliberate Coordinator-vs-Jido-agent
 deviation already is. Reviews and PRs MUST verify compliance with these
-principles; the constitution and the implementation plan together are the
+principles; the constitution and the feature plans together are the
 runtime guidance for autonomous and human contributors alike.
 
-**Version**: 7.3.0 | **Ratified**: 2026-07-11 | **Last Amended**: 2026-10-23
+**Version**: 18.1.0 | **Ratified**: 2026-07-11 | **Last Amended**: 2026-12-01

@@ -18,7 +18,11 @@ if config_env() == :test do
   config :autonomous,
     require_container: false,
     transcript_root: Path.join(System.tmp_dir!(), "speckit_test_transcripts"),
-    autonomous_root: Path.join(System.tmp_dir!(), "speckit_test_autonomous")
+    autonomous_root: Path.join(System.tmp_dir!(), "speckit_test_autonomous"),
+    # 048: the publishing preflight probes the developer's own agent and gh login;
+    # pin a fully credentialed answer so facade tests never depend on the host.
+    # Tests of the refusal override it.
+    publish_facts: %{agent: {:keys, 1}, token?: false, login: :present, remote_scheme: :other}
 end
 
 # ---------------------------------------------------------------------------
@@ -48,21 +52,23 @@ config :autonomous, Autonomous.Web.Endpoint,
 config :phoenix, :json_library, Jason
 
 # ---------------------------------------------------------------------------
-# jido_harness provider registration
+# jido_harness v3 provider registration (065)
 #
-# Phase 0 finding: this harness version does NOT auto-discover adapters.
-# `Jido.Harness.providers/0` returns [] until providers are configured
-# explicitly (see deps/jido_harness/lib/jido_harness/registry.ex). This
-# overturns CONFIRM #1's "likely unnecessary" — explicit config IS required.
+# v3 carries its providers (:claude included, over ACP); no adapter is registered here.
 # ---------------------------------------------------------------------------
 config :jido_harness,
-  providers: %{claude: Jido.Claude.Adapter},
-  default_provider: :claude
+  default_provider: :claude,
+  # 065: ACP frame limit (default 1 MiB must not apply: a 6 MB attachment is read into a
+  # frame). Attachment limits derive from it (Autonomous.Attachments.Limits). The turn and
+  # session timeouts stay unset: the session deadline lives in Autonomous.PhaseSession.
+  acp_max_frame_bytes: 16_777_216
 
-# ---------------------------------------------------------------------------
-# 036: the pinned jido_claude adapter drops `:stderr`; this wrapper installs the
-# per-session CLI stderr callback the untrusted-workspace gate reads.
-config :jido_claude, sdk_module: Autonomous.SdkProxy
+# 065: process-group teardown graces (SIGINT -> SIGTERM -> SIGKILL), well inside the 15 s bound.
+# `memory_bytes` is the agent process's output retention (default 1 MiB): a frame larger than
+# it is dropped as a replay gap and ends the session (`output_gap`), so it must hold at least
+# two frames of the size above (found by `harness_frame_limit_test`).
+config :jido_harness,
+  process_manager: %{cancel_grace_ms: 3_000, term_grace_ms: 3_000, memory_bytes: 33_554_432}
 
 # jido_action execution guards — BOTH deliberately disabled.
 #
@@ -90,52 +96,54 @@ config :jido_claude, sdk_module: Autonomous.SdkProxy
 config :jido_action, default_timeout: 0, default_max_retries: 0
 
 # ---------------------------------------------------------------------------
-# autonomous — orchestrator configuration (Phase 1 consumes these
-# via Autonomous.Config). Model values are FULL model strings, not
-# CLI aliases, for reproducibility (user decision). Placeholders below are
-# documented as such — verify against the org allowlist in the Phase 2 spike:
-#   claude --model <string> -p "print your model id"
+# autonomous — orchestrator configuration (consumed via Autonomous.Config).
+# Model values are CLI ALIASES (opus/sonnet), not full model strings — the
+# harness accepts the aliases (docs/harness-contract.md Q3); pin reproducibility with
+# the ANTHROPIC_DEFAULT_{OPUS,SONNET}_MODEL env vars (see :models below).
 # ---------------------------------------------------------------------------
 config :autonomous,
   # Path to the repo the orchestrator drives (the target Spec Kit repo).
+  # scripts/autonomous sets it from --target via AUTONOMOUS_REPO.
   repo: ".",
-  # Where NNN-*.md feature breakdown files live, relative to :repo.
+  # 066: EXTRA directories of harness description files (`*.json`), read after the shipped
+  # `priv/harnesses/`. Empty outside tests (config/config.exs test block adds
+  # `test/support/harnesses`); the Python reader takes `AUTONOMOUS_HARNESS_DIRS`.
+  harness_dirs: [],
+  # LEGACY (pre-012): flat breakdown dir, relative to :repo. New runs read
+  # `specs/autonomous/breakdown/<package>/` (:specs_root); this survives only
+  # as the layout-less fallback (see Config.breakdown_dir/0).
   breakdown_dir: "docs/breakdown",
-  # Root under which per-feature git worktrees are created.
+  # LEGACY (pre-012): sibling worktree root. Live runs use the Layout under
+  # :autonomous_root (~/.autonomous/worktrees/<segment>/).
   worktree_root: "../.speckit-worktrees",
-  # Per-phase model routing. Phase 3 finding: the pinned ClaudeAgentSDK validates
-  # `model` against its bundled catalog, which accepts ALIASES (opus/sonnet/haiku,
-  # plus opus[1m]/sonnet[1m]) — full current strings like "claude-opus-4-8" are
-  # NOT in the catalog and fail validation. For reproducibility, pin the alias->
-  # full-model mapping via the ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL env
-  # vars (forwarded by the adapter runtime contract), not by putting full strings
+  # Per-phase model routing (066): the DEFAULT models are data in the harness descriptions
+  # (`priv/harnesses/<name>.json`, `models.defaults`); `:models` holds only explicit choices
+  # (a run option, a live edit, `[run.models]` in `.autonomous.toml`) and is unset by default.
+  # Values are the harness's own model names (Claude Code: the aliases opus/sonnet, which
+  # the v3 harness accepts — docs/harness-contract.md Q3). For reproducibility, pin a
+  # harness's alias -> full-model mapping through its `models.resolve_env` variable
+  # (Claude Code: ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL), not by putting full strings
   # here. See docs/harness-contract.md.
-  models: %{
-    specify: "sonnet",
-    clarify: "opus",
-    plan: "opus",
-    tasks: "sonnet",
-    analyze: "opus",
-    implement: "sonnet",
-    converge: "sonnet",
-    describe: "sonnet"
-  },
   # Ordered plan stack passed to the plan phase. EMPTY BY DEFAULT: plan then
   # derives the stack from the target's own constitution and manifest
   # (mix.exs/package.json/…). Set it only for a target that genuinely cannot be
   # derived — e.g. the LedgerLite spec deliberately delegates language/format to
-  # plan, so that run sets AUTONOMOUS_PLAN_STACK="Python 3 (standard library only:
-  # argparse, unittest; no third-party dependencies)".
+  # plan, so that target declares run.plan_stack = ["Python 3 (standard library only:
+  # argparse, unittest; no third-party dependencies)"] in .autonomous.toml.
   #
   # A stack that contradicts the target (the old hardcoded Python default against
   # an Elixir/Phoenix target) makes plan REFUSE and ask which to use — an
   # unanswerable question in a headless run, so plan writes no plan.md and every
-  # later phase silently no-ops. See config/runtime.exs → AUTONOMOUS_PLAN_STACK.
+  # later phase silently no-ops. See [run] in .autonomous.toml (059).
   plan_stack: [],
   # Root base branch for the first feature's PR; later features stack on the prior.
   pr_base: "main",
   # Remote to push feature branches to (and preflight) in the PR workflow.
   pr_remote: "origin",
+  # 051: refresh the base from `pr_remote` before a fresh feature forks from it,
+  # bounded by this many ms (a fetch that cannot finish never blocks a run).
+  refresh_base: true,
+  refresh_base_timeout_ms: 30_000,
   # Wall-clock deadline for one harness session (a phase, or one implement
   # chunk), enforced inside the action by `PhaseSession` — on expiry the CLI
   # subprocess is shut down cleanly and the session folds to a deadline result
@@ -148,11 +156,15 @@ config :autonomous,
   # keeps the floor. Sized from mod-player 003: ~2.2 min/task observed for
   # dense Rust tasks with tests; 4 leaves headroom for `cargo test` runs.
   implement_chunk_timeout_per_task: :timer.minutes(4),
-  # Turn cap for the long-running implement phase. 80 was sized before chunking
-  # (015); a single foundational task-phase in a real target can be 30+ tasks
-  # with tests, which exhausts 80 turns every time and reports `:exhausted`
-  # rather than finishing.
-  implement_max_turns: 200,
+  # USD per million tokens, keyed by the FULL model id (never the `opus`/`sonnet` alias: an
+  # alias resolves through ANTHROPIC_DEFAULT_*_MODEL and can change the real model without
+  # changing the key). Read from https://platform.claude.com/docs/en/about-claude/pricing on
+  # 2026-11-30; `cache_write` is the 5-minute write price. Used by `Cost` only when a provider
+  # reports tokens but no cost; a model missing here (or with a class missing) is estimated.
+  model_prices: %{
+    "claude-opus-5-5" => %{input: 4.0, output: 20.0, cache_read: 0.20, cache_write: 5.0},
+    "claude-sonnet-5-5" => %{input: 2.0, output: 10.0, cache_read: 0.10, cache_write: 2.5}
+  },
   # Retries for a phase that fails transiently (server/API drop, incomplete
   # stream) before the feature is failed. Real errors are never retried.
   phase_max_retries: 1,
@@ -204,5 +216,14 @@ config :autonomous,
     # pre-phase remediation step had no estimate at all (research R6).
     remediation: 0.95
   },
-  # Pinned Spec Kit CLI tag (drift diagnosis — plan §4.6).
-  speckit_version: "v0.12.11"
+  # Pinned Spec Kit CLI tag (drift diagnosis).
+  speckit_version: "v1.4.2"
+
+# Test repos carry fake remotes (`git@example.com:...`): never fetch from them.
+# After the defaults above on purpose — later `config :autonomous` wins.
+if config_env() == :test do
+  config :autonomous,
+    refresh_base: false,
+    # 066: the stub harness (provider `amp`, over FakeAcp) exists only in tests.
+    harness_dirs: [Path.expand("../test/support/harnesses", __DIR__)]
+end

@@ -26,6 +26,8 @@ x-instance: &instance
     AUTONOMOUS_HOST_PORT: "${AUTONOMOUS_HOST_PORT:-}"
     COMPOSE_PROJECT_NAME: "${COMPOSE_PROJECT_NAME:-}"
     PHX_SERVER: "true"
+    # 048: "0" when started with --no-ssh-agent; the entrypoint report says "disabled".
+    AUTONOMOUS_SSH_AGENT: "${AUTONOMOUS_SSH_AGENT:-}"
   ports:
     # Loopback only (FR-021); empty host port = Docker picks a free one.
     - "127.0.0.1:${AUTONOMOUS_HOST_PORT:-}:4000"
@@ -52,13 +54,6 @@ services:
       args:
         UID: "${AUTONOMOUS_UID:-1000}"
         GID: "${AUTONOMOUS_GID:-1000}"
-        WITH_WEB: "${WITH_WEB:-0}"
-        WITH_DESKTOP: "${WITH_DESKTOP:-0}"
-        WITH_ANDROID: "${WITH_ANDROID:-0}"
-        EXTRA_APT_PACKAGES: "${EXTRA_APT_PACKAGES:-}"
-        WITH_AGENT_ROOT: "${WITH_AGENT_ROOT:-0}"
-        WITH_DOCKER: "${WITH_DOCKER:-0}"
-        PLAYWRIGHT_VERSION: "${PLAYWRIGHT_VERSION:-1.49.1}" # keep equal to the Dockerfile default
     environment:
       <<: *instance-env
       AUTONOMOUS_SERVICE: dev
@@ -91,13 +86,6 @@ services:
       args:
         UID: "${AUTONOMOUS_UID:-1000}"
         GID: "${AUTONOMOUS_GID:-1000}"
-        WITH_WEB: "${WITH_WEB:-0}"
-        WITH_DESKTOP: "${WITH_DESKTOP:-0}"
-        WITH_ANDROID: "${WITH_ANDROID:-0}"
-        EXTRA_APT_PACKAGES: "${EXTRA_APT_PACKAGES:-}"
-        WITH_AGENT_ROOT: "${WITH_AGENT_ROOT:-0}"
-        WITH_DOCKER: "${WITH_DOCKER:-0}"
-        PLAYWRIGHT_VERSION: "${PLAYWRIGHT_VERSION:-1.49.1}" # keep equal to the Dockerfile default
     environment:
       <<: *instance-env
       AUTONOMOUS_SERVICE: release
