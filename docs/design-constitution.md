@@ -11,7 +11,7 @@ Language: **MUST** / **SHOULD** / **NEVER**. A design that violates a MUST is no
 
 1. **The operator is watching a machine, not browsing a site.** Density, legibility at a glance, and truthfulness beat whitespace and delight. NEVER apply consumer-web tropes (hero sections, marketing gradients, decorative illustration, emoji).
 2. **State is the content.** Every screen MUST answer "what is happening right now" above the fold. Status, progress, and cost are primary; chrome is secondary.
-3. **The UI mirrors the system's real vocabulary.** Labels MUST use the system's actual identifiers — function names (`resume/2`), atoms (`:needs_human`), file paths (`checkpoint.json`), config keys (`max_concurrency`). NEVER invent friendly synonyms for things the operator will type into a shell.
+3. **The UI mirrors the system's real vocabulary.** Labels MUST use the system's actual identifiers — function names (`resume/2`), atoms (`:needs_human`), file paths (`.autonomous.toml`), config keys (`plan_stack`). NEVER invent friendly synonyms for things the operator will type into a shell.
 4. **Show the receipt.** Any state the UI asserts MUST be traceable to a visible artifact — a path, a transcript, a record, an ID.
 5. **Destructive and expensive actions are never one ambiguous button.** Distinct recovery paths MUST be visually distinct (see §VII).
 

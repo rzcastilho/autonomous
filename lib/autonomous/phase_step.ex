@@ -14,7 +14,15 @@ defmodule Autonomous.PhaseStep do
 
   alias Jido.{AgentServer, Signal}
 
-  alias Autonomous.{Config, Feature, PhaseResult, PhaseSession, Pipeline, Workers}
+  alias Autonomous.{
+    Config,
+    Feature,
+    HarnessRoute,
+    PhaseResult,
+    PhaseSession,
+    Pipeline,
+    Workers
+  }
 
   @doc """
   Run `phase` for `feature` via the agent at `pid`, retrying transient
@@ -151,6 +159,11 @@ defmodule Autonomous.PhaseStep do
       Map.has_key?(signals, :branch_drift) ->
         nil
 
+      # Missing dependency (063): the environment is fixed, so a fresh session
+      # would meet the same gap. Never retried, whatever the outcome.
+      Map.has_key?(signals, :missing_dependencies) ->
+        nil
+
       # Session death (034): the CLI died before or without a result. A fresh
       # session is the likely fix (e.g. a transient torn config read); a drain
       # suppresses it like every other session start.
@@ -217,8 +230,11 @@ defmodule Autonomous.PhaseStep do
          background_retry,
          ordinal
        ) do
+    {:ok, %{agent: current}} = AgentServer.state(pid)
+    model = HarnessRoute.model_for(phase, Map.get(current.state, :run_context))
+
     meta =
-      %{feature_id: feature.id, phase: phase, model: Config.model_for(phase), step: step}
+      %{feature_id: feature.id, phase: phase, model: model, step: step}
       |> Map.merge(span_meta)
 
     :telemetry.span([:speckit, :phase], meta, fn ->

@@ -33,6 +33,48 @@ defmodule Autonomous.Store.Query do
     end
   end
 
+  @doc """
+  Every feature of `repo_id`'s runs that was started from issue `number`
+  (feature 051, FR-005a), read in one transaction. Each entry feeds
+  `Autonomous.IssueGuard.blocking/2`.
+  """
+  @spec issue_features(binary(), pos_integer()) :: {:ok, [map()]} | {:error, term()}
+  def issue_features(repo_id, number) do
+    Mnesia.transaction(fn ->
+      :speckit_run
+      |> Mnesia.index_read(repo_id, :repo_id)
+      |> Enum.flat_map(fn tuple ->
+        case Records.decode(:speckit_run, tuple) do
+          {:ok, %Records.Run{} = run} -> issue_entries(run, number)
+          _ -> []
+        end
+      end)
+    end)
+  end
+
+  defp issue_entries(%Records.Run{key: run_key, run_id: run_id, state: state}, number) do
+    :speckit_feature_run
+    |> Mnesia.index_read(run_key, :run_key)
+    |> Enum.flat_map(fn tuple ->
+      case Records.decode(:speckit_feature_run, tuple) do
+        {:ok, %Records.FeatureRun{issue: %{number: ^number}} = f} ->
+          [
+            %{
+              run_id: run_id,
+              run_state: state,
+              feature_id: f.feature_id,
+              status: f.status,
+              pr_url: f.pr_url,
+              worktree_path: f.worktree_path
+            }
+          ]
+
+        _ ->
+          []
+      end
+    end)
+  end
+
   @doc "Everything about one run except transcript bodies (FR-022)."
   @spec run({binary(), binary()}) ::
           {:ok, map()} | {:error, :absent} | {:error, {:damaged, term(), term()}}
@@ -129,6 +171,26 @@ defmodule Autonomous.Store.Query do
          end) do
       {:ok, rounds} -> rounds
       {:error, _reason} -> []
+    end
+  end
+
+  @doc """
+  The harness of every phase attempt of `run_key`, as `%{feature_id, phase, harness}` rows
+  (feature 066: the run report's harness line). `harness` is `nil` for a row written before 066.
+  """
+  @spec attempt_harnesses({binary(), binary()}) :: [map()]
+  def attempt_harnesses(run_key) do
+    case Mnesia.transaction(fn ->
+           :speckit_phase_attempt
+           |> Mnesia.index_read(run_key, :run_key)
+           |> index_decode(:speckit_phase_attempt)
+         end) do
+      {:ok, attempts} ->
+        for %{feature_key: {_repo, _run, feature_id}} = a <- attempts,
+            do: %{feature_id: feature_id, phase: a.phase, harness: a.harness}
+
+      {:error, _reason} ->
+        []
     end
   end
 
@@ -326,6 +388,7 @@ defmodule Autonomous.Store.Query do
     %{
       run: run_summary(run),
       settings: (settings && settings.settings) || %{},
+      sources: settings && settings.sources,
       amendments: amendments,
       cost_entries:
         :speckit_cost_entry
@@ -355,6 +418,7 @@ defmodule Autonomous.Store.Query do
       advanced_with_findings: f.advanced_with_findings,
       spec_number: f.spec_number,
       attachments: f.attachments || [],
+      issue: f.issue,
       phase_attempts:
         :speckit_phase_attempt
         |> Mnesia.index_read(f.key, :feature_key)

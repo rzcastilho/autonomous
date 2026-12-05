@@ -9,15 +9,13 @@ defmodule Autonomous.Worktree do
   the base repo, which is the correct behavior. Running `specify init --force`
   would clobber `constitution.md`.
 
-  `create/2` asserts that the committed scaffold (`.specify/`, `.claude/skills/`)
+  `create/2` asserts that the committed scaffold (`.specify/` and the integration directory of each routed harness, e.g. `.claude/skills/`)
   traveled into the worktree; a missing scaffold aborts and removes the
-  half-made worktree rather than running a feature in an unguarded tree. It then
-  supplies the orchestrator pack (`TargetPack.supply/1`, feature 044) — untracked,
-  so it never reaches a commit, the squash or the PR; a supply failure tears the
-  worktree down the same way. `restore/1` re-supplies after its `clean`.
+  half-made worktree rather than running a feature in an unguarded tree. The
+  orchestrator adds no file of its own to a worktree.
   """
 
-  alias Autonomous.{Config, Feature, TargetPack}
+  alias Autonomous.{Config, Feature, HarnessCatalog, HarnessRoute, PublishAuth}
 
   @enforce_keys [:path, :branch, :repo, :feature_id]
   defstruct [:path, :branch, :repo, :feature_id]
@@ -29,7 +27,7 @@ defmodule Autonomous.Worktree do
           feature_id: String.t()
         }
 
-  @scaffold_dirs [".specify", ".claude/skills"]
+  @scaffold_dirs [".specify"]
 
   @doc """
   Create a worktree for `feature`.
@@ -38,10 +36,11 @@ defmodule Autonomous.Worktree do
     * `:repo` — base repo path (default `Config.repo/0`).
     * `:worktree_root` — root for worktrees (default `Config.worktree_root/0`).
     * `:base` — git ref to branch from (default `"HEAD"`).
-    * `:require_scaffold` — assert the committed `.specify`/`.claude/skills`
-      scaffold is present in the worktree (default `true`).
-    * `:supply_pack` — supply the orchestrator pack into the worktree (default
-      `true`; `false` only for unit tests of git plumbing).
+    * `:require_scaffold` — assert the committed `.specify` scaffold and the integration
+      directory of every harness in `:harnesses` (names; default: the built-in default harness)
+      are present in the worktree (default `true`).
+    * `:harnesses` — the harnesses the run routes to (`HarnessRoute.routed/1`); a harness no
+      route names is not required (feature 066).
   """
   @spec create(Feature.t(), keyword()) :: {:ok, t()} | {:error, term()}
   def create(%Feature{} = feature, opts \\ []) do
@@ -51,8 +50,12 @@ defmodule Autonomous.Worktree do
 
     with :ok <- ensure_root(root),
          :ok <- git_worktree_add(repo, branch, path, base),
-         :ok <- maybe_assert_scaffold(wt, Keyword.get(opts, :require_scaffold, true)),
-         :ok <- maybe_supply_pack(wt, Keyword.get(opts, :supply_pack, true), :teardown) do
+         :ok <-
+           maybe_assert_scaffold(
+             wt,
+             Keyword.get(opts, :require_scaffold, true),
+             Keyword.get(opts, :harnesses)
+           ) do
       {:ok, wt}
     end
   end
@@ -217,17 +220,15 @@ defmodule Autonomous.Worktree do
   Discard any uncommitted output before a resumed phase re-runs (FR-003):
   `git reset --hard HEAD` then `git clean -fd`, returning the worktree to the
   last phase-boundary commit. `clean -fd` respects `.gitignore`, so
-  `.speckit_logs/` transcripts (the audit trail) survive — and so do the
-  excluded pack files. The pack is then re-supplied (044), which also covers a
-  worktree that predates the feature and never had it.
+  `.speckit_logs/` transcripts (the audit trail) survive.
 
   See `specs/009-crash-recovery/contracts/worktree-squash-restore.md`.
   """
   @spec restore(t()) :: :ok | {:error, term()}
-  def restore(%__MODULE__{path: path} = wt) do
+  def restore(%__MODULE__{path: path}) do
     with {:ok, _} <- git(path, ["reset", "--hard", "HEAD"]),
          {:ok, _} <- git(path, ["clean", "-fd"]) do
-      maybe_supply_pack(wt, true, :keep)
+      :ok
     end
   end
 
@@ -266,23 +267,24 @@ defmodule Autonomous.Worktree do
   """
   @spec push(t(), String.t()) :: :ok | {:error, term()}
   def push(%__MODULE__{repo: repo, branch: branch}, remote) when is_binary(remote) do
+    mode = PublishAuth.resolve_push_mode(repo, remote)
     known = remote_head(repo, remote, branch)
-    _ = git(repo, ["fetch", "--prune", remote])
+    _ = git(repo, ["fetch", "--prune", remote], mode)
 
     case {known, remote_head(repo, remote, branch)} do
       {_known, nil} ->
-        do_push(repo, remote, branch, [])
+        do_push(repo, remote, branch, [], mode)
 
       {same, same} ->
-        do_push(repo, remote, branch, ["--force-with-lease=#{branch}:#{same}"])
+        do_push(repo, remote, branch, ["--force-with-lease=#{branch}:#{same}"], mode)
 
       {_known, moved} ->
         {:error, {:remote_branch_moved, branch, moved}}
     end
   end
 
-  defp do_push(repo, remote, branch, flags) do
-    case git(repo, ["push", "-u"] ++ flags ++ [remote, branch]) do
+  defp do_push(repo, remote, branch, flags, mode) do
+    case git(repo, ["push", "-u"] ++ flags ++ [remote, branch], mode) do
       {:ok, _} -> :ok
       {:error, _} = err -> err
     end
@@ -293,6 +295,146 @@ defmodule Autonomous.Worktree do
       {:ok, sha} -> sha
       {:error, _} -> nil
     end
+  end
+
+  @doc """
+  The ref a fresh feature branch should fork from. A local base such as `main`
+  is usually behind what the remote holds (nothing pulls the target checkout),
+  and branching from it gives a PR that conflicts with everything merged since.
+
+  Fetches `remote` and returns `"<remote>/<base>"` when that remote-tracking ref
+  exists and the local `base` is its ancestor (or absent). Returns `base`
+  unchanged when it is `nil`, when the fetch or the remote ref fails, or when
+  the local branch has commits the remote lacks — never a reason to fail a run.
+  Options: `:repo`, `:remote`.
+  """
+  @spec refresh_base(String.t() | nil, keyword()) :: String.t() | nil
+  def refresh_base(nil, _opts), do: nil
+
+  def refresh_base(base, opts) do
+    repo = Keyword.get_lazy(opts, :repo, &Config.repo/0)
+    remote = Keyword.get_lazy(opts, :remote, &Config.pr_remote/0)
+    remote_ref = "refs/remotes/#{remote}/#{base}"
+
+    mode = PublishAuth.resolve_push_mode(repo, remote)
+    _ = bounded_fetch(repo, remote, mode)
+
+    with {:ok, _} <- git(repo, ["rev-parse", "--verify", "--quiet", remote_ref]),
+         true <- fast_forwardable?(repo, base, remote_ref) do
+      "#{remote}/#{base}"
+    else
+      _ -> base
+    end
+  end
+
+  @doc """
+  Strict variant of `refresh_base/2` for `init` (feature 061): the fetch must
+  succeed and `<remote>/<base>` must exist afterwards, else a tagged error
+  (`refresh_base/2` falls back silently instead). Returns the remote ref and
+  its full sha.
+  """
+  @spec fetch_base(String.t(), keyword()) ::
+          {:ok, String.t(), String.t()}
+          | {:error, {:fetch_failed, String.t(), String.t()}}
+          | {:error, {:base_missing, String.t()}}
+  def fetch_base(base, opts) do
+    repo = Keyword.get_lazy(opts, :repo, &Config.repo/0)
+    remote = Keyword.get_lazy(opts, :remote, &Config.pr_remote/0)
+    remote_ref = "#{remote}/#{base}"
+
+    mode = PublishAuth.resolve_push_mode(repo, remote)
+
+    case bounded_fetch(repo, remote, mode) do
+      {_out, 0} ->
+        case git(repo, ["rev-parse", "--verify", "--quiet", "refs/remotes/#{remote_ref}"]) do
+          {:ok, sha} -> {:ok, remote_ref, String.trim(sha)}
+          _ -> {:error, {:base_missing, remote_ref}}
+        end
+
+      {out, _status} ->
+        {:error, {:fetch_failed, remote, out |> String.trim() |> String.slice(-400, 400)}}
+
+      :error ->
+        {:error, {:fetch_failed, remote, "could not run git fetch"}}
+    end
+  end
+
+  @doc """
+  Plain, non-force push of a new branch for `init` (feature 062, research R5):
+  `git push <remote> refs/heads/<branch>:refs/heads/<branch>`. Unlike `push/2`
+  it never uses `-u` or a lease and never `--force*`, so a remote branch that
+  already holds other history rejects the push and stays untouched. No retry.
+  Hooks and fsmonitor are disabled so nothing a session planted in the
+  repository runs. Returns `:ok` or `{:error, output_tail}`.
+  """
+  @spec push_new(Path.t(), String.t(), String.t()) :: :ok | {:error, String.t()}
+  def push_new(repo, remote, branch)
+      when is_binary(repo) and is_binary(remote) and is_binary(branch) do
+    mode = PublishAuth.resolve_push_mode(repo, remote)
+    ref = "refs/heads/#{branch}"
+
+    args =
+      ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"] ++
+        ["push", remote, "#{ref}:#{ref}"]
+
+    {argv, env} = network_invocation(repo, args, PublishAuth.publish_env(), mode)
+
+    case System.cmd("git", argv,
+           stderr_to_stdout: true,
+           env: [{"GIT_TERMINAL_PROMPT", "0"} | env]
+         ) do
+      {_out, 0} -> :ok
+      {out, _code} -> {:error, tail(out)}
+    end
+  rescue
+    e -> {:error, Exception.message(e)}
+  end
+
+  @doc """
+  Whether `branch` exists on `remote` (feature 062, research R3): a bounded
+  `git ls-remote --exit-code --heads <remote> refs/heads/<branch>` through the
+  same invocation as the fetch, so SSH-agent and HTTPS-token remotes
+  authenticate. Exit 0 is `true`, exit 2 (no match) is `false`, anything else
+  is `{:error, output_tail}`. Reads no local ref, so a stale remote-tracking
+  ref never answers for the remote.
+  """
+  @spec remote_branch?(Path.t(), String.t(), String.t()) :: boolean() | {:error, String.t()}
+  def remote_branch?(repo, remote, branch) do
+    mode = PublishAuth.resolve_push_mode(repo, remote)
+
+    case bounded_git(
+           repo,
+           ["ls-remote", "--exit-code", "--heads", remote, "refs/heads/#{branch}"],
+           mode
+         ) do
+      {_out, 0} -> true
+      {_out, 2} -> false
+      {out, _status} -> {:error, tail(out)}
+      :error -> {:error, "could not run git ls-remote"}
+    end
+  end
+
+  defp tail(out), do: out |> String.trim() |> String.slice(-400, 400)
+
+  defp bounded_fetch(repo, remote, mode), do: bounded_git(repo, ["fetch", remote], mode)
+
+  # `timeout` (coreutils) kills the git child itself; an unreachable or
+  # prompting remote must not hold a run.
+  defp bounded_git(repo, args, mode) do
+    {argv, env} = network_invocation(repo, args, PublishAuth.publish_env(), mode)
+    secs = max(div(Config.refresh_base_timeout_ms(), 1000), 1)
+
+    System.cmd("timeout", ["-k", "2", Integer.to_string(secs), "git" | argv],
+      stderr_to_stdout: true,
+      env: [{"GIT_TERMINAL_PROMPT", "0"} | env]
+    )
+  rescue
+    _ -> :error
+  end
+
+  defp fast_forwardable?(repo, base, remote_ref) do
+    not branch_exists?(repo, base) or
+      match?({:ok, _}, git(repo, ["merge-base", "--is-ancestor", base, remote_ref]))
   end
 
   @doc """
@@ -389,34 +531,29 @@ defmodule Autonomous.Worktree do
     match?({:ok, _}, git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/#{branch}"]))
   end
 
-  defp maybe_supply_pack(_wt, false, _on_error), do: :ok
+  defp maybe_assert_scaffold(_wt, false, _harnesses), do: :ok
 
-  defp maybe_supply_pack(%__MODULE__{path: path} = wt, true, on_error) do
-    case TargetPack.supply(path) do
-      {:ok, _summary} ->
-        :ok
+  defp maybe_assert_scaffold(%__MODULE__{path: path} = wt, true, harnesses) do
+    missing = Enum.reject(@scaffold_dirs, &File.dir?(Path.join(path, &1)))
 
-      {:error, reason} ->
-        # `create/2` leaves nothing half-made; `restore/1` keeps the worktree for the caller.
-        if on_error == :teardown, do: _ = remove(wt)
-        {:error, {:pack_supply, reason}}
-    end
-  end
+    missing_integration =
+      (harnesses || [HarnessCatalog.default_name()])
+      |> HarnessRoute.integration_dirs()
+      |> Enum.reject(fn {_harness, dir, _hint} -> File.dir?(Path.join(path, dir)) end)
 
-  defp maybe_assert_scaffold(_wt, false), do: :ok
-
-  defp maybe_assert_scaffold(%__MODULE__{path: path} = wt, true) do
-    missing =
-      Enum.reject(@scaffold_dirs, &File.dir?(Path.join(path, &1)))
-
-    case missing do
-      [] ->
-        :ok
-
-      _ ->
+    cond do
+      missing != [] ->
         # Don't run a feature in an unguarded tree: tear it down and fail loudly.
         _ = remove(wt)
         {:error, {:missing_scaffold, missing}}
+
+      missing_integration != [] ->
+        _ = remove(wt)
+        [{harness, dir, hint} | _] = missing_integration
+        {:error, {:harness_integration_missing, harness, dir, hint}}
+
+      true ->
+        :ok
     end
   end
 
@@ -483,6 +620,19 @@ defmodule Autonomous.Worktree do
     end
   end
 
+  @doc """
+  Paths the branch changes relative to `base` — its own commits only
+  (`git diff --name-only <base>...<branch>`). A git failure returns `{:error, _}`.
+  """
+  @spec changed_paths(Path.t(), String.t(), String.t()) ::
+          {:ok, [String.t()]} | {:error, term()}
+  def changed_paths(repo, branch, base)
+      when is_binary(repo) and is_binary(branch) and is_binary(base) do
+    with {:ok, out} <- git(repo, ["diff", "--name-only", "#{base}...#{branch}"]) do
+      {:ok, String.split(out, "\n", trim: true)}
+    end
+  end
+
   defp parse_count(count_str) do
     case Integer.parse(count_str) do
       {count, ""} -> {:ok, count}
@@ -490,10 +640,30 @@ defmodule Autonomous.Worktree do
     end
   end
 
-  defp git(repo, args) do
-    case System.cmd("git", ["-C", repo | args], stderr_to_stdout: true) do
+  # `mode` (a `PublishAuth.push_mode/0`) is passed only by the calls that touch the
+  # network — `fetch` and `push` — which get the publishing credentials explicitly
+  # (feature 048). Every other git call is local and runs with the plain env.
+  defp git(repo, args, mode \\ nil) do
+    {argv, env} =
+      if mode do
+        network_invocation(repo, args, PublishAuth.publish_env(), mode)
+      else
+        {["-C", repo | args], []}
+      end
+
+    case System.cmd("git", argv, stderr_to_stdout: true, env: env) do
       {out, 0} -> {:ok, String.trim(out)}
       {out, code} -> {:error, {:git_failed, code, String.trim(out)}}
     end
+  end
+
+  @doc false
+  # Pure builder behind the network git calls: `{argv, env}` with the mode's extra
+  # `-c` args right after `-C <repo>` and the publishing env for `System.cmd/3`.
+  @spec network_invocation(Path.t(), [String.t()], PublishAuth.publish_env(), term()) ::
+          {[String.t()], [{String.t(), String.t()}]}
+  def network_invocation(repo, args, publish_env, mode) do
+    {extra, env} = PublishAuth.command_env(publish_env, :git, mode)
+    {["-C", repo | extra] ++ args, env}
   end
 end

@@ -315,7 +315,7 @@ defmodule Autonomous.Remediation do
 
       with {:ok, threshold} <- validate_threshold(fetch(input, :threshold, :high)),
            {:ok, attempt_limit} <- validate_attempt_limit(fetch(input, :attempt_limit, 2)),
-           {:ok, model} <- validate_model(fetch(input, :model, nil)),
+           {:ok, model} <- validate_model(fetch(input, :model, nil), fetch(input, :harness, nil)),
            {:ok, exhaustion_policy} <-
              validate_exhaustion_policy(fetch(input, :exhaustion_policy, :escalate)) do
         {:ok,
@@ -346,6 +346,7 @@ defmodule Autonomous.Remediation do
         threshold: default(ctx.auto_remediation_threshold, :high),
         attempt_limit: default(ctx.auto_remediation_attempt_limit, 2),
         model: ctx.auto_remediation_model,
+        harness: Autonomous.HarnessRoute.resolve(:auto_remediation, ctx),
         exhaustion_policy: default(ctx.auto_remediation_exhaustion_policy, :escalate)
       })
     end
@@ -361,6 +362,7 @@ defmodule Autonomous.Remediation do
             2
           ),
         model: field(map, "auto_remediation_model", :auto_remediation_model),
+        harness: map_harness(map),
         exhaustion_policy:
           default(
             field(
@@ -371,6 +373,12 @@ defmodule Autonomous.Remediation do
             :escalate
           )
       })
+    end
+
+    # The manifest map of a run record: the same route a `RunContext` struct would resolve.
+    defp map_harness(map) do
+      ctx = Autonomous.RunContext.from_map(Map.new(map, fn {k, v} -> {to_string(k), v} end))
+      Autonomous.HarnessRoute.resolve(:auto_remediation, ctx)
     end
 
     defp fetch(input, key, default) when is_map(input), do: Map.get(input, key, default)
@@ -397,7 +405,14 @@ defmodule Autonomous.Remediation do
     defp validate_attempt_limit(value) when is_integer(value) and value in 1..5, do: {:ok, value}
     defp validate_attempt_limit(value), do: {:error, {:invalid_attempt_limit, value}}
 
-    defp validate_model(model), do: Config.remediation_model(:analyze, model)
+    # 066: the loop runs on the harness routed for `auto_remediation` (`:harness`, default the
+    # built-in default). `nil` resolves to that harness's loop default (an explicit analyze model it
+    # accepts, else its `auto_remediation` default); a value must be accepted by that harness.
+    defp validate_model(nil, harness) do
+      Autonomous.HarnessRoute.model(:auto_remediation, %{harness_default: harness}, nil)
+    end
+
+    defp validate_model(model, harness), do: Config.remediation_model(:analyze, model, harness)
 
     defp validate_exhaustion_policy(value) do
       case parse_policy(value) do

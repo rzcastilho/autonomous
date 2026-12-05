@@ -11,7 +11,7 @@ defmodule Autonomous.ContinueRunAtomicTest do
 
   import ExUnit.CaptureLog
 
-  alias Autonomous.{Config, Feature, RepoIdentity, TargetPack, Worktree, Workers}
+  alias Autonomous.{Config, Feature, RepoIdentity, Worktree, Workers}
 
   @coordinator Autonomous.Coordinator
   @stack_tracker Autonomous.StackTracker
@@ -280,18 +280,18 @@ defmodule Autonomous.ContinueRunAtomicTest do
     end
   end
 
-  # 039: the pack contract check runs on every run, so the r000003 incident
-  # (a parked run whose committed pack lags) is refused without any profile.
-  describe "the incident: committed pack lags contract 6 (always-on check)" do
+  # The r000003 incident: a parked run whose target fails preflight is refused
+  # with the run left parked. (The original cause, a lagging committed pack, is
+  # no longer checked; a reverted template constitution stands in for it.)
+  describe "the incident: the target fails preflight on continue" do
     setup do
       repo = Path.join(System.tmp_dir!(), "continue_atomic_#{System.unique_integer([:positive])}")
       root = repo <> "_wt"
       remote = repo <> "_remote.git"
       File.mkdir_p!(repo)
       File.mkdir_p!(remote)
-      {:ok, _} = TargetPack.install(repo)
-      # 044: a committed pack is the marker alone here; the local settings are never tracked.
-      File.rm!(Path.join(repo, ".claude/settings.local.json"))
+      File.mkdir_p!(Path.join(repo, ".claude/skills"))
+      File.mkdir_p!(Path.join(repo, ".specify/memory"))
       File.write!(Path.join(repo, ".specify/memory/constitution.md"), "# Real\n\n1. cents.\n")
       git!(remote, ["init", "-q", "--bare"])
       git!(repo, ["init", "-q", "-b", "main"])
@@ -324,21 +324,23 @@ defmodule Autonomous.ContinueRunAtomicTest do
     defp git!(repo, args),
       do: {_, 0} = System.cmd("git", ["-C", repo | args], stderr_to_stdout: true)
 
-    defp downgrade_pack(repo) do
-      File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 5}))
+    @constitution ".specify/memory/constitution.md"
+
+    defp break_preflight(repo) do
+      File.write!(Path.join(repo, @constitution), "<!-- AUTONOMOUS_TEMPLATE -->\n# Template\n")
       git!(repo, ["add", "-A"])
-      git!(repo, ["commit", "-q", "-m", "pack lags"])
+      git!(repo, ["commit", "-q", "-m", "constitution reverted to the template"])
     end
 
-    test "is refused with the pack problem, leaves the run parked, then continues after the fix",
+    test "is refused with the preflight problem, leaves the run parked, then continues after the fix",
          %{repo: repo} do
       run_key = park({:halted, :critical_finding})
-      downgrade_pack(repo)
+      break_preflight(repo)
       before = snapshot(run_key)
 
       # No :runner/:executor seam — the refusal must come from
       # preflight_stacked/1, as in r000003.
-      assert {:error, {:preflight, [{:pack_outdated, ".claude/autonomous-pack.json", _} | _]}} =
+      assert {:error, {:preflight, [{:default_constitution, _} | _]}} =
                Autonomous.continue_run(features: features(), owner: self())
 
       assert_intact(run_key, before)
@@ -346,9 +348,9 @@ defmodule Autonomous.ContinueRunAtomicTest do
       assert Process.whereis(@stack_tracker) == nil
 
       # US1-AS3: fix the cause and the same call now proceeds.
-      File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
+      File.write!(Path.join(repo, @constitution), "# Real\n\n1. cents.\n")
       git!(repo, ["add", "-A"])
-      git!(repo, ["commit", "-q", "-m", "pack fixed"])
+      git!(repo, ["commit", "-q", "-m", "constitution fixed"])
 
       me = self()
 
@@ -366,17 +368,18 @@ defmodule Autonomous.ContinueRunAtomicTest do
     end
   end
 
-  # 044 US2-4: the other remedy — remove the pack from version control so the
-  # orchestrator supplies it.
-  describe "committed pack lags, remedy: remove it from version control" do
+  # 066 US3-3: a harness route added at continue whose integration directory the target lacks is
+  # refused at preflight, with the run left parked and byte-identical (035), then continues once the
+  # target has the directory.
+  describe "a new harness route the target cannot serve (feature 066)" do
     setup do
-      repo = Path.join(System.tmp_dir!(), "continue_044_#{System.unique_integer([:positive])}")
+      repo = Path.join(System.tmp_dir!(), "continue_066_#{System.unique_integer([:positive])}")
       root = repo <> "_wt"
       remote = repo <> "_remote.git"
+      File.mkdir_p!(repo)
+      File.mkdir_p!(remote)
       File.mkdir_p!(Path.join(repo, ".claude/skills"))
       File.mkdir_p!(Path.join(repo, ".specify/memory"))
-      File.mkdir_p!(remote)
-      File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 5}))
       File.write!(Path.join(repo, ".specify/memory/constitution.md"), "# Real\n\n1. cents.\n")
       git!(remote, ["init", "-q", "--bare"])
       git!(repo, ["init", "-q", "-b", "main"])
@@ -384,7 +387,7 @@ defmodule Autonomous.ContinueRunAtomicTest do
       git!(repo, ["config", "user.name", "T"])
       git!(repo, ["remote", "add", "origin", remote])
       git!(repo, ["add", "-A"])
-      git!(repo, ["commit", "-q", "-m", "old pack"])
+      git!(repo, ["commit", "-q", "-m", "pack"])
 
       prev = for k <- [:repo, :worktree_root], do: {k, Application.get_env(:autonomous, k)}
       Application.put_env(:autonomous, :repo, repo)
@@ -406,26 +409,158 @@ defmodule Autonomous.ContinueRunAtomicTest do
       {:ok, repo: repo}
     end
 
-    test "the refusal leaves the run parked; `git rm --cached` then lets it continue", %{
+    test "is refused naming the harness, leaves the run parked, then continues after the fix", %{
       repo: repo
     } do
       run_key = park({:halted, :critical_finding})
       before = snapshot(run_key)
 
-      assert {:error, {:preflight, [{:pack_outdated, ".claude/autonomous-pack.json", hint} | _]}} =
-               Autonomous.continue_run(features: features(), owner: self())
+      assert {:error, {:preflight, problems}} =
+               Autonomous.continue_run(
+                 features: features(),
+                 harness: [implement: "stub"],
+                 owner: self()
+               )
 
-      assert hint =~ "git rm --cached"
+      assert {:harness_integration_missing, "stub", ".stub/skills", _hint} =
+               Enum.find(problems, &match?({:harness_integration_missing, _, _, _}, &1))
+
       assert_intact(run_key, before)
+      assert_nothing_running(run_key, stopping_feature())
+      assert Process.whereis(@stack_tracker) == nil
 
-      git!(repo, ["rm", "-q", "--cached", ".claude/autonomous-pack.json"])
-      git!(repo, ["commit", "-q", "-m", "stop tracking the pack"])
+      File.mkdir_p!(Path.join(repo, ".stub/skills"))
+      File.write!(Path.join(repo, ".stub/skills/.gitkeep"), "")
+      git!(repo, ["add", "-A"])
+      git!(repo, ["commit", "-q", "-m", "stub skills"])
+
       me = self()
 
       assert {:ok, pid} =
                Autonomous.continue_run(
                  features: features(),
+                 harness: [implement: "stub"],
                  runner: fake_runner(me, %{"002" => :done}),
+                 owner: me
+               )
+
+      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+      assert {:ok, %{run: %{state: state}}} = Store.run(run_key)
+      assert state in [:in_flight, :completed]
+    end
+  end
+
+  # 048 US3: a missing publishing credential is a preflight refusal, appended after
+  # any pack problem, before any store write, worktree, cost entry or session.
+  describe "publishing credentials missing (feature 048)" do
+    setup do
+      repo = Path.join(System.tmp_dir!(), "continue_048_#{System.unique_integer([:positive])}")
+      root = repo <> "_wt"
+      remote = repo <> "_remote.git"
+      File.mkdir_p!(repo)
+      File.mkdir_p!(remote)
+      File.mkdir_p!(Path.join(repo, ".claude/skills"))
+      File.mkdir_p!(Path.join(repo, ".specify/memory"))
+      File.write!(Path.join(repo, ".specify/memory/constitution.md"), "# Real\n\n1. cents.\n")
+      git!(remote, ["init", "-q", "--bare"])
+      git!(repo, ["init", "-q", "-b", "main"])
+      git!(repo, ["config", "user.email", "t@e.com"])
+      git!(repo, ["config", "user.name", "T"])
+      git!(repo, ["remote", "add", "origin", remote])
+      git!(repo, ["add", "-A"])
+      git!(repo, ["commit", "-q", "-m", "pack"])
+
+      prev =
+        for k <- [:repo, :worktree_root, :publish_facts],
+            do: {k, Application.get_env(:autonomous, k)}
+
+      Application.put_env(:autonomous, :repo, repo)
+      Application.put_env(:autonomous, :worktree_root, root)
+
+      on_exit(fn ->
+        for {k, v} <- prev,
+            do:
+              if(v,
+                do: Application.put_env(:autonomous, k, v),
+                else: Application.delete_env(:autonomous, k)
+              )
+
+        File.rm_rf(repo)
+        File.rm_rf(root)
+        File.rm_rf(remote)
+      end)
+
+      {:ok, repo: repo}
+    end
+
+    defp no_credentials do
+      Application.put_env(:autonomous, :publish_facts, %{
+        agent: :absent,
+        token?: false,
+        login: :absent,
+        remote_scheme: :ssh
+      })
+    end
+
+    @missing [
+      {:publish_credential_missing, :push, :no_agent},
+      {:publish_credential_missing, :pr, :no_login}
+    ]
+
+    test "continue_run/1 is refused and leaves the parked run byte-identical" do
+      run_key = park({:halted, :critical_finding})
+      before = snapshot(run_key)
+      no_credentials()
+
+      assert {:error, {:preflight, @missing}} =
+               Autonomous.continue_run(features: features(), owner: self())
+
+      assert_intact(run_key, before)
+      assert_nothing_running(run_key, stopping_feature())
+      assert Process.whereis(@stack_tracker) == nil
+    end
+
+    test "run/1 is refused before any worktree or run record" do
+      no_credentials()
+
+      assert {:error, {:preflight, @missing}} =
+               Autonomous.run(features: features(), owner: self())
+
+      assert Store.parked_run(repo_id()) == :none
+      refute File.exists?(Worktree.locate(feat("001", 1)).path)
+      assert Process.whereis(@coordinator) == nil
+    end
+
+    test "run_spec/2 is refused with the publish problems", %{repo: _repo} do
+      no_credentials()
+
+      assert {:error, {:preflight, @missing}} = Autonomous.run_spec("add a thing", owner: self())
+    end
+
+    test "publish problems follow target problems in one list", %{repo: repo} do
+      break_preflight(repo)
+      no_credentials()
+
+      assert {:error, {:preflight, [{:default_constitution, _} | rest]}} =
+               Autonomous.run(features: features(), owner: self())
+
+      assert rest == @missing
+    end
+
+    test "a token alone satisfies both credentials" do
+      Application.put_env(:autonomous, :publish_facts, %{
+        agent: :absent,
+        token?: true,
+        login: :absent,
+        remote_scheme: :ssh
+      })
+
+      me = self()
+
+      assert {:ok, pid} =
+               Autonomous.run(
+                 features: features(),
+                 runner: fake_runner(me, %{"001" => :done, "002" => :done}),
                  owner: me
                )
 

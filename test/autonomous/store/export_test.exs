@@ -275,6 +275,31 @@ defmodule Autonomous.Store.ExportTest do
     end
   end
 
+  describe "issue (051)" do
+    test "the key appears only when the feature has an issue link" do
+      link = %{
+        number: 42,
+        url: "https://github.com/a/b/issues/42",
+        title: "T",
+        default_branch: "main"
+      }
+
+      [f] = decode(base_input([bare_feature(%{issue: link})]))["run"]["features"]
+
+      assert f["issue"] == %{
+               "number" => 42,
+               "url" => "https://github.com/a/b/issues/42",
+               "title" => "T",
+               "default_branch" => "main"
+             }
+
+      for extra <- [%{}, %{issue: nil}] do
+        [f] = decode(base_input([bare_feature(extra)]))["run"]["features"]
+        refute Map.has_key?(f, "issue")
+      end
+    end
+  end
+
   describe "conversations (040)" do
     defp feature_with(attempt) do
       %{

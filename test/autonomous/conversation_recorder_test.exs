@@ -4,9 +4,9 @@ defmodule Autonomous.ConversationRecorderTest do
   alias Autonomous.{
     Conversation,
     ConversationEntry,
+    ConversationEvents,
     ConversationFile,
     ConversationIdentity,
-    FakeSdk,
     PhaseResult
   }
 
@@ -16,8 +16,6 @@ defmodule Autonomous.ConversationRecorderTest do
   @moduletag :tmp_dir
 
   setup %{tmp_dir: root} do
-    on_exit(&FakeSdk.reset/0)
-
     identity = %ConversationIdentity{
       repo_id: "o:repo",
       run_id: "r000001",
@@ -38,11 +36,20 @@ defmodule Autonomous.ConversationRecorderTest do
     %{identity: identity, request: request, root: root}
   end
 
+  # A text run flushes before the next entry; each frame is a text then an approval so
+  # one call is one `:text` entry.
   defp frame(text) do
-    FakeSdk.frame(:assistant, %{
-      "message" => %{"id" => "m", "content" => [%{"type" => "text", "text" => text}]}
-    })
+    [ConversationEvents.text(text), ConversationEvents.permission("p", "Read", "approve")]
   end
+
+  defp saved(root, ref) do
+    {:ok, entries, :eof} =
+      ConversationFile.page(ConversationFile.resolve(root, ref.path), 0, 100_000)
+
+    entries
+  end
+
+  defp send_events(pid, events), do: ConversationEvents.feed(pid, List.flatten([events]))
 
   defp ok_result(sid \\ "sess-1"), do: %PhaseResult{status: :ok, session_id: sid, final_text: "x"}
 
@@ -60,15 +67,13 @@ defmodule Autonomous.ConversationRecorderTest do
     end)
   end
 
-  test "open adds the marker, writes start + prompt; close writes one :end and returns a captured ref",
+  test "open writes start with the prompt; close writes one :end and returns a captured ref",
        %{identity: identity, request: request, root: root} do
     assert {:ok, handle, req} = Conversation.open(identity, request)
-    marker = req.metadata["claude"].env["AUTONOMOUS_CONVERSATION"]
-    assert is_binary(marker)
-    assert req.metadata["claude"].env["A"] == "b"
-    assert %{req | metadata: request.metadata} == request
+    assert req == request
 
-    send(handle.pid, {:frame, frame("hello")})
+    send_events(handle.pid, [ConversationEvents.text("hello"), ConversationEvents.tool_call("t1")])
+
     wait_for_entries(handle, 3)
 
     assert [%{conversation_id: id}] = Conversation.in_flight("o:repo")
@@ -88,10 +93,68 @@ defmodule Autonomous.ConversationRecorderTest do
 
     path = ConversationFile.resolve(root, ref.path)
     assert {:ok, entries, :eof} = ConversationFile.page(path, 0, 100)
-    assert Enum.map(entries, & &1.kind) == [:start, :prompt, :assistant_text, :end]
+    assert Enum.map(entries, & &1.kind) == [:start, :text, :tool_call, :end]
     assert Enum.map(entries, & &1.seq) == [0, 1, 2, 3]
     assert File.stat!(path).size == ref.bytes
+    assert hd(entries).body["prompt"] == "do the thing"
+    assert hd(entries).body["model"] == "opus"
     assert List.last(entries).body["outcome"] == "completed"
+    assert List.last(entries).body["status"] == "completed"
+  end
+
+  test "contiguous text deltas coalesce into one entry, flushed at close", %{
+    identity: identity,
+    request: request,
+    root: root
+  } do
+    {:ok, handle, _} = Conversation.open(identity, request)
+
+    send_events(handle.pid, [
+      ConversationEvents.text("hel"),
+      ConversationEvents.text("lo "),
+      ConversationEvents.text("world"),
+      ConversationEvents.thinking("hm"),
+      ConversationEvents.text("tail")
+    ])
+
+    ref = Conversation.close(handle, ok_result())
+    entries = saved(root, ref)
+
+    assert Enum.map(entries, & &1.kind) == [:start, :text, :thinking, :text, :end]
+    assert Enum.map(entries, & &1.body["text"]) == [nil, "hello world", "hm", "tail", nil]
+  end
+
+  test "the end entry sums tokens and cost the usage events reported", %{
+    identity: identity,
+    request: request,
+    root: root
+  } do
+    {:ok, handle, _} = Conversation.open(identity, request)
+
+    send_events(handle.pid, [
+      ConversationEvents.usage(%{"input_tokens" => 10, "output_tokens" => 5, "cost_usd" => 0.5}),
+      ConversationEvents.usage(%{"input_tokens" => 1, "output_tokens" => 2, "cost_usd" => 0.25})
+    ])
+
+    ref = Conversation.close(handle, ok_result())
+    end_body = root |> saved(ref) |> List.last() |> Map.fetch!(:body)
+
+    assert end_body["tokens"] == %{"input_tokens" => 11, "output_tokens" => 7}
+    assert end_body["cost_usd"] == 0.75
+    assert end_body["cost_kind"] == "reported"
+  end
+
+  test "an end entry with no usage carries no tokens or cost", %{
+    identity: identity,
+    request: request,
+    root: root
+  } do
+    {:ok, handle, _} = Conversation.open(identity, request)
+    ref = Conversation.close(handle, ok_result())
+    end_body = root |> saved(ref) |> List.last() |> Map.fetch!(:body)
+
+    refute Map.has_key?(end_body, "tokens")
+    refute Map.has_key?(end_body, "cost_usd")
   end
 
   test "catch_up / entry serve the window; unknown id is :not_live / :not_found", %{
@@ -99,13 +162,13 @@ defmodule Autonomous.ConversationRecorderTest do
     request: request
   } do
     {:ok, handle, _} = Conversation.open(identity, request)
-    send(handle.pid, {:frame, frame("a")})
+    send_events(handle.pid, [ConversationEvents.text("a"), ConversationEvents.tool_call("t1")])
     wait_for_entries(handle, 3)
 
     assert {:ok, [_, _, %ConversationEntry{seq: 2}], 2, false} =
              Conversation.catch_up(handle.conversation_id)
 
-    assert {:ok, %{seq: 1, kind: :prompt}} = Conversation.entry(handle.conversation_id, 1)
+    assert {:ok, %{seq: 1, kind: :text}} = Conversation.entry(handle.conversation_id, 1)
     assert Conversation.entry(handle.conversation_id, 99) == :not_found
 
     Conversation.close(handle, ok_result())
@@ -118,10 +181,10 @@ defmodule Autonomous.ConversationRecorderTest do
     {:ok, handle, _} = Conversation.open(identity, request)
     id = handle.conversation_id
 
-    for i <- 1..20, do: send(handle.pid, {:frame, frame("pre #{i}")})
+    for i <- 1..20, do: send_events(handle.pid, frame("pre #{i}"))
     Conversation.subscribe(id)
     {:ok, window, last_seq, _} = Conversation.catch_up(id)
-    for i <- 1..20, do: send(handle.pid, {:frame, frame("post #{i}")})
+    for i <- 1..20, do: send_events(handle.pid, frame("post #{i}"))
 
     ref = Conversation.close(handle, ok_result())
 
@@ -161,22 +224,7 @@ defmodule Autonomous.ConversationRecorderTest do
 
     echo = Enum.join(Map.values(secrets), " | ")
 
-    send(
-      handle.pid,
-      {:frame,
-       FakeSdk.frame(:user, %{
-         "message" => %{
-           "content" => [
-             %{
-               "type" => "tool_result",
-               "tool_use_id" => "t",
-               "content" => echo,
-               "is_error" => false
-             }
-           ]
-         }
-       })}
-    )
+    send_events(handle.pid, ConversationEvents.tool_result("t", echo))
 
     ref = Conversation.close(handle, ok_result())
 
@@ -196,7 +244,7 @@ defmodule Autonomous.ConversationRecorderTest do
     root: root
   } do
     {:ok, handle, _} = Conversation.open(identity, request)
-    send(handle.pid, {:frame, frame("x")})
+    send_events(handle.pid, frame("x"))
     wait_for_entries(handle, 3)
     ref = Process.monitor(handle.pid)
     Process.exit(handle.pid, :kill)
@@ -263,10 +311,10 @@ defmodule Autonomous.ConversationRecorderTest do
     %{handle: %{io: io}} = :sys.get_state(handle.pid)
     File.close(io)
 
-    send(handle.pid, {:frame, frame("after failure")})
-    assert_receive {:conversation, ^id, :entry, %{kind: :assistant_text}}
+    send_events(handle.pid, frame("after failure"))
+    assert_receive {:conversation, ^id, :entry, %{kind: :text}}
     assert {:ok, entries, _, _} = Conversation.catch_up(id)
-    assert Enum.any?(entries, &(&1.kind == :assistant_text))
+    assert Enum.any?(entries, &(&1.kind == :text))
 
     assert %ConversationRef{status: :partial, reason: {:write_failed, _}} =
              Conversation.close(handle, ok_result())
@@ -275,8 +323,8 @@ defmodule Autonomous.ConversationRecorderTest do
   test "two overlapping sessions never cross entries", %{identity: identity, request: request} do
     {:ok, a, _} = Conversation.open(identity, request)
     {:ok, b, _} = Conversation.open(%{identity | feature_id: "002"}, request)
-    send(a.pid, {:frame, frame("from A")})
-    send(b.pid, {:frame, frame("from B")})
+    send_events(a.pid, frame("from A"))
+    send_events(b.pid, frame("from B"))
     ea = wait_for_entries(a, 3)
     eb = wait_for_entries(b, 3)
     assert Enum.any?(ea, &(&1.body["text"] == "from A"))
@@ -292,7 +340,7 @@ defmodule Autonomous.ConversationRecorderTest do
     request: request
   } do
     {:ok, handle, _} = Conversation.open(identity, request)
-    send(handle.pid, {:frame, frame("early")})
+    send_events(handle.pid, frame("early"))
     wait_for_entries(handle, 3)
 
     task = Task.async(fn -> Conversation.catch_up(handle.conversation_id) end)
@@ -314,42 +362,34 @@ defmodule Autonomous.ConversationRecorderTest do
       end)
     end
 
-    defp saved(root, ref) do
-      {:ok, entries, :eof} =
-        ConversationFile.page(ConversationFile.resolve(root, ref.path), 0, 100_000)
-
-      entries
-    end
-
-    test "stderr lines interleave with frames in mailbox order",
+    test "stderr lines interleave with events in mailbox order",
          %{identity: identity, request: request, root: root} do
       {:ok, handle, _} = Conversation.open(identity, request)
-      send(handle.pid, {:stderr, "warn one"})
-      send(handle.pid, {:frame, frame("hello")})
-      send(handle.pid, {:stderr, "warn two"})
+      send_events(handle.pid, ConversationEvents.stderr("warn one"))
+      send_events(handle.pid, ConversationEvents.text("hello"))
+      send_events(handle.pid, ConversationEvents.stderr("warn two"))
       ref = Conversation.close(handle, ok_result())
 
       entries = saved(root, ref)
 
       assert Enum.map(entries, & &1.kind) ==
-               [:start, :prompt, :stderr, :assistant_text, :stderr, :end]
+               [:start, :stderr, :text, :stderr, :end]
 
       assert Enum.map(Enum.filter(entries, &(&1.kind == :stderr)), & &1.body["line"]) ==
                ["warn one", "warn two"]
     end
 
-    test "credentials are masked in stderr lines and in a synthetic result's error",
+    test "credentials are masked in stderr lines and in a failed tool result",
          %{identity: identity, request: request, root: root} do
       System.put_env("GH_TOKEN", "ghp_supersecret1234")
       on_exit(fn -> System.delete_env("GH_TOKEN") end)
 
       {:ok, handle, _} = Conversation.open(identity, request)
-      send(handle.pid, {:stderr, "auth failed ghp_supersecret1234"})
 
-      send(
-        handle.pid,
-        {:frame, ClaudeAgentSDK.Message.error_result("exit with ghp_supersecret1234")}
-      )
+      send_events(handle.pid, [
+        ConversationEvents.stderr("auth failed ghp_supersecret1234"),
+        ConversationEvents.tool_result("t", "exit with ghp_supersecret1234", true)
+      ])
 
       ref = Conversation.close(handle, ok_result())
       contents = File.read!(ConversationFile.resolve(root, ref.path))
@@ -363,7 +403,7 @@ defmodule Autonomous.ConversationRecorderTest do
       put_env!(:conversation_stderr_tail, 3)
 
       {:ok, handle, _} = Conversation.open(identity, request)
-      for i <- 1..10, do: send(handle.pid, {:stderr, "l#{i}"})
+      send_events(handle.pid, for(i <- 1..10, do: ConversationEvents.stderr("l#{i}")))
       ref = Conversation.close(handle, ok_result())
 
       entries = saved(root, ref)
@@ -388,7 +428,7 @@ defmodule Autonomous.ConversationRecorderTest do
       put_env!(:conversation_stderr_tail, 3)
 
       {:ok, handle, _} = Conversation.open(identity, request)
-      for i <- 1..5, do: send(handle.pid, {:stderr, "l#{i}"})
+      send_events(handle.pid, for(i <- 1..5, do: ConversationEvents.stderr("l#{i}")))
       ref = Conversation.close(handle, ok_result())
 
       stderr = root |> saved(ref) |> Enum.filter(&(&1.kind == :stderr))
@@ -396,32 +436,34 @@ defmodule Autonomous.ConversationRecorderTest do
       refute Enum.any?(stderr, &Map.has_key?(&1.body, "notice"))
     end
 
-    test "a startup failure with stderr only (no frames) is recorded",
+    test "a startup failure with stderr only (no other events) is recorded",
          %{identity: identity, request: request, root: root} do
       {:ok, handle, _} = Conversation.open(identity, request)
-      send(handle.pid, {:stderr, "Error: cannot read ~/.claude.json"})
+      send_events(handle.pid, ConversationEvents.stderr("Error: cannot read ~/.claude.json"))
       ref = Conversation.close(handle, ok_result())
 
-      assert Enum.map(saved(root, ref), & &1.kind) == [:start, :prompt, :stderr, :end]
+      assert Enum.map(saved(root, ref), & &1.kind) == [:start, :stderr, :end]
     end
 
     test "a stderr message sent after close is a harmless no-op",
          %{identity: identity, request: request} do
       {:ok, handle, _} = Conversation.open(identity, request)
       Conversation.close(handle, ok_result())
-      assert send(handle.pid, {:stderr, "late"}) == {:stderr, "late"}
+      late = {:event, ConversationEvents.stderr("late")}
+      assert send(handle.pid, late) == late
     end
 
-    test "a fault while processing stderr degrades capture, never crashes",
+    test "a fault while processing an event degrades capture, never crashes",
          %{identity: identity, request: request} do
       {:ok, handle, _} = Conversation.open(identity, request)
-      send(handle.pid, {:stderr, :not_a_binary})
+      send(handle.pid, {:event, :not_an_event})
+      _ = :sys.get_state(handle.pid)
       assert Process.alive?(handle.pid)
       ref = Conversation.close(handle, ok_result())
       assert ref.status == :partial
     end
 
-    test "SC-006: a 100,000-line flood keeps 2,000 lines + one notice, frames and end intact",
+    test "SC-006: a 100,000-line flood keeps 2,000 lines + one notice, text and end intact",
          %{identity: identity, request: request, root: root} do
       {:ok, handle, _} = Conversation.open(identity, request)
       pid = handle.pid
@@ -429,8 +471,10 @@ defmodule Autonomous.ConversationRecorderTest do
       sender =
         Task.async(fn ->
           for i <- 1..100_000 do
-            if rem(i, 25_000) == 0, do: send(pid, {:frame, frame("f#{i}")})
-            send(pid, {:stderr, "line #{i}"})
+            if rem(i, 25_000) == 0,
+              do: for(e <- frame("f#{i}"), do: send(pid, {:event, e}))
+
+            send(pid, {:event, ConversationEvents.stderr("line #{i}")})
           end
 
           :sent
@@ -454,29 +498,25 @@ defmodule Autonomous.ConversationRecorderTest do
                Enum.filter(stderr, &Map.has_key?(&1.body, "notice"))
 
       assert List.last(entries).kind == :end
-      assert Enum.count(entries, &(&1.kind == :assistant_text)) == 4
+      assert Enum.count(entries, &(&1.kind == :text)) == 4
     end
   end
 
-  test "close/2 returns the pre-043 ConversationRef shape after usage, stderr and an error result",
+  test "close/2 returns the ConversationRef shape after usage, stderr and a failed result",
        %{identity: identity, request: request} do
     {:ok, handle, _} = Conversation.open(identity, request)
 
-    send(
-      handle.pid,
-      {:frame,
-       FakeSdk.frame(:stream_event, %{
-         "event" => %{"type" => "message_delta", "usage" => %{"output_tokens" => 5}}
-       })}
-    )
+    send_events(handle.pid, [
+      ConversationEvents.usage(%{"output_tokens" => 5}),
+      ConversationEvents.stderr("x")
+    ])
 
-    send(handle.pid, {:stderr, "x"})
-    send(handle.pid, {:frame, ClaudeAgentSDK.Message.error_result("CLI exited 1")})
-    ref = Conversation.close(handle, ok_result())
+    ref = Conversation.close(handle, %PhaseResult{status: :error, error: "CLI exited 1"})
 
     assert Map.keys(ref) |> Enum.sort() ==
              Map.keys(%ConversationRef{}) |> Enum.sort()
 
     assert ref.status in [:captured, :partial, :not_captured]
+    assert ref.outcome == {:error, "CLI exited 1"}
   end
 end

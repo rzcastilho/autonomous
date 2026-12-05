@@ -40,7 +40,17 @@ defmodule Autonomous.ConversationSite do
 
   def identity(_state, _phase, _opts), do: nil
 
-  @doc "Open a recorder for `identity`; the request comes back unchanged on any failure."
+  @doc """
+  Options for `PhaseSession.run/3` (and so `Harness.session/2`): the recorder pid of an
+  open capture and the session's `WorkspaceTrust.Collector`, each only when present.
+  """
+  @spec session_opts(capture(), pid() | nil) :: keyword()
+  def session_opts(capture, collector \\ nil) do
+    recorder = with {:ok, %{pid: pid}} <- capture, do: pid
+    [recorder: if(is_pid(recorder), do: recorder), collector: collector]
+  end
+
+  @doc "Open a recorder for `identity`; the request is returned unchanged."
   @spec open(ConversationIdentity.t() | nil, struct()) :: {capture(), struct()}
   def open(identity, request) do
     case Conversation.open(identity, request) do

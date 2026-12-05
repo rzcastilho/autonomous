@@ -1,160 +1,16 @@
 defmodule Autonomous.Actions.RunFeaturePhaseTest do
-  # async: false — toggles the global :jido_harness providers / :jido_claude sdk_module.
+  # async: false — the fake ACP agent is installed through the global :jido_harness provider config.
   use ExUnit.Case, async: false
 
   alias Autonomous.Actions.RunFeaturePhase
-  alias Autonomous.{Config, Feature, PhaseRequest}
+  alias Autonomous.{Config, FakeAcp, Feature, PhaseRequest}
 
-  # Fake SDK that reports the built prompt back to the test process so the
-  # resume-guidance injection can be asserted end-to-end (no CLI, no spend).
-  defmodule CapturingSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(prompt, _opts) do
-      send(self(), {:captured_prompt, prompt})
-
-      [
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "sess-cap",
-            result: "ok",
-            num_turns: 1,
-            duration_ms: 1,
-            is_error: false,
-            total_cost_usd: 0.0,
-            usage: %{input_tokens: 0, output_tokens: 0},
-            model: "m"
-          },
-          raw: %{}
-        }
-      ]
-    end
+  setup do
+    on_exit(&FakeAcp.reset/0)
+    :ok
   end
 
-  # Fake SDK whose session reports success while one tool call never returns —
-  # the event-level signature of a model that ended its turn mid-flight.
-  defmodule StrandingSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(_prompt, _opts) do
-      [
-        tool_use("call-1", "Read"),
-        tool_result("call-1"),
-        tool_use("call-2", "Task"),
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "sess-strand",
-            result: "Waiting on agents before filling plan.md.",
-            num_turns: 2,
-            duration_ms: 1,
-            is_error: false,
-            total_cost_usd: 0.0,
-            usage: %{input_tokens: 0, output_tokens: 0},
-            model: "m"
-          },
-          raw: %{}
-        }
-      ]
-    end
-
-    defp tool_use(id, name) do
-      %Message{
-        type: :assistant,
-        data: %{
-          message: %{
-            "content" => [%{"type" => "tool_use", "id" => id, "name" => name, "input" => %{}}]
-          }
-        },
-        raw: %{}
-      }
-    end
-
-    defp tool_result(id) do
-      %Message{
-        type: :user,
-        data: %{
-          message: %{
-            "content" => [
-              %{
-                "type" => "tool_result",
-                "tool_use_id" => id,
-                "content" => "ok",
-                "is_error" => false
-              }
-            ]
-          }
-        },
-        raw: %{}
-      }
-    end
-  end
-
-  # 032: a session that reports success after a Bash command was auto-backgrounded
-  # at the CLI's 10-min cap and never read back — every call id is matched, so the
-  # pre-032 outstanding-work gate sees nothing wrong.
-  defmodule BackgroundingSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(prompt, _opts) do
-      send(self(), {:captured_prompt, prompt})
-
-      [
-        %Message{
-          type: :assistant,
-          data: %{
-            message: %{
-              "content" => [
-                %{
-                  "type" => "tool_use",
-                  "id" => "bg-1",
-                  "name" => "Bash",
-                  "input" => %{"command" => "npm run test:e2e"}
-                }
-              ]
-            }
-          },
-          raw: %{}
-        },
-        %Message{
-          type: :user,
-          data: %{
-            message: %{
-              "content" => [
-                %{
-                  "type" => "tool_result",
-                  "tool_use_id" => "bg-1",
-                  "is_error" => false,
-                  "content" =>
-                    "Command did not complete within its 600s timeout and was moved to the background (ID: bgx1). " <>
-                      "Output is being written to: /tmp/bgx1.output"
-                }
-              ]
-            }
-          },
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "sess-bg",
-            result: "Waiting for the e2e run.",
-            num_turns: 2,
-            duration_ms: 1,
-            is_error: false,
-            total_cost_usd: 0.0,
-            usage: %{input_tokens: 0, output_tokens: 0},
-            model: "m"
-          },
-          raw: %{}
-        }
-      ]
-    end
-  end
+  defp use_scenario(name, opts \\ []), do: FakeAcp.use(name, opts)
 
   defp context(state_overrides \\ %{}) do
     base = %{
@@ -173,9 +29,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
   end
 
   test "resume_prompt re-injects on every retry of the resumed phase" do
-    original = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-    on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+    use_scenario(:default)
 
     ctx =
       context(%{
@@ -184,10 +38,8 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
       })
 
     assert {:ok, _} = RunFeaturePhase.run(%{phase: :analyze}, ctx)
-    assert_received {:captured_prompt, prompt1}
-
     assert {:ok, _} = RunFeaturePhase.run(%{phase: :analyze}, ctx)
-    assert_received {:captured_prompt, prompt2}
+    assert [prompt1, prompt2] = FakeAcp.prompts()
 
     for prompt <- [prompt1, prompt2] do
       assert prompt =~ "Operator guidance (resume): resolved: use integer cents"
@@ -200,9 +52,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
   # task-phase and on the sweep (the session that owns the leftovers an
   # operator is usually resuming for), never on the task-phases in between.
   test "resume_prompt reaches the first chunk and the sweep, not middle task-phases" do
-    original = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-    on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+    use_scenario(:default)
 
     ctx = context(%{resume_phase: :implement, resume_prompt: "T105: defer M3/M4/M7"})
     tp = %Autonomous.TaskPlan.TaskPhase{ordinal: 1, number: "1", title: "Setup", tasks: []}
@@ -216,55 +66,24 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
 
     for {params, expected?} <- calls do
       assert {:ok, _} = RunFeaturePhase.run(params, ctx)
-      assert_received {:captured_prompt, prompt}
+      prompt = FakeAcp.last_prompt()
       assert prompt =~ "Operator guidance (resume): T105: defer M3/M4/M7" == expected?
     end
   end
 
-  defp restore(app, key, nil), do: Application.delete_env(app, key)
-  defp restore(app, key, val), do: Application.put_env(app, key, val)
-
-  # 039: no RunRequest built for RunFeaturePhase carries the retired
+  # 039: no session built for RunFeaturePhase carries the retired
   # AUTONOMOUS_ORCHESTRATED/AUTONOMOUS_CONTAINMENT_PROFILE markers — verified
-  # end-to-end through the real PhaseRequest.build/3 + adapter option-building
-  # seam, not just PhaseRequest's own unit tests.
-  defmodule EnvCapturingSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(_prompt, opts) do
-      send(self(), {:captured_env, opts.env})
-
-      [
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "sess-env",
-            result: "ok",
-            num_turns: 1,
-            duration_ms: 1,
-            is_error: false,
-            total_cost_usd: 0.0,
-            usage: %{input_tokens: 0, output_tokens: 0},
-            model: "m"
-          },
-          raw: %{}
-        }
-      ]
-    end
-  end
-
+  # end-to-end through the real PhaseRequest.build/3 and the harness, by what the
+  # (fake) agent process actually received.
   describe "no containment env markers (039)" do
     setup do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, EnvCapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
       :ok
     end
 
     test "a phase session carries neither retired marker" do
       assert {:ok, _} = RunFeaturePhase.run(%{phase: :analyze}, context(%{}))
-      assert_received {:captured_env, env}
+      env = FakeAcp.last_env()
       refute Map.has_key?(env, "AUTONOMOUS_ORCHESTRATED")
       refute Map.has_key?(env, "AUTONOMOUS_CONTAINMENT_PROFILE")
     end
@@ -275,7 +94,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
       assert {:ok, _} =
                RunFeaturePhase.run(%{phase: :implement, scope: {:task_phase, tp}}, context(%{}))
 
-      assert_received {:captured_env, env}
+      env = FakeAcp.last_env()
       refute Map.has_key?(env, "AUTONOMOUS_ORCHESTRATED")
       refute Map.has_key?(env, "AUTONOMOUS_CONTAINMENT_PROFILE")
     end
@@ -284,16 +103,14 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
   @all_phases [:specify, :clarify, :plan, :tasks, :analyze, :implement]
 
   test "resume guidance reaches only the resume phase, never downstream" do
-    original = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-    on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+    use_scenario(:default)
 
     ctx = context(%{resume_phase: :clarify, resume_prompt: "use REST, not GraphQL"})
 
     prompts =
       for phase <- @all_phases, into: %{} do
         assert {:ok, _} = RunFeaturePhase.run(%{phase: phase}, ctx)
-        assert_received {:captured_prompt, prompt}
+        prompt = FakeAcp.last_prompt()
         {phase, prompt}
       end
 
@@ -305,16 +122,14 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
   end
 
   test "a fresh run (no resume state) builds byte-identical prompts on every phase" do
-    original = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-    on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+    use_scenario(:default)
 
     ctx = context()
     feature = ctx.agent.state.feature
 
     for phase <- @all_phases do
       assert {:ok, _} = RunFeaturePhase.run(%{phase: phase}, ctx)
-      assert_received {:captured_prompt, prompt}
+      prompt = FakeAcp.last_prompt()
 
       expected = PhaseRequest.build(feature, phase, cwd: Config.repo()).prompt
       assert prompt == expected
@@ -322,9 +137,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
   end
 
   test "a scoped implement request defers the artifact gate to ChunkRunner's roll-up" do
-    original = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-    on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+    use_scenario(:default)
 
     tmp = Path.join(System.tmp_dir!(), "rfp_scope_#{System.unique_integer([:positive])}")
     File.mkdir_p!(tmp)
@@ -382,9 +195,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
     end
 
     defp with_capturing_sdk do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
     end
 
     defp feature_002_ctx(tmp) do
@@ -509,14 +320,13 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
     end
   end
 
-  test "a harness error is folded into an :error outcome (no crash, no cost)" do
-    original = Application.get_env(:jido_harness, :providers)
-    Application.put_env(:jido_harness, :providers, %{})
-    on_exit(fn -> Application.put_env(:jido_harness, :providers, original) end)
+  test "a session that cannot start is folded into an :error outcome carrying the death (no crash, no cost)" do
+    use_scenario(:died_at_start)
 
     assert {:ok, update} = RunFeaturePhase.run(%{phase: :specify}, context())
     assert update.last_outcome == :error
-    assert update.last_result == nil
+    assert %{session_died: %{kind: :start_failed}} = update.last_signals
+    assert update.last_result.error |> elem(0) == :session_died
     assert [%{phase: :specify, outcome: :error}] = update.history
   end
 
@@ -536,9 +346,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
     @template File.read!(Path.expand("../fixtures/templates/plan-template.md", __DIR__))
 
     test "an untouched template copy fails the gate as an unfilled artifact" do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
 
       tmp = planned_worktree(@template, @template)
       ctx = context(%{worktree: %{path: tmp}})
@@ -553,9 +361,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
     end
 
     test "a real plan still passes, template on disk or not" do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
 
       tmp = planned_worktree("# Plan: real\n\nWe will use Elixir.\n", @template)
       ctx = context(%{worktree: %{path: tmp}})
@@ -567,9 +373,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
 
   describe "the incomplete-session gate" do
     defp with_stranding_sdk do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, StrandingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:stranded)
     end
 
     test "an ungated phase that ends with work outstanding is an error" do
@@ -639,9 +443,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
 
   describe "the background-wait gate (032, US1)" do
     defp with_backgrounding_sdk do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, BackgroundingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:backgrounded, command: "npm run test:e2e")
     end
 
     defp tmp_repo(tag) do
@@ -700,9 +502,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
     end
 
     test "a session without backgrounding is unchanged" do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
 
       assert {:ok, update} = RunFeaturePhase.run(%{phase: :clarify}, context())
       assert update.last_outcome == :ok
@@ -710,9 +510,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
     end
 
     test "background_retry reaches the prompt as the corrective note" do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
 
       assert {:ok, _} =
                RunFeaturePhase.run(
@@ -720,7 +518,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
                  context()
                )
 
-      assert_received {:captured_prompt, prompt}
+      prompt = FakeAcp.last_prompt()
       assert prompt =~ "Retry note"
       assert prompt =~ "- npm run test:e2e"
     end
@@ -728,9 +526,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
 
   describe "artifact_absent_at_start? probe (net two arming signal)" do
     setup do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
       :ok
     end
 
@@ -801,9 +597,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
 
   describe "branch drift (027, US2)" do
     test "a session that leaves the orchestrator's branch fails the phase with drift naming both branches" do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
 
       tmp = Path.join(System.tmp_dir!(), "rfp_drift_#{System.unique_integer([:positive])}")
       File.mkdir_p!(tmp)
@@ -840,9 +634,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
     end
 
     test "a detached HEAD counts as drift too" do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
 
       tmp =
         Path.join(System.tmp_dir!(), "rfp_drift_detached_#{System.unique_integer([:positive])}")
@@ -876,9 +668,7 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
     end
 
     test "a session that stayed on the expected branch is unaffected" do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CapturingSDK)
-      on_exit(fn -> restore(:jido_claude, :sdk_module, original) end)
+      use_scenario(:default)
 
       tmp = Path.join(System.tmp_dir!(), "rfp_no_drift_#{System.unique_integer([:positive])}")
       File.mkdir_p!(tmp)
@@ -897,6 +687,78 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
 
       refute Map.has_key?(update.last_signals, :branch_drift)
       assert update.last_outcome == :ok
+    end
+  end
+
+  describe "the missing-dependency gate (063)" do
+    defp md_worktree(body) do
+      tmp = Path.join(System.tmp_dir!(), "rfp_md_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(Path.join(tmp, "specs/001-s"))
+      File.write!(Path.join(tmp, "specs/001-s/spec.md"), body)
+      System.cmd("git", ["init"], cd: tmp)
+      on_exit(fn -> File.rm_rf(tmp) end)
+      %{path: tmp}
+    end
+
+    defp use_capturing_sdk(name \\ :default) do
+      if name == :backgrounded,
+        do: use_scenario(:backgrounded, command: "npm run test:e2e"),
+        else: use_scenario(name)
+    end
+
+    @md_body "# spec\n\n## NEEDS HUMAN\n\n- `libpq-dev` — headers\n"
+
+    test "a whole-list implement session that left the section signals the names" do
+      use_capturing_sdk()
+      ctx = context(%{worktree: md_worktree(@md_body)})
+
+      assert {:ok, update} = RunFeaturePhase.run(%{phase: :implement}, ctx)
+      assert update.last_outcome == :ok
+      assert update.last_signals == %{missing_dependencies: ["libpq-dev"]}
+    end
+
+    test "a scoped implement chunk signals it too (the chunk's deferred gate does not hide it)" do
+      use_capturing_sdk()
+      ctx = context(%{worktree: md_worktree(@md_body)})
+
+      tp = %Autonomous.TaskPlan.TaskPhase{ordinal: 1, number: "1", title: "Setup", tasks: []}
+
+      assert {:ok, update} =
+               RunFeaturePhase.run(%{phase: :implement, scope: {:task_phase, tp}}, ctx)
+
+      assert update.last_signals == %{missing_dependencies: ["libpq-dev"]}
+    end
+
+    test "converge signals it" do
+      use_capturing_sdk()
+      ctx = context(%{worktree: md_worktree(@md_body)})
+
+      assert {:ok, update} = RunFeaturePhase.run(%{phase: :converge}, ctx)
+      assert update.last_signals == %{missing_dependencies: ["libpq-dev"]}
+    end
+
+    test "a hit wins over a stranded background command" do
+      use_capturing_sdk(:backgrounded)
+      ctx = context(%{worktree: md_worktree(@md_body)})
+
+      assert {:ok, update} = RunFeaturePhase.run(%{phase: :implement}, ctx)
+      assert update.last_signals == %{missing_dependencies: ["libpq-dev"]}
+    end
+
+    test "other phases never scan after their session (plan keeps its own gate)" do
+      use_capturing_sdk()
+      ctx = context(%{worktree: md_worktree(@md_body)})
+
+      assert {:ok, update} = RunFeaturePhase.run(%{phase: :plan}, ctx)
+      refute Map.has_key?(update.last_signals, :missing_dependencies)
+    end
+
+    test "no marker leaves implement classification untouched" do
+      use_capturing_sdk()
+      ctx = context(%{worktree: md_worktree("# spec\n\nclean\n")})
+
+      assert {:ok, update} = RunFeaturePhase.run(%{phase: :implement}, ctx)
+      assert update.last_signals == %{missing_artifact: "implementation changes"}
     end
   end
 end

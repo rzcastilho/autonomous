@@ -1,5 +1,8 @@
 defmodule Autonomous.ContainerVolumesCliTest do
-  @moduledoc "Runs the real `scripts/autonomous` against a stub `docker` (feature 041, wrapper-cli.md)."
+  @moduledoc """
+  Runs the real `scripts/autonomous` against a stub `docker` (features 041, 058,
+  wrapper-cli.md). Volumes are declared as `[[volume]]` entries of the target file.
+  """
   use ExUnit.Case, async: true
 
   alias Autonomous.StubDocker
@@ -19,19 +22,22 @@ defmodule Autonomous.ContainerVolumesCliTest do
     File.mkdir_p!(xdg)
     File.mkdir_p!(repo)
     {_, 0} = System.cmd("git", ["init", "-q", repo])
+    Autonomous.TargetFileCase.seed!(repo)
     on_exit(fn -> File.rm_rf!(base) end)
 
     docker = StubDocker.install(base, opts)
     %{base: base, home: home, xdg: xdg, repo: repo, docker: docker}
   end
 
-  defp declaration(ctx),
-    do: Path.join([ctx.xdg, "autonomous", "targets", @segment, "volumes.toml"])
+  defp declaration(ctx), do: Path.join(ctx.repo, ".autonomous.toml")
 
+  # Committed, so the start prints no drift warning and outputs stay comparable.
   defp write_declaration(ctx, text) do
-    File.mkdir_p!(Path.dirname(declaration(ctx)))
-    File.write!(declaration(ctx), text)
+    Autonomous.TargetFileCase.write_target_file(ctx.repo, "version = 1\n\n" <> text, commit: true)
   end
+
+  defp overlay_path(ctx),
+    do: Path.join([ctx.home, ".autonomous", "volumes", @segment, "applied.compose.json"])
 
   defp run(ctx, args) do
     env = [
@@ -52,7 +58,7 @@ defmodule Autonomous.ContainerVolumesCliTest do
   env = { CARGO_TARGET_DIR = "#{@parent}/cargo-target" }
   """
 
-  describe "start with a declaration" do
+  describe "start with declared volumes" do
     setup do
       {:ok, setup_env(image_env: ~s(["PATH=/usr/bin","MISE_DATA_DIR=/opt/mise"]))}
     end
@@ -81,12 +87,10 @@ defmodule Autonomous.ContainerVolumesCliTest do
       assert calls =~ "-v autonomous-t-1a2b_vol-cargo-target:/v/cargo-target"
       assert calls =~ "-v autonomous-t-1a2b_vol-mise-data:/v/mise-data"
 
-      overlay = Path.join(Path.dirname(declaration(ctx)), "applied.compose.json")
-      assert File.exists?(overlay)
+      assert File.exists?(overlay_path(ctx))
       assert calls =~ ~r/compose -p autonomous-t-1a2b .*applied\.compose\.json run --rm/
 
-      assert out =~ "autonomous: volumes  "
-      assert out =~ "volumes.toml"
+      assert out =~ "autonomous: volumes  #{ctx.repo}/.autonomous.toml"
 
       assert out =~
                "autonomous: volume cargo-target -> #{@parent}/cargo-target (1 variable, 0 path dirs)"
@@ -104,23 +108,172 @@ defmodule Autonomous.ContainerVolumesCliTest do
     end
   end
 
-  describe "start without a declaration" do
-    test "absent file: no extra docker calls, no overlay, no new output" do
+  describe "volume created by a host declaration (feature 041, FR-012)" do
+    test "an existing labelled volume is reused unchanged" do
+      dn = "autonomous-#{@segment}_vol-go-cache"
+
+      ctx =
+        setup_env(volumes: [dn], labels: %{dn => "user-volume #{@segment} go-cache"})
+
+      write_declaration(ctx, """
+      [[volume]]
+      name = "go-cache"
+      path = "#{@parent}/go-cache"
+      """)
+
+      assert {_out, 0} = shell(ctx)
+      calls = StubDocker.calls(ctx.docker)
+
+      assert calls =~ "--label dev.autonomous.volume=go-cache #{dn}"
+      assert calls =~ "-v #{dn}:/v/go-cache"
+      assert length(Regex.scan(~r/args=run --rm --user 0:0 --entrypoint \/bin\/sh/, calls)) == 1
+      assert File.exists?(overlay_path(ctx))
+    end
+  end
+
+  describe "retired host declaration (feature 058, FR-009)" do
+    @refusal_tail "nothing was started; fix .autonomous.toml and retry"
+
+    defp host_file(ctx, segment \\ @segment),
+      do: Path.join([ctx.xdg, "autonomous", "targets", segment, "volumes.toml"])
+
+    defp put_host_file(ctx, text, segment \\ @segment) do
+      path = host_file(ctx, segment)
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, text)
+      path
+    end
+
+    defp no_volume_state_calls(ctx) do
+      calls = StubDocker.calls(ctx.docker)
+      refute calls =~ ~r/args=volume /
+      refute calls =~ ~r/args=build/
+      refute calls =~ ~r/args=compose .* up /
+      refute calls =~ ~r/args=network/
+      refute File.exists?(overlay_path(ctx))
+    end
+
+    test "a host file without [[volume]] entries refuses the start" do
+      ctx = setup_env()
+      hv = put_host_file(ctx, "")
+      assert {out, 2} = shell(ctx)
+
+      assert out =~ "autonomous: #{hv}: host volume declarations are retired\n"
+
+      assert out =~
+               "autonomous:   move its [[volume]] entries into #{ctx.repo}/.autonomous.toml and delete #{hv}\n"
+
+      assert out =~ "autonomous: #{@refusal_tail}"
+      no_volume_state_calls(ctx)
+    end
+
+    test "a host file with [[volume]] entries in the target file refuses too" do
+      ctx = setup_env()
+      put_host_file(ctx, "")
+      write_declaration(ctx, @one_volume)
+      assert {out, 2} = shell(ctx)
+      assert out =~ "host volume declarations are retired"
+      no_volume_state_calls(ctx)
+    end
+
+    test "console start is refused the same way" do
+      ctx = setup_env()
+      put_host_file(ctx, "")
+      assert {out, 2} = run(ctx, ["console", "--target", ctx.repo])
+      assert out =~ "host volume declarations are retired"
+      no_volume_state_calls(ctx)
+    end
+
+    test "a dangling symlink at the path refuses" do
+      ctx = setup_env()
+      hv = host_file(ctx)
+      File.mkdir_p!(Path.dirname(hv))
+      File.ln_s!(Path.join(ctx.base, "missing.toml"), hv)
+      assert {out, 2} = shell(ctx)
+      assert out =~ "#{hv}: host volume declarations are retired"
+      no_volume_state_calls(ctx)
+    end
+
+    test "another segment's file is ignored" do
+      ctx = setup_env()
+      put_host_file(ctx, "", "other-9z9z")
+      assert {out, 0} = shell(ctx)
+      refute out =~ "retired"
+    end
+
+    test "an absent target file still exits 83 first" do
+      ctx = setup_env()
+      put_host_file(ctx, "")
+      File.rm!(declaration(ctx))
+      assert {out, 83} = shell(ctx)
+      refute out =~ "retired"
+    end
+
+    test "volumes --init is refused by name before the target is resolved" do
+      ctx = setup_env()
+
+      msg =
+        "autonomous: volumes --init is retired; declare [[volume]] entries in .autonomous.toml"
+
+      assert {out, 2} = run(ctx, ["volumes", "--init", "--target", ctx.repo])
+      assert out =~ msg
+      assert {out, 2} = run(ctx, ["volumes", "--target", ctx.repo, "--init"])
+      assert out =~ msg
+      assert {out, 2} = run(ctx, ["volumes", "--init"])
+      assert out =~ msg
+      assert StubDocker.calls(ctx.docker) == ""
+    end
+
+    test "--init stays unknown on other commands" do
+      ctx = setup_env()
+      assert {out, 2} = run(ctx, ["reset-cache", "--init", "--target", ctx.repo])
+      assert out =~ "unknown option '--init'"
+    end
+
+    test "volumes, reset-cache and stop say nothing about a host file (FR-009a)" do
+      ctx = setup_env()
+      put_host_file(ctx, "")
+      write_declaration(ctx, @one_volume)
+
+      for args <- [["volumes"], ["reset-cache"], ["stop"]] do
+        {out, _} = run(ctx, args ++ ["--target", ctx.repo])
+        refute out =~ "retired"
+        refute out =~ "volumes.toml"
+      end
+    end
+
+    test "the usage text no longer offers --init" do
+      ctx = setup_env()
+      {out, _} = run(ctx, ["--help"])
+      refute out =~ "--init"
+    end
+  end
+
+  # The first start builds the target image (feature 053), the second reuses it: only that
+  # line differs, so it is taken out of the comparison.
+  defp normalize(out) do
+    out
+    |> String.replace(~r/127\.0\.0\.1:\d+/, "PORT")
+    |> String.replace(~r/autonomous: image .*\n/, "")
+  end
+
+  describe "start without volumes" do
+    test "no [[volume]] entries: no extra docker calls, no overlay, no new output" do
       ctx = setup_env()
       assert {out, 0} = shell(ctx)
       calls = StubDocker.calls(ctx.docker)
 
       refute calls =~ "volume create"
       refute calls =~ "--user 0:0"
-      refute calls =~ "image inspect -f"
+      refute calls =~ "image inspect -f {{json .Config.Env}}"
       refute calls =~ "applied.compose.json"
       refute out =~ "volume"
-      refute File.exists?(declaration(ctx))
+      refute File.exists?(overlay_path(ctx))
     end
 
     test "zero-entry file behaves identically" do
       ctx = setup_env()
-      baseline = shell(ctx) |> elem(0) |> String.replace(~r/127\.0\.0\.1:\d+/, "PORT")
+      baseline = shell(ctx) |> elem(0) |> normalize()
       calls_baseline = StubDocker.calls(ctx.docker) |> String.replace(~r/\d{4,5}/, "N")
       File.rm!(ctx.docker.log)
 
@@ -130,13 +283,13 @@ defmodule Autonomous.ContainerVolumesCliTest do
 
       refute calls =~ "volume create"
       refute calls =~ "applied.compose.json"
-      assert String.replace(out, ~r/127\.0\.0\.1:\d+/, "PORT") == baseline
+      assert normalize(out) == baseline
       assert String.replace(calls, ~r/\d{4,5}/, "N") =~ String.slice(calls_baseline, 0, 40)
-      refute File.exists?(Path.join(Path.dirname(declaration(ctx)), "applied.compose.json"))
+      refute File.exists?(overlay_path(ctx))
     end
   end
 
-  describe "refusing an invalid declaration" do
+  describe "refusing an invalid [[volume]] table" do
     test "violations exit 2 before anything exists" do
       ctx = setup_env()
 
@@ -148,10 +301,10 @@ defmodule Autonomous.ContainerVolumesCliTest do
       """)
 
       assert {out, 2} = shell(ctx)
-      assert out =~ "volumes.toml: 2 problems"
-      assert out =~ "entry a: path /workspace/x is inside /workspace"
-      assert out =~ "entry a: PATH is reserved"
-      assert out =~ "nothing was started; fix the declaration and retry"
+      assert out =~ "#{ctx.repo}/.autonomous.toml: 2 problems"
+      assert out =~ "volume[1].path: /workspace/x is inside /workspace"
+      assert out =~ "volume[1].env.PATH: PATH is reserved"
+      assert out =~ "nothing was started; fix .autonomous.toml and retry"
 
       calls = StubDocker.calls(ctx.docker)
       refute calls =~ "volume create"
@@ -173,55 +326,9 @@ defmodule Autonomous.ContainerVolumesCliTest do
       ctx = setup_env()
       write_declaration(ctx, "[[volume]\nname = ")
       assert {out, 2} = shell(ctx)
-      assert out =~ "volumes.toml: not valid TOML:"
+      assert out =~ ".autonomous.toml: 1 problem"
+      assert out =~ "not valid TOML"
       refute StubDocker.calls(ctx.docker) =~ "volume create"
-    end
-
-    test "an XDG_CONFIG_HOME inside the target repo is refused" do
-      ctx = setup_env()
-      ctx = %{ctx | xdg: Path.join(ctx.repo, "cfg")}
-      File.mkdir_p!(ctx.xdg)
-      assert {out, 2} = shell(ctx)
-      assert out =~ "set XDG_CONFIG_HOME outside"
-    end
-
-    test "python3 older than 3.11 is refused only when a declaration exists" do
-      ctx = setup_env()
-      shim = Path.join(ctx.base, "py")
-      File.mkdir_p!(shim)
-      real = System.find_executable("python3")
-
-      File.write!(Path.join(shim, "python3"), """
-      #!/bin/sh
-      case "$1" in
-        *volumes.py) echo "autonomous: $1 needs python3 >= 3.11 (tomllib); found 3.9.1" >&2; exit 2 ;;
-      esac
-      exec #{real} "$@"
-      """)
-
-      File.chmod!(Path.join(shim, "python3"), 0o755)
-
-      env = [
-        {"PATH", shim <> ":" <> ctx.docker.bin <> ":" <> System.get_env("PATH")},
-        {"HOME", ctx.home},
-        {"XDG_CONFIG_HOME", ctx.xdg}
-      ]
-
-      assert {_, 0} =
-               System.cmd("sh", [@wrapper, "shell", "--target", ctx.repo],
-                 env: env,
-                 stderr_to_stdout: true
-               )
-
-      write_declaration(ctx, @one_volume)
-
-      assert {out, 2} =
-               System.cmd("sh", [@wrapper, "shell", "--target", ctx.repo],
-                 env: env,
-                 stderr_to_stdout: true
-               )
-
-      assert out =~ "needs python3 >= 3.11"
     end
   end
 
@@ -311,14 +418,34 @@ defmodule Autonomous.ContainerVolumesCliTest do
       refute StubDocker.calls(ctx.docker) =~ "volume rm"
     end
 
-    test "no declaration, or zero entries: no declared volumes" do
+    test "no target file, or no entries: no declared volumes" do
       ctx = setup_env()
       assert {out, 0} = reset(ctx)
       assert out =~ "no declared volumes"
 
-      write_declaration(ctx, "# none\n")
+      File.rm!(declaration(ctx))
       assert {out, 0} = reset(ctx)
       assert out =~ "no declared volumes"
+    end
+
+    test "only the [[volume]] table is read: other tables and version are ignored" do
+      ctx = present_env()
+
+      File.write!(
+        declaration(ctx),
+        "version = 9\n[image]\nbogus = 1\n\n" <> @two_volumes
+      )
+
+      assert {out, 0} = reset(ctx, ["--volume", "a"])
+      assert out =~ "autonomous: a removed"
+    end
+
+    test "a volume violation refuses the selection, nothing removed" do
+      ctx = present_env()
+      write_declaration(ctx, "[[volume]]\nname = \"a\"\npath = \"/workspace/x\"\n")
+      assert {out, 2} = reset(ctx)
+      assert out =~ "volume[1].path: /workspace/x is inside /workspace"
+      refute StubDocker.calls(ctx.docker) =~ "volume rm"
     end
 
     test "--volume is rejected on other commands" do
@@ -356,12 +483,47 @@ defmodule Autonomous.ContainerVolumesCliTest do
       assert out =~ "autonomous: #{@segment_vols_b} removed"
     end
 
+    test "does not read the target file, even an invalid one" do
+      ctx = setup_env(ls: [@segment_vols_a])
+      File.write!(declaration(ctx), "not toml [[")
+      assert {out, 0} = run(ctx, ["stop", "--target", ctx.repo, "--purge"])
+      assert out =~ "autonomous: #{@segment_vols_a} removed"
+      refute out =~ "not valid TOML"
+    end
+
     test "plain stop touches no user volume" do
       ctx = setup_env(ls: [@segment_vols_a])
       assert {_, 0} = run(ctx, ["stop", "--target", ctx.repo])
       calls = StubDocker.calls(ctx.docker)
       refute calls =~ "volume ls"
       refute calls =~ "volume rm"
+    end
+  end
+
+  describe "volumes --target" do
+    test "lists declared volumes from the target file with their state" do
+      ctx = setup_env(ls: [@segment_vols_a, "autonomous-#{@segment}_vol-old"])
+      write_declaration(ctx, "[[volume]]\nname = \"a\"\npath = \"#{@parent}/a\"\n")
+
+      assert {out, 0} = run(ctx, ["volumes", "--target", ctx.repo])
+      assert out =~ "autonomous: declaration #{ctx.repo}/.autonomous.toml"
+      assert out =~ "autonomous: volume a  #{@parent}/a  present"
+      assert out =~ "autonomous: volume old  kept, not declared"
+      assert out =~ "declaration valid (1 volume)"
+    end
+
+    test "a file without entries says so" do
+      ctx = setup_env()
+      assert {out, 0} = run(ctx, ["volumes", "--target", ctx.repo])
+      assert out =~ "autonomous: no declared volumes"
+    end
+
+    test "a violation exits 2 with the target-file block" do
+      ctx = setup_env()
+      write_declaration(ctx, "[[volume]]\nname = \"Bad\"\npath = \"/x\"\n")
+      assert {out, 2} = run(ctx, ["volumes", "--target", ctx.repo])
+      assert out =~ "volume[1].name: must be a lowercase slug"
+      refute out =~ "--init"
     end
   end
 end

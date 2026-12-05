@@ -1,0 +1,18 @@
+# Feature 048: mount the host gh login read-only into the agent services (never the
+# engine sidecar). Added by `scripts/autonomous shell|console|release` unless
+# `--no-ssh-agent`, and only when the wrapper finds a host gh config holding hosts.yml.
+# The mount is read-only: the container can use the login but never change it.
+# Contract: specs/048-ssh-agent-git-auth/contracts/wrapper-and-compose.md
+
+services:
+  dev:
+    volumes: &gh-mounts
+      - "${AUTONOMOUS_GH_CONFIG_DIR}:/run/autonomous/gh:ro"
+    environment: &gh-env
+      GH_CONFIG_DIR: /run/autonomous/gh
+  console:
+    volumes: *gh-mounts
+    environment: *gh-env
+  release:
+    volumes: *gh-mounts
+    environment: *gh-env

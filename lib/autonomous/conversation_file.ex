@@ -1,6 +1,6 @@
 defmodule Autonomous.ConversationFile do
   @moduledoc """
-  IO boundary for the `speckit.conversation` v1 file (feature 040,
+  IO boundary for the `speckit.conversation` file (version 3 written, 1–3 read) (feature 040,
   `contracts/conversation-file.md`).
 
   Layout: `<transcript_root>/conversations/<run_id>/<feature_id>/<id>.jsonl`;
@@ -13,7 +13,7 @@ defmodule Autonomous.ConversationFile do
   alias Autonomous.{ConversationEntry, ConversationIdentity}
 
   @format "speckit.conversation"
-  @version 2
+  @version 3
 
   @type handle :: %{io: File.io_device(), path: Path.t(), rel: String.t()}
 

@@ -1128,4 +1128,193 @@ defmodule Autonomous.Store.WriterTest do
       Health.clear()
     end
   end
+
+  describe "credential masking at the write edge (feature 060, FR-012)" do
+    @npm_var "AUTONOMOUS_REGISTRY_TOKEN_INTERNAL_NPM"
+    @secret "npm-secret-1234"
+    @masked "[masked:AUTONOMOUS_REGISTRY_TOKEN_INTERNAL_NPM]"
+
+    defp with_token(fun) do
+      previous = System.get_env(@npm_var)
+      System.put_env(@npm_var, @secret)
+
+      try do
+        fun.()
+      after
+        if previous, do: System.put_env(@npm_var, previous), else: System.delete_env(@npm_var)
+      end
+    end
+
+    defp all_rows do
+      for table <- Autonomous.Store.Schema.names(), row <- dump(table), do: {table, row}
+    end
+
+    defp dump(table) do
+      {:ok, rows} =
+        Mnesia.transaction(fn ->
+          :mnesia.foldl(fn row, acc -> [row | acc] end, [], table)
+        end)
+
+      rows
+    end
+
+    defp attempt(overrides \\ %{}) do
+      Map.merge(
+        %{
+          feature_id: "001",
+          phase: :specify,
+          ordinal: 1,
+          step: 1,
+          label: "specify",
+          started_at: DateTime.utc_now(),
+          ended_at: DateTime.utc_now(),
+          duration_ms: 1,
+          outcome: :failed,
+          model: "sonnet",
+          cost_usd: 0.0,
+          cost_kind: :estimate
+        },
+        overrides
+      )
+    end
+
+    test "a token in a transcript body and an attempt error is stored masked" do
+      with_token(fn ->
+        {repo, run_id} = open()
+
+        :ok =
+          Writer.record_phase_attempt({repo, run_id}, %{
+            attempt: attempt(%{error: {:session_died, :ended_early, "boom #{@secret} end"}}),
+            transcript: "npm ERR! 401 with #{@secret}"
+          })
+
+        id = {repo, run_id, "001", :specify, 1}
+
+        {:ok, [{:speckit_transcript, ^id, body, _, _}]} =
+          Mnesia.transaction(fn -> Mnesia.read(:speckit_transcript, id) end)
+
+        assert body == "npm ERR! 401 with #{@masked}"
+
+        {:ok, [tuple]} = Mnesia.transaction(fn -> Mnesia.read(:speckit_phase_attempt, id) end)
+        refute inspect(tuple) =~ @secret
+        assert inspect(tuple) =~ @masked
+      end)
+    end
+
+    test "escalation text, terminal reason and clarify round are stored masked" do
+      with_token(fn ->
+        {repo, run_id} = open()
+        run_key = {repo, run_id}
+
+        :ok =
+          Writer.record_escalation(run_key, %{
+            feature_id: "001",
+            kind: :escalated,
+            phase: :clarify,
+            reason: "needs #{@secret}",
+            evidence: %{"log" => "token #{@secret}"}
+          })
+
+        {:ok, seq} =
+          Writer.record_feature_awaiting(run_key, "001", %{
+            round: 1,
+            max_rounds: 3,
+            questions_raw: "which registry? #{@secret}",
+            questions: {:freeform, "which registry? #{@secret}"},
+            answer_timeout_s: 60
+          })
+
+        :ok =
+          Writer.answer_round(run_key, "001", %{
+            seq: seq,
+            answers: %{"*" => {:typed, "use #{@secret}"}},
+            answered_via: :iex
+          })
+
+        :ok =
+          Writer.record_feature_terminal(
+            run_key,
+            "001",
+            :failed,
+            {:session_died, :start_failed, "stderr #{@secret}"}
+          )
+
+        text = inspect(all_rows(), limit: :infinity, printable_limit: :infinity)
+        refute text =~ @secret
+        assert text =~ @masked
+
+        assert read_feature({repo, run_id, "001"}).terminal_reason ==
+                 {:session_died, :start_failed, "stderr #{@masked}"}
+      end)
+    end
+
+    test "park reasons and checkpoints are stored masked" do
+      with_token(fn ->
+        {repo, run_id} = open()
+        run_key = {repo, run_id}
+
+        :ok =
+          Writer.record_phase_attempt(run_key, %{
+            attempt: attempt(),
+            checkpoint: %{
+              phase: :clarify,
+              last_completed_phase: :specify,
+              status: :halted,
+              reason: "stopped on #{@secret}"
+            }
+          })
+
+        :ok =
+          Writer.park_run(run_key, %{stopped_by: "001", status: :failed, reason: "bad #{@secret}"})
+
+        text = inspect(all_rows(), limit: :infinity, printable_limit: :infinity)
+        refute text =~ @secret
+        assert text =~ @masked
+      end)
+    end
+
+    test "with no registry variable the value is stored unchanged" do
+      previous = System.get_env(@npm_var)
+      System.delete_env(@npm_var)
+      on_exit(fn -> if previous, do: System.put_env(@npm_var, previous) end)
+
+      {repo, run_id} = open()
+
+      :ok =
+        Writer.record_phase_attempt({repo, run_id}, %{
+          attempt: attempt(),
+          transcript: "text #{@secret}"
+        })
+
+      id = {repo, run_id, "001", :specify, 1}
+
+      {:ok, [{:speckit_transcript, ^id, body, _, _}]} =
+        Mnesia.transaction(fn -> Mnesia.read(:speckit_transcript, id) end)
+
+      assert body == "text #{@secret}"
+    end
+
+    test "ids, atoms and numbers pass through unchanged" do
+      with_token(fn ->
+        {repo, run_id} = open()
+        :ok = Writer.record_phase_attempt({repo, run_id}, %{attempt: attempt(%{duration_ms: 42})})
+
+        {:ok, [tuple]} =
+          Mnesia.transaction(fn ->
+            Mnesia.read(:speckit_phase_attempt, {repo, run_id, "001", :specify, 1})
+          end)
+
+        {:ok, row} = Records.decode(:speckit_phase_attempt, tuple)
+        assert row.duration_ms == 42
+        assert row.phase == :specify
+        assert row.outcome == :failed
+      end)
+    end
+
+    test "no Mnesia.write in the writer bypasses the masking helper" do
+      source = File.read!("lib/autonomous/store/writer.ex")
+      assert [_] = Regex.scan(~r/Mnesia\.write\(/, source)
+      assert source =~ "Mnesia.write(CredentialMask.mask(record, CredentialMask.pairs()))"
+    end
+  end
 end

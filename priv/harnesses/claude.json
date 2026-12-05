@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "name": "claude",
+  "label": "Claude Code",
+  "provider": "claude",
+  "integration": {
+    "dir": ".claude/skills",
+    "install": "specify init --here --ai claude"
+  },
+  "invocation": "/speckit-{command}",
+  "models": {
+    "accepted": ["opus", "sonnet"],
+    "pattern": null,
+    "defaults": {
+      "specify": "sonnet",
+      "clarify": "opus",
+      "plan": "opus",
+      "tasks": "sonnet",
+      "analyze": "opus",
+      "implement": "sonnet",
+      "converge": "sonnet",
+      "describe": "sonnet",
+      "auto_remediation": "opus",
+      "init": "opus"
+    },
+    "resolvable": ["opus", "sonnet", "haiku"],
+    "resolve_env": "ANTHROPIC_DEFAULT_{ALIAS}_MODEL"
+  },
+  "approval": "permission_responder",
+  "headless_disallowed": ["Agent", "Task", "ScheduleWakeup", "Monitor"],
+  "credentials": {
+    "env": ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+    "login_files": [".claude/.credentials.json"]
+  },
+  "tools": {
+    "meta_key": "claudeCode",
+    "native": {}
+  },
+  "prompt_terms": {
+    "tool:Read": "Read",
+    "tool:Write": "Write",
+    "tool:Edit": "Edit",
+    "tool:Bash": "Bash",
+    "tool:Grep": "Grep",
+    "tool:Glob": "Glob",
+    "invoke:any": "/speckit.*",
+    "invoke:analyze": "/speckit.analyze"
+  },
+  "checks": ["workspace_trust", "session_exit_stderr", "stranded_background"]
+}

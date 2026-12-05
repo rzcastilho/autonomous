@@ -16,6 +16,8 @@ defmodule Autonomous.Feature do
   * `spec_number` — repo-monotonic spec number, distinct from `id`/`number`.
     `nil` until allocated. Governs the spec directory, the branch name, and
     artifact resolution — nothing else (see `spec_id/1`, `spec_label/1`).
+  * `issue` — `Autonomous.Issue.Link` of the GitHub issue a single-spec run
+    was started from (feature 051); `nil` otherwise.
   """
 
   @enforce_keys [:id, :number, :slug, :path]
@@ -27,7 +29,8 @@ defmodule Autonomous.Feature do
             created_at: nil,
             status: :pending,
             spec_number: nil,
-            attachments: []
+            attachments: [],
+            issue: nil
 
   @type status ::
           :pending
@@ -47,7 +50,8 @@ defmodule Autonomous.Feature do
           created_at: DateTime.t() | nil,
           status: status(),
           spec_number: pos_integer() | nil,
-          attachments: [Autonomous.Attachment.t()]
+          attachments: [Autonomous.Attachment.t()],
+          issue: Autonomous.Issue.Link.t() | nil
         }
 
   @terminal_statuses [:done, :escalated, :halted, :failed]

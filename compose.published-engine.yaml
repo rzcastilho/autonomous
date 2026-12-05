@@ -1,0 +1,14 @@
+# Feature 049: the published engine sidecar image, added after compose.engine.yaml
+# only with `release --published <ref>` when the target file declares `image.capabilities.docker = true`.
+# Feature 050: the sidecar starts as root through engine-identity.sh, which re-creates the
+# rootless account with the operator's uid/gid and drops to it before the daemon starts.
+# `engine` is already the only privileged service; agent services are untouched.
+services:
+  engine:
+    image: "${AUTONOMOUS_ENGINE_IMAGE}"
+    pull_policy: never
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/engine-identity.sh"]
+    environment:
+      AUTONOMOUS_ENGINE_UID: "${AUTONOMOUS_UID}"
+      AUTONOMOUS_ENGINE_GID: "${AUTONOMOUS_GID}"

@@ -22,6 +22,8 @@ defmodule Autonomous.Web.TriggerLive do
   # Bounded wait on the run controller (feature 038); past it the action reports
   # "unreachable" instead of crashing the view.
   @run_wait_ms 5_000
+  # 051: an issue start reads from GitHub (and may query PR states) before the run exists.
+  @issue_run_wait_ms 60_000
 
   alias Autonomous.{
     Attachment,
@@ -37,7 +39,7 @@ defmodule Autonomous.Web.TriggerLive do
     Severity
   }
 
-  alias Autonomous.Web.{AttachmentForm, StartConfirm}
+  alias Autonomous.Web.{AttachmentForm, IssueForm, StartConfirm}
 
   @impl true
   def mount(_params, _session, socket) do
@@ -67,6 +69,7 @@ defmodule Autonomous.Web.TriggerLive do
        confirm: %{backlog: :idle, single_spec: :idle},
        description: "",
        preview: nil,
+       issue_form: IssueForm.init(),
        field_error: nil,
        start_error: nil,
        attachment_refusals: [],
@@ -217,17 +220,21 @@ defmodule Autonomous.Web.TriggerLive do
 
   # ---- single-spec live preview ---------------------------------------------
 
-  def handle_event("update_description", %{"description" => description}, socket) do
-    preview = Autonomous.preview_single_spec(description)
+  def handle_event("update_description", params, socket) do
+    socket =
+      case params do
+        %{"description" => description} -> description_changed(socket, description)
+        _ -> socket
+      end
 
-    {:noreply,
-     socket
-     |> assign(description: description, preview: preview, field_error: nil)
-     |> triage_attachments()}
+    socket =
+      case params do
+        %{"issue" => issue} -> issue_changed(socket, issue)
+        _ -> socket
+      end
+
+    {:noreply, triage_attachments(socket)}
   end
-
-  def handle_event("update_description", _params, socket),
-    do: {:noreply, triage_attachments(socket)}
 
   def handle_event("remove_attachment", %{"ref" => ref}, socket) do
     {:noreply,
@@ -249,9 +256,23 @@ defmodule Autonomous.Web.TriggerLive do
     end
   end
 
-  def handle_event("start_single_spec", %{"description" => description}, socket) do
+  def handle_event("start_single_spec", %{"description" => description} = params, socket) do
     socket = assign(socket, description: description)
+    issue = Map.get(params, "issue", socket.assigns.issue_form.input)
 
+    case IssueForm.validate(issue) do
+      :blank ->
+        start_single_spec_text(socket, description)
+
+      {:ok, _ref} ->
+        start_single_spec_issue(socket, description, String.trim(issue))
+
+      {:error, message} ->
+        {:noreply, assign(socket, issue_form: issue_error(socket, issue, message))}
+    end
+  end
+
+  defp start_single_spec_text(socket, description) do
     cond do
       blank?(description) ->
         {:noreply, assign(socket, field_error: "Description is required")}
@@ -265,6 +286,23 @@ defmodule Autonomous.Web.TriggerLive do
           {:dispatch, socket} -> start_single_spec(socket, description)
           {:none, socket} -> {:noreply, socket}
         end
+    end
+  end
+
+  # 051: with an issue the description is optional (operator notes).
+  defp start_single_spec_issue(socket, description, issue) do
+    if uploads_in_flight?(socket) do
+      {:noreply,
+       assign(socket, start_error: "Attachments are still uploading — wait for them to finish")}
+    else
+      case confirm_click(socket, :single_spec) do
+        {:dispatch, socket} ->
+          notes = if blank?(description), do: nil, else: description
+          start_single_spec(socket, notes, issue)
+
+        {:none, socket} ->
+          {:noreply, socket}
+      end
     end
   end
 
@@ -300,20 +338,25 @@ defmodule Autonomous.Web.TriggerLive do
     end
   end
 
-  defp start_single_spec(socket, description) do
+  defp start_single_spec(socket, description, issue \\ nil) do
     case start_opts(socket) do
       {:ok, opts} ->
         # 047: the one place attachments join the start options — the backlog
         # start shares `start_opts/1` and must never carry them (FR-023).
         opts = Keyword.put(opts, :attachments, attachment_inputs(socket))
+        # 051: `:issue` is added only when the field is set, so a start without
+        # an issue passes exactly the options it always did.
+        opts = if issue, do: Keyword.merge(opts, [issue: issue] ++ issue_seam_opts()), else: opts
 
-        case run_unlinked(fn -> Autonomous.run_spec(description, opts) end) do
+        wait = if issue, do: @issue_run_wait_ms
+
+        case run_unlinked(fn -> Autonomous.run_spec(description, opts) end, wait) do
           {:ok, _pid} ->
             {:noreply,
              socket
              |> put_flash(
                :info,
-               "Feature started: Autonomous.run_spec/2 #{feature_ref(socket)}"
+               "Feature started: Autonomous.run_spec/2 #{feature_ref(socket)}#{issue_suffix(issue)}"
              )
              |> push_navigate(to: "/")}
 
@@ -333,6 +376,89 @@ defmodule Autonomous.Web.TriggerLive do
   end
 
   defp blank?(description), do: String.trim(description || "") == ""
+
+  # ---- issue field (051) -----------------------------------------------------
+
+  # The free-text preview applies only while no issue is set: with an issue the
+  # id/slug come from the issue title (`preview_single_spec/2` with `:issue`).
+  defp description_changed(socket, description) do
+    socket = assign(socket, description: description, field_error: nil)
+
+    if IssueForm.active?(socket.assigns.issue_form),
+      do: socket,
+      else: assign(socket, preview: Autonomous.preview_single_spec(description))
+  end
+
+  defp issue_changed(socket, raw) do
+    {form, effect} = IssueForm.change(socket.assigns.issue_form, raw)
+
+    socket = assign(socket, issue_form: form, start_error: nil)
+
+    socket =
+      if IssueForm.active?(form),
+        do: assign(socket, preview: nil),
+        else: assign(socket, preview: Autonomous.preview_single_spec(socket.assigns.description))
+
+    case effect do
+      {:read, input} ->
+        description = socket.assigns.description
+        seam = issue_seam_opts()
+
+        start_async(socket, :issue_preview, fn ->
+          {input, Autonomous.preview_single_spec(description, [issue: input] ++ seam)}
+        end)
+
+      :none ->
+        socket
+    end
+  end
+
+  @impl true
+  def handle_async(:issue_preview, {:ok, {input, result}}, socket) do
+    form = IssueForm.result(socket.assigns.issue_form, input, result)
+
+    socket =
+      case form.preview do
+        {:ok, %{id: id, slug: slug}} when form.input == input ->
+          assign(socket, preview: {id, slug})
+
+        _ ->
+          socket
+      end
+
+    {:noreply, assign(socket, issue_form: form)}
+  end
+
+  def handle_async(:issue_preview, {:exit, _reason}, socket) do
+    form = socket.assigns.issue_form
+
+    {:noreply,
+     assign(socket,
+       issue_form: %{form | preview: {:error, "could not read the issue — try again"}}
+     )}
+  end
+
+  defp issue_error(socket, issue, message),
+    do: %{
+      socket.assigns.issue_form
+      | input: String.trim(issue || ""),
+        error: message,
+        preview: :none
+    }
+
+  # Test seam (mirrors `:console_test_runner`): options for the issue read, the
+  # earlier-PR check and the target match, so LiveView tests never reach `gh`.
+  defp issue_seam_opts, do: Application.get_env(:autonomous, :console_test_issue_opts, [])
+
+  defp issue_suffix(nil), do: ""
+
+  defp issue_suffix(issue) do
+    case Autonomous.IssueRef.parse(issue) do
+      {:ok, {:number, n}} -> " (issue ##{n})"
+      {:ok, {:url, _repo, n}} -> " (issue ##{n})"
+      _ -> ""
+    end
+  end
 
   # ---- attachments (047) -------------------------------------------------
 
@@ -431,10 +557,12 @@ defmodule Autonomous.Web.TriggerLive do
   # Coordinator with it. Running the call in an unlinked task (still under the
   # app's Task.Supervisor) decouples the Coordinator's lifetime from this
   # transient view.
-  defp run_unlinked(fun) do
+  defp run_unlinked(fun, wait \\ nil) do
     task = Task.Supervisor.async_nolink(Autonomous.RunnerSup, fun)
 
-    case Task.yield(task, Application.get_env(:autonomous, :console_run_wait_ms, @run_wait_ms)) do
+    wait = wait || Application.get_env(:autonomous, :console_run_wait_ms, @run_wait_ms)
+
+    case Task.yield(task, wait) do
       {:ok, result} ->
         result
 
@@ -567,6 +695,8 @@ defmodule Autonomous.Web.TriggerLive do
       "retry once you're sure it's stuck"
   end
 
+  defp format_start_error({:issue, _} = reason), do: Autonomous.Report.format_reason(reason)
+
   defp format_start_error({:attachments, refusals} = reason) when is_list(refusals),
     do: "Attachments refused: " <> Autonomous.Report.format_reason(reason)
 
@@ -691,8 +821,52 @@ defmodule Autonomous.Web.TriggerLive do
           phx-change="update_description"
           phx-submit="start_single_spec"
         >
+          <label class="field-label" data-field="issue">
+            issue
+            <input
+              type="text"
+              name="issue"
+              class="console-input"
+              placeholder="42, #42 or issue URL"
+              value={@issue_form.input}
+              phx-debounce="400"
+              autocomplete="off"
+              data-issue-input
+            />
+          </label>
+
+          <.form_refusal :if={@issue_form.error} label="Issue refused" data-error="issue">
+            {@issue_form.error}
+          </.form_refusal>
+
+          <p
+            :if={IssueForm.reading_label(@issue_form)}
+            class="pr-hint"
+            data-issue-state="reading"
+          >
+            {IssueForm.reading_label(@issue_form)}
+          </p>
+
+          <.form_refusal
+            :if={match?({:error, _}, @issue_form.preview)}
+            label="Issue not usable"
+            data-error="issue-preview"
+          >
+            {elem(@issue_form.preview, 1)}
+          </.form_refusal>
+
+          <div
+            :if={match?({:ok, _}, @issue_form.preview)}
+            class="single-spec-preview"
+            data-preview="issue"
+          >
+            <span>Issue</span>
+            <span>#{elem(@issue_form.preview, 1).issue}</span>
+          </div>
+
           <label class="field-label">
-            Feature description (free text)
+            Feature description (free text){if IssueForm.active?(@issue_form),
+              do: " (optional when issue is set)"}
             <textarea
               name="description"
               phx-debounce="200"

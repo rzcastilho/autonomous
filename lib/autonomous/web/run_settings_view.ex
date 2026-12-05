@@ -10,7 +10,7 @@ defmodule Autonomous.Web.RunSettingsView do
   (research R3).
   """
 
-  alias Autonomous.RunContext
+  alias Autonomous.{RunContext, SettingSource}
 
   @dropped ~w(budget_usd containment_profile)
 
@@ -21,12 +21,37 @@ defmodule Autonomous.Web.RunSettingsView do
   @doc "One row per recorded setting, in `RunContext` key order; string key wins over atom key."
   @spec rows(map() | nil) :: [{String.t(), String.t()}]
   def rows(settings) when is_map(settings) do
-    for key <- @allowed, {:ok, value} <- [fetch(settings, key)] do
+    for key <- @allowed, {:ok, value} <- [fetch(settings, key)], shown?(key, value) do
       {key, format_value(value)}
     end
   end
 
   def rows(_other), do: []
+
+  # 066: a run that routes nothing records no harness, and a Claude-only run's page is
+  # unchanged — the harness rows appear only once a route exists.
+  defp shown?(key, nil) when key in ~w(harness_default harness_routes), do: false
+  defp shown?(_key, _value), do: true
+
+  @doc """
+  `rows/1` plus the source of each value (feature 059): `{key, value, source}` with `source`
+  one of `:run_option | :recorded | :file | :default`. `sources` is the run record's
+  `sources` map; `nil` (a pre-v11 record) or a missing key reads as `:recorded`.
+  `pr_base`/`pr_remote` are not file-declarable and carry no source (`nil`).
+  """
+  @spec rows(map() | nil, map() | nil) :: [{String.t(), String.t(), atom() | nil}]
+  def rows(settings, sources) do
+    with_source = MapSet.new(SettingSource.recorded_keys(), &Atom.to_string/1)
+
+    for {key, value} <- rows(settings) do
+      source =
+        if MapSet.member?(with_source, key),
+          do: SettingSource.normalize((sources || %{})[key]),
+          else: nil
+
+      {key, value, source}
+    end
+  end
 
   defp fetch(settings, key) do
     case Map.fetch(settings, key) do

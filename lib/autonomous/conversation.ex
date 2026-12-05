@@ -3,7 +3,7 @@ defmodule Autonomous.Conversation do
   Facade of the per-session conversation capture (feature 040,
   `contracts/conversation-capture.md`).
 
-  Session side: `open/2` before the harness `run_request`, `close/2` after the
+  Session side: `open/2` before the harness session starts, `close/2` after the
   fold returns — on **every** outcome. Viewer side: `subscribe/1`, `catch_up/1`,
   `entry/2`, `in_flight/1`. All functions are exit-safe; none raises or exits
   into a caller because a recorder is slow, dead or missing, and capture never
@@ -17,12 +17,10 @@ defmodule Autonomous.Conversation do
     ConversationIdentity,
     ConversationOutcome,
     ConversationRecorder,
-    PhaseRequest,
     PhaseResult
   }
 
   alias Autonomous.Store.Records.ConversationRef
-  alias Jido.Harness.RunRequest
 
   @registry Autonomous.ConversationRegistry
   @sup Autonomous.ConversationSup
@@ -38,15 +36,17 @@ defmodule Autonomous.Conversation do
         }
 
   @doc """
-  Start a recorder for `identity` and add the capture marker to `request`.
-  `{:not_captured, ref, request}` (request unchanged) on any failure.
+  Start a recorder for `identity`. The request always comes back unchanged (065: the
+  recorder pid travels to `Autonomous.Harness.session/2` as an option, see
+  `ConversationSite.session_opts/2`, not in the request).
+  `{:not_captured, ref, request}` on any failure.
   """
-  @spec open(ConversationIdentity.t() | nil, RunRequest.t()) ::
-          {:ok, handle(), RunRequest.t()}
-          | {:not_captured, ConversationRef.t() | nil, RunRequest.t()}
+  @spec open(ConversationIdentity.t() | nil, request) ::
+          {:ok, handle(), request} | {:not_captured, ConversationRef.t() | nil, request}
+        when request: %{required(:prompt) => String.t(), required(:model) => String.t()}
   def open(nil, request), do: {:not_captured, nil, request}
 
-  def open(identity, %RunRequest{} = request) do
+  def open(identity, %{prompt: _, model: _} = request) do
     with {:ok, identity} <- ConversationIdentity.validate(identity),
          id = new_id(identity),
          opts = [
@@ -63,8 +63,7 @@ defmodule Autonomous.Conversation do
         phase: identity.phase
       })
 
-      {:ok, %{conversation_id: id, pid: pid, identity: identity},
-       PhaseRequest.put_conversation(request, pid)}
+      {:ok, %{conversation_id: id, pid: pid, identity: identity}, request}
     else
       {:error, reason} -> not_captured(open_reason(reason), request)
     end

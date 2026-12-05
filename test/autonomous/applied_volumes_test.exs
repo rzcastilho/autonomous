@@ -13,7 +13,7 @@ defmodule Autonomous.AppliedVolumesTest do
     json =
       Jason.encode!(%{
         version: 1,
-        declaration: "/home/u/.config/autonomous/targets/x/volumes.toml",
+        declaration: "/home/u/target/.autonomous.toml",
         volumes: [
           %{
             name: "cargo",
@@ -26,7 +26,7 @@ defmodule Autonomous.AppliedVolumesTest do
       })
 
     assert {:ok, [first, second], decl} = AppliedVolumes.parse(json)
-    assert decl == "/home/u/.config/autonomous/targets/x/volumes.toml"
+    assert decl == "/home/u/target/.autonomous.toml"
 
     assert %Volume{
              name: "cargo",

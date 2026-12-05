@@ -32,7 +32,11 @@ defmodule Autonomous.AttachmentReadIntegrationTest do
     # Length digits are fixed width so the total is exact.
     fixed = byte_size(head) + byte_size(open) + 9 + byte_size(mid) + byte_size(tail)
     body = size - fixed
-    head <> open <> String.pad_leading(Integer.to_string(body), 9, "0") <> mid <> :crypto.strong_rand_bytes(body) <> tail
+
+    head <>
+      open <>
+      String.pad_leading(Integer.to_string(body), 9, "0") <>
+      mid <> :crypto.strong_rand_bytes(body) <> tail
   end
 
   test "a PDF at the per-file limit is read, and its base64 line is delivered" do

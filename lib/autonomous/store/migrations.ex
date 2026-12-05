@@ -47,6 +47,22 @@ defmodule Autonomous.Store.Migrations do
   of reading the current schema, which a v9 table would have made one longer
   than the tuple v5 builds.
 
+  Version 10 (feature 051, contracts/store-schema-v10.md) appends
+  `speckit_feature_run.issue` — the link (`number`, `url`, `title`,
+  `default_branch`) of the GitHub issue a single-spec run was started from. A
+  plain **transform**: every v9 row gets `nil` ("no issue"; the spec needs no
+  distinction between "before 051" and "not started from an issue").
+
+  Version 11 (feature 059, contracts/store-schema-v11.md) appends
+  `speckit_run_settings.sources` — where each recorded run setting came from
+  (`run_option | recorded | file | default`). A plain **transform**: every v10 row
+  gets `nil`, which reads as `recorded` (the value was captured before sources existed).
+
+  Version 12 (feature 066, data-model.md) appends `speckit_phase_attempt.harness` — the name of
+  the harness the attempt's session ran on. A plain **transform**: every v11 row gets `nil`,
+  which reads as the default harness (`claude`, the only one that existed) through
+  `Records.PhaseAttempt.harness/1`.
+
   Version 8 (feature 040, data-model.md) appends
   `speckit_phase_attempt.conversations` — the list of conversation refs, one per
   session the attempt drove. A plain **transform**: every v7 row gets `nil`,
@@ -144,17 +160,25 @@ defmodule Autonomous.Store.Migrations do
     :conversations
   ]
 
+  # v12 transforms INTO the v8 shape plus :harness; migration 12 is given the v8 list as input.
+  @phase_attempt_v12_attributes @phase_attempt_v8_attributes ++ [:harness]
+
   # v5 shape: v4 plus the appended :spec_number (what migration 5 transforms INTO).
   @feature_run_v5_attributes @feature_run_v4_attributes ++ [:spec_number]
 
   @feature_run_v9_attributes @feature_run_v5_attributes ++ [:attachments]
+
+  @feature_run_v10_attributes @feature_run_v9_attributes ++ [:issue]
+
+  # v11 shape of speckit_run_settings (what migration 11 transforms INTO).
+  @run_settings_v11_attributes [:run_key, :settings, :captured_at, :sources]
 
   # Position of :number in a v4 tuple: +1 for the record tag at element 0.
   @number_index Enum.find_index(@feature_run_v4_attributes, &(&1 == :number)) + 1
 
   @doc "The schema version this build of the orchestrator understands."
   @spec current_version() :: pos_integer()
-  def current_version, do: 9
+  def current_version, do: 12
 
   @doc "Every migration, ascending by version."
   @spec all() :: [migration()]
@@ -168,7 +192,10 @@ defmodule Autonomous.Store.Migrations do
       {6, "create speckit_clarify_round", &create_clarify_round/0},
       {7, "append speckit_run.continue_restore_failure", &add_continue_restore_failure/0},
       {8, "append speckit_phase_attempt.conversations", &add_conversations/0},
-      {9, "append speckit_feature_run.attachments", &add_attachments/0}
+      {9, "append speckit_feature_run.attachments", &add_attachments/0},
+      {10, "append speckit_feature_run.issue", &add_issue/0},
+      {11, "append speckit_run_settings.sources", &add_run_settings_sources/0},
+      {12, "append speckit_phase_attempt.harness", &add_attempt_harness/0}
     ]
   end
 
@@ -229,6 +256,36 @@ defmodule Autonomous.Store.Migrations do
       :speckit_feature_run,
       &Tuple.insert_at(&1, tuple_size(&1), nil),
       @feature_run_v9_attributes
+    )
+  end
+
+  # `:issue` is the last attribute in the v10 table shape: a plain append.
+  # `nil` = no issue (pre-051 rows and runs not started from an issue alike).
+  defp add_issue do
+    transform_table(
+      :speckit_feature_run,
+      &Tuple.insert_at(&1, tuple_size(&1), nil),
+      @feature_run_v10_attributes
+    )
+  end
+
+  # `:sources` is the last attribute in the v11 table shape: a plain append.
+  # `nil` = "captured before 059", rendered as `recorded` for every key.
+  defp add_run_settings_sources do
+    transform_table(
+      :speckit_run_settings,
+      &Tuple.insert_at(&1, tuple_size(&1), nil),
+      @run_settings_v11_attributes
+    )
+  end
+
+  # `:harness` is the last attribute in the v12 table shape: a plain append.
+  # `nil` = "written before 066", read as the default harness.
+  defp add_attempt_harness do
+    transform_table(
+      :speckit_phase_attempt,
+      &Tuple.insert_at(&1, tuple_size(&1), nil),
+      @phase_attempt_v12_attributes
     )
   end
 

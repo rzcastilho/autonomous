@@ -1,0 +1,27 @@
+{
+  "data": {
+    "repository": {
+      "defaultBranchRef": {
+        "name": "main"
+      },
+      "issueOrPullRequest": {
+        "number": 42,
+        "title": "Add CSV export",
+        "body": "Export the ledger as CSV.\n",
+        "state": "OPEN",
+        "url": "https://github.com/acme/ledger/issues/42",
+        "labels": {
+          "nodes": [
+            {
+              "name": "bug"
+            },
+            {
+              "name": "good first issue"
+            }
+          ]
+        },
+        "__typename": "Issue"
+      }
+    }
+  }
+}

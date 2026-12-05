@@ -4,34 +4,24 @@ defmodule Autonomous.PhaseSession do
 
   `PhaseResult.reduce/1` is the pure fold; this is the edge around it that
   owns the **wall clock**. It exists because no layer above the action can
-  end a session cleanly:
+  end a session cleanly: a timeout that kills the action from outside never
+  reaches the agent process under it, and `AgentServer.call`'s timeout only
+  makes the *caller* give up.
 
-    * jido_action's execution timeout killed the action's Task from outside.
-      The SDK transport (`ExternalRuntimeTransport.Transport.Subprocess`) is
-      linked to the process pulling the stream but does not trap exits, so
-      its `terminate/2` — the only thing that kills the `claude` OS process —
-      never ran, and the CLI kept editing the worktree as an orphan.
-    * `AgentServer.call`'s timeout only makes the *caller* give up; the
-      action, and the CLI under it, run on regardless.
+  `run/3` (feature 065) starts the session **inside** the fold Task, so the Task is
+  the session's owner (`Autonomous.Harness`): if it dies, the harness closes the
+  session. On the deadline the parent stops the session through `Harness.stop/1`
+  (SIGINT → SIGTERM → SIGKILL by the harness), the Task is given a short grace to
+  fold whatever the cut stream yields (session id, cost so far, tool events), and the
+  result is marked `PhaseResult.deadline_exceeded/2`. `reduce/2` does the same for an
+  already-built stream (no handle to stop; the Task is shut down after the grace).
 
-  Here the stream is pulled in a Task and the parent waits up to
-  `deadline_ms`. On expiry the SDK processes linked to that Task are stopped
-  through `GenServer.stop/3` — so their `terminate/2` runs and the subprocess
-  is killed — the Task is given a short grace to fold whatever the cut stream
-  yields (session id, cost so far, tool events), and the result is marked
-  `PhaseResult.deadline_exceeded/2`.
-
-  **Session death (034).** The SDK `start_link`s its client inside the fold
-  Task, so a client that dies abnormally (the CLI exited during initialize)
-  takes the Task down through the link. Were the Task linked to the caller,
-  that exit would kill the action silently — Jido's runner is unmonitored, its
-  reply never sent — and the feature would sit `running` until the deadline.
-  The Task is therefore started `async_nolink` under `Autonomous.SessionSup`:
-  the death is a `Task.yield/2` `{:exit, reason}` value, folded into
-  `{:session_died, kind, excerpt}` (`SessionExit`). A small watcher process
-  keeps the old "the session dies with its action" guarantee: if the caller
-  goes away first, the watcher stops the Task's linked servers through
-  `GenServer.stop` so the CLI is killed, not orphaned.
+  **Session death (034).** The Task is started `async_nolink` under
+  `Autonomous.SessionSup`: a crash is a `Task.yield/2` `{:exit, reason}` value, folded
+  into `{:session_died, kind, excerpt}` (`SessionExit`); a fatal `:session_failed`
+  event folds the same way (`finalize/1`). A small watcher keeps the "the session dies
+  with its action" guarantee: if the caller goes away first, it kills the Task, and the
+  harness closes the session it owned.
 
   The deadline is the governing guard: every `AgentServer.call` that drives a
   session sizes its own timeout with `call_timeout/1` (deadline + grace), so
@@ -40,9 +30,9 @@ defmodule Autonomous.PhaseSession do
 
   require Logger
 
-  alias Autonomous.{PhaseResult, SessionExit}
+  alias Autonomous.{Harness, HarnessCatalog, PhaseResult, SessionExit, SessionRequest}
 
-  # Time granted, after the deadline, for the SDK processes to stop and the
+  # Time granted, after the deadline, for the session to stop and the
   # cut stream to fold; and how much longer than the deadline an
   # `AgentServer.call` waits before treating the session as lost. The call
   # grace also covers everything an action does around the fold — request
@@ -58,32 +48,62 @@ defmodule Autonomous.PhaseSession do
   """
   @spec reduce(Enumerable.t(), pos_integer()) :: PhaseResult.t()
   def reduce(stream, deadline_ms) when is_integer(deadline_ms) and deadline_ms > 0 do
+    drive(deadline_ms, [:session_exit_stderr], fn parent, marker ->
+      stream |> announce_events(parent, marker) |> PhaseResult.reduce()
+    end)
+  end
+
+  @doc """
+  Start the session for `request` and fold its events within `deadline_ms`. `opts` go to
+  `Harness.session/2` (`:recorder`, `:collector`). A session the harness cannot start
+  folds to `error: {:session_died, :start_failed, excerpt}`.
+  """
+  @spec run(SessionRequest.t(), pos_integer(), keyword()) :: PhaseResult.t()
+  def run(%SessionRequest{} = request, deadline_ms, opts \\ [])
+      when is_integer(deadline_ms) and deadline_ms > 0 do
+    description = HarnessCatalog.fetch!(request.harness)
+    checks = description.checks
+
+    result =
+      drive(deadline_ms, checks, fn parent, marker ->
+        case Harness.session(request, opts) do
+          {:ok, handle, stream} ->
+            send(parent, {marker, :handle, handle})
+            stream |> announce_events(parent, marker) |> PhaseResult.reduce()
+
+          {:error, {:session_died, _kind, _excerpt} = died} ->
+            %PhaseResult{status: :error, error: died}
+        end
+      end)
+
+    # The model the session asked for (and the harness it ran on) travel with the result so
+    # `Cost` can price tokens and the gates know which checks apply.
+    %{result | model: request.model, harness: request.harness, checks: checks}
+  end
+
+  defp drive(deadline_ms, checks, fun) do
     parent = self()
     marker = make_ref()
 
-    task =
-      Task.Supervisor.async_nolink(Autonomous.SessionSup, fn ->
-        stream |> announce_events(parent, marker) |> PhaseResult.reduce()
-      end)
+    task = Task.Supervisor.async_nolink(Autonomous.SessionSup, fn -> fun.(parent, marker) end)
 
     watch_caller(parent, task.pid)
 
     case Task.yield(task, deadline_ms) do
       {:ok, %PhaseResult{} = result} ->
-        flush_seen(marker)
-        result
+        seen = drain(marker)
+        finalize(result, seen, checks)
 
       {:exit, reason} ->
-        session_died(reason, marker)
+        session_died(reason, drain(marker))
 
       nil ->
         Logger.warning(
           "harness session exceeded its #{div(deadline_ms, 60_000)} min deadline — " <>
-            "shutting the CLI down"
+            "stopping the session"
         )
 
-        flush_seen(marker)
-        cut(task, deadline_ms)
+        cut(task, deadline_ms, drain(marker), marker)
     end
   end
 
@@ -125,19 +145,36 @@ defmodule Autonomous.PhaseSession do
   defp event_session_id(%{session_id: sid}) when is_binary(sid), do: sid
   defp event_session_id(_), do: nil
 
-  # `{started?, session_id}` from the markers the fold Task sent before dying.
-  defp drain_seen(marker, acc \\ {false, nil}) do
+  # What the fold Task reported before it ended: `%{started?, session_id, handle}`.
+  defp drain(marker, acc \\ %{started?: false, session_id: nil, handle: nil}) do
     receive do
-      {^marker, :seen, sid} -> drain_seen(marker, {true, sid || elem(acc, 1)})
+      {^marker, :seen, sid} ->
+        drain(marker, %{acc | started?: true, session_id: sid || acc.session_id})
+
+      {^marker, :handle, handle} ->
+        drain(marker, %{acc | handle: handle})
     after
       0 -> acc
     end
   end
 
-  defp flush_seen(marker), do: drain_seen(marker) && :ok
+  # A fatal `:session_failed` (the agent process is gone) is a session death; a failed
+  # turn stays an ordinary error result, retried by its text (`PhaseResult.transient?/1`).
+  defp finalize(%PhaseResult{failure: %{"fatal" => true} = failure} = result, _seen, checks) do
+    stderr = if :session_exit_stderr in checks, do: result.stderr, else: []
+    %{kind: kind, excerpt: excerpt} = SessionExit.classify_failure(failure, stderr)
+    Logger.warning("harness session died (#{kind}): #{excerpt}")
+    %{result | error: {:session_died, kind, excerpt}}
+  end
 
-  defp session_died(reason, marker) do
-    {started?, session_id} = drain_seen(marker)
+  defp finalize(%PhaseResult{error: {:session_died, kind, excerpt}} = result, _seen, _checks) do
+    Logger.warning("harness session died (#{kind}): #{excerpt}")
+    result
+  end
+
+  defp finalize(result, _seen, _checks), do: result
+
+  defp session_died(reason, %{started?: started?, session_id: session_id}) do
     %{kind: kind, excerpt: excerpt} = SessionExit.classify(reason, started?)
 
     Logger.warning("harness session died (#{kind}): #{excerpt}")
@@ -149,27 +186,17 @@ defmodule Autonomous.PhaseSession do
     }
   end
 
-  # The fold Task is no longer linked to its caller, so nothing ties the CLI's
-  # lifetime to the action's any more. This watcher does: if the caller exits
-  # before the fold finishes, it stops the Task's linked servers (their
-  # `terminate/2` kills the CLI), and as a last resort the Task itself.
+  # The fold Task owns the session, so nothing ties its lifetime to the action's except
+  # this watcher: if the caller exits before the fold finishes, kill the Task and the
+  # harness closes the session it owned.
   defp watch_caller(parent, task_pid) do
     spawn(fn ->
       parent_ref = Process.monitor(parent)
       task_ref = Process.monitor(task_pid)
 
       receive do
-        {:DOWN, ^task_ref, :process, _, _} ->
-          :ok
-
-        {:DOWN, ^parent_ref, :process, _, _} ->
-          stop_linked_servers(task_pid)
-
-          receive do
-            {:DOWN, ^task_ref, :process, _, _} -> :ok
-          after
-            @shutdown_grace_ms -> Process.exit(task_pid, :kill)
-          end
+        {:DOWN, ^task_ref, :process, _, _} -> :ok
+        {:DOWN, ^parent_ref, :process, _, _} -> Process.exit(task_pid, :kill)
       end
     end)
 
@@ -178,8 +205,14 @@ defmodule Autonomous.PhaseSession do
 
   # ---- deadline cut -------------------------------------------------------
 
-  defp cut(%Task{pid: pid} = task, deadline_ms) do
-    stop_linked_servers(pid)
+  defp cut(%Task{} = task, deadline_ms, seen, marker) do
+    if seen.handle, do: Harness.stop(seen.handle)
+
+    # The handle may arrive between the first drain and the timeout; stop it too.
+    case drain(marker) do
+      %{handle: handle} when handle != nil and handle != seen.handle -> Harness.stop(handle)
+      _ -> :ok
+    end
 
     partial =
       case Task.yield(task, @shutdown_grace_ms) || Task.shutdown(task, :brutal_kill) do
@@ -188,42 +221,5 @@ defmodule Autonomous.PhaseSession do
       end
 
     PhaseResult.deadline_exceeded(partial, deadline_ms)
-  end
-
-  # The SDK starts its transport with `start_link` from the process pulling
-  # the stream, so the Task's link set is exactly the session's process tree
-  # (plus us): stopping each member through `GenServer.stop` runs its
-  # `terminate/2`, which is where the subprocess kill lives. No attempt is made
-  # to tell GenServers from other linked processes first — process-dictionary
-  # heuristics are unreliable (an `Agent` records its fun, not `init/1`), and
-  # a non-OTP process merely costs the bounded stop timeout once, at a
-  # deadline that is already tens of minutes long.
-  defp stop_linked_servers(task_pid) do
-    task_pid
-    |> linked_pids()
-    |> Enum.each(&stop_server/1)
-  end
-
-  defp linked_pids(pid) do
-    case Process.info(pid, :links) do
-      {:links, links} ->
-        links
-        |> Enum.filter(&is_pid/1)
-        |> List.delete(self())
-        |> List.delete(Process.whereis(Autonomous.SessionSup))
-
-      nil ->
-        []
-    end
-  end
-
-  # `:normal`, never `:shutdown`: the exit reason travels the link chain
-  # (transport → stream Task → this process) and anything but `:normal` would
-  # take the action down with the session. `terminate/2` runs either way —
-  # it is the same call `ExternalRuntimeTransport.Transport.close/1` makes.
-  defp stop_server(pid) do
-    GenServer.stop(pid, :normal, @shutdown_grace_ms)
-  catch
-    :exit, _reason -> :ok
   end
 end

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Provide an Android device for orchestrated sessions (feature 031, FR-026).
-# Installed on PATH by the Dockerfile when built with WITH_ANDROID=1.
+# Installed on PATH by the Dockerfile base stage; the SDK comes from `android = true`.
 #
-#   in-container emulator  /dev/kvm is present (start with --android, which adds
+#   in-container emulator  /dev/kvm is present (start with `android = true` in .autonomous.toml, which adds
 #                          compose.android.yaml)
 #   host adb fallback      ADB_SERVER_SOCKET points at the host adb server, or
 #                          host.docker.internal:5037 answers
@@ -13,12 +13,17 @@ set -eu
 say() { printf 'android-emulator: %s\n' "$*" >&2; }
 
 if ! command -v adb >/dev/null 2>&1; then
-  say "adb not found: this image was built without Android support (scripts/autonomous build --android)"
+  say "adb not found: this image was built without Android support (declare image.capabilities.android = true in .autonomous.toml)"
   exit 1
 fi
 
 boot_wait() {
-  adb wait-for-device
+  # Bounded: an emulator that dies at startup (missing library, no AVD) never registers a device.
+  timeout "${ANDROID_BOOT_TIMEOUT:-300}" adb wait-for-device || {
+    say "no device appeared within ${ANDROID_BOOT_TIMEOUT:-300}s"
+    [ ! -s /tmp/android-emulator.log ] || tail -n 5 /tmp/android-emulator.log >&2
+    exit 1
+  }
   i=0
   until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do
     i=$((i + 1))
@@ -64,6 +69,6 @@ if host_adb_reachable host.docker.internal 5037; then
 fi
 
 say "no Android device available. Choose one:"
-say "  1. in-container emulator: start with 'scripts/autonomous <cmd> --android' on a host with /dev/kvm (adds compose.android.yaml)"
-say "  2. host adb: run 'adb -a -P 5037 nodaemon server' on the host with a device or emulator attached, then start with --android"
+say "  1. in-container emulator: declare image.capabilities.android = true in .autonomous.toml and start on a host with /dev/kvm (adds compose.android.yaml)"
+say "  2. host adb: run 'adb -a -P 5037 nodaemon server' on the host with a device or emulator attached, then declare image.capabilities.android = true in .autonomous.toml"
 exit 1

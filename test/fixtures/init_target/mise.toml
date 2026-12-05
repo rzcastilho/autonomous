@@ -1,0 +1,7 @@
+[tools]
+python = "3.12.7"
+
+[settings]
+# The pinned mise cannot find GitHub attestations for this older CPython build; the fixture
+# only needs `mise install` to succeed in the target image build (check 3).
+python.github_attestations = false

@@ -12,6 +12,14 @@ defmodule Autonomous.Application do
     check_no_retired_settings!()
     Autonomous.Instance.verify!()
 
+    # 066: the harness descriptions (`priv/harnesses/*.json`) load before anything reads a
+    # model rule or a route; a malformed file refuses to boot, naming file and field.
+    Autonomous.HarnessCatalog.load!()
+
+    # 059: apply the target's `[run]` defaults (a bad snapshot refuses to boot) before any
+    # child reads a setting.
+    Autonomous.RunDefaults.boot!()
+
     # Store.Boot runs before any child spec (018, FR-009): a run can never
     # begin spending money it cannot record. A failure aborts the OTP
     # application rather than letting a half-ready store be observed.

@@ -27,6 +27,35 @@ defmodule Autonomous.ReportTest do
     assert out =~ "state:  running"
   end
 
+  describe "spend line cost kinds (065)" do
+    defp spend_line(extra) do
+      snapshot =
+        Map.merge(
+          %{per_feature: %{}, totals: %{}, spend: 12.34, finished?: false},
+          extra
+        )
+
+      snapshot |> Report.format_status() |> String.split("\n") |> Enum.find(&(&1 =~ "spend:"))
+    end
+
+    test "all reported spend renders the plain line, unchanged" do
+      assert spend_line(%{spend_kinds: %{actual: 12.34, tokens: 0, estimate: 0}}) ==
+               "spend:  $12.34"
+
+      assert spend_line(%{}) == "spend:  $12.34"
+    end
+
+    test "estimated and from-tokens shares are listed" do
+      line = spend_line(%{spend_kinds: %{actual: 10.0, tokens: 0.5, estimate: 1.2}})
+      assert line == "spend:  $12.34 (estimated $1.20, from tokens $0.50)"
+    end
+
+    test "only the non-zero shares are listed" do
+      assert spend_line(%{spend_kinds: %{actual: 1.0, tokens: 0, estimate: 2.0}}) ==
+               "spend:  $12.34 (estimated $2.00)"
+    end
+  end
+
   test "format_status/1 shows spend as a plain figure and marks a finished run (039)" do
     snapshot = %{
       per_feature: %{"001" => %{status: :halted, elapsed_ms: 200}},
@@ -108,6 +137,18 @@ defmodule Autonomous.ReportTest do
 
     test "plain :needs_human (mode off) renders byte-identical to before" do
       assert Report.format_reason(:needs_human) == inspect(:needs_human)
+    end
+
+    test "renders a missing-dependency escalation with the names (063)" do
+      assert Report.format_reason(
+               {:needs_human, {:missing_dependencies, ["libpq-dev", "protoc"]}}
+             ) ==
+               "needs human — missing dependencies: libpq-dev, protoc"
+    end
+
+    test "renders an empty missing-dependency list without a name (063)" do
+      assert Report.format_reason({:needs_human, {:missing_dependencies, []}}) ==
+               "needs human — see ## NEEDS HUMAN in spec.md"
     end
 
     test "an unrelated reason still falls through to inspect/1" do
@@ -248,6 +289,33 @@ defmodule Autonomous.ReportTest do
     end
   end
 
+  describe "harnesses line (066)" do
+    defp snapshot(report),
+      do: %{per_feature: %{}, totals: %{}, spend: 0.0, finished?: true, report: report}
+
+    test "one line per feature that ran on a non-default harness, in feature order" do
+      out =
+        Report.format_status(
+          snapshot(%{
+            harnesses: %{
+              "002" => [%{phase: :specify, harness: nil}, %{phase: :implement, harness: "stub"}],
+              "001" => [%{phase: :plan, harness: "stub"}]
+            }
+          })
+        )
+
+      assert out =~ "harnesses: 001 plan=stub\nharnesses: 002 specify=claude implement=stub"
+    end
+
+    test "absent (not empty) when no feature left the default — the 065 report" do
+      with_key = Report.format_status(snapshot(%{harnesses: %{}}))
+      without_key = Report.format_status(snapshot(%{}))
+
+      refute with_key =~ "harnesses:"
+      assert with_key == without_key
+    end
+  end
+
   describe "format_reason/1 (034 session_died)" do
     test "phase atom, start_failed" do
       d = %{kind: :start_failed, excerpt: "Invalid JSON"}
@@ -308,7 +376,7 @@ defmodule Autonomous.ReportTest do
     end
   end
 
-  describe "format_reason/1 (044 target pack)" do
+  describe "format_reason/1 (target-pack refusals from earlier releases)" do
     test "pack_local_tracked names the file and the hint" do
       assert Report.format_reason({:pack_local_tracked, ".claude/settings.local.json", "stop it"}) ==
                ".claude/settings.local.json is tracked: stop it"
@@ -319,7 +387,7 @@ defmodule Autonomous.ReportTest do
                ".claude/settings.json is not a JSON object — fix or remove it, commit, and re-run"
     end
 
-    test "pack_supply wraps the inner refusal" do
+    test "pack_supply (older records) wraps the inner refusal" do
       reason = {:pack_supply, {:invalid_settings, ".claude/settings.json"}}
 
       assert Report.format_reason(reason) ==
@@ -367,6 +435,151 @@ defmodule Autonomous.ReportTest do
 
       assert Report.format_reason({:attachments, {:write_failed, "a.png", :enospc}}) =~
                "writing a.png failed"
+    end
+  end
+
+  describe "format_reason/1 — publishing credentials (feature 048)" do
+    test "each of the six causes names the gap and the remedy" do
+      expected = [
+        {:push, :no_agent,
+         "push has no credential: no SSH agent forwarded (start an agent and ssh-add a key on the host, or set GH_TOKEN in .env)"},
+        {:push, :agent_no_keys,
+         "push has no credential: the SSH agent holds no keys (ssh-add on the host, or set GH_TOKEN in .env)"},
+        {:push, :agent_unreachable,
+         "push has no credential: the SSH agent socket is not reachable (restart the container, or set GH_TOKEN in .env)"},
+        {:push, :https_remote_no_token,
+         "push has no credential: the pr_remote URL is HTTPS and GH_TOKEN is unset (set GH_TOKEN in .env, or switch the remote to SSH)"},
+        {:pr, :no_login,
+         "PR creation has no credential: no gh login (gh auth login on the host, or set GH_TOKEN in .env)"},
+        {:pr, :keyring_only,
+         "PR creation has no credential: the host gh login is in the OS keyring (set GH_TOKEN in .env)"}
+      ]
+
+      for {credential, cause, text} <- expected do
+        assert Report.format_reason({:publish_credential_missing, credential, cause}) == text
+      end
+    end
+
+    test "inside a preflight list the problems join" do
+      reason =
+        {:preflight,
+         [
+           {:publish_credential_missing, :push, :no_agent},
+           {:publish_credential_missing, :pr, :no_login}
+         ]}
+
+      text = Report.format_reason(reason)
+      assert text =~ "preflight failed: push has no credential"
+      assert text =~ "; PR creation has no credential"
+    end
+  end
+
+  describe "run defaults refusal (feature 059)" do
+    test "lists every violation between the refusal line and the fix line" do
+      text =
+        Report.format_reason(
+          {:run_defaults_invalid,
+           [
+             {"run.analyze.auto_remediation_attempt_limit", 0, "is not an integer from 1 to 5"},
+             {"run.models.deploy", "opus", :unknown_key}
+           ]}
+        )
+
+      assert text ==
+               "autonomous: the [run] snapshot from .autonomous.toml is invalid; nothing was started\n" <>
+                 "  run.analyze.auto_remediation_attempt_limit: 0 is not an integer from 1 to 5\n" <>
+                 "  run.models.deploy: unknown key\n" <>
+                 "fix .autonomous.toml and restart the container"
+    end
+  end
+
+  describe "init reasons (feature 061)" do
+    test "worktree add failure names the cause and the next action" do
+      assert Report.format_reason({:init_worktree_add, "fatal: 'x' already exists"}) ==
+               "could not create the init worktree: fatal: 'x' already exists; " <>
+                 "nothing was committed; fix the cause and run init again"
+    end
+
+    test "state write failure names the path and the posix reason" do
+      assert Report.format_reason({:init_state_write, {"/s/prepare.json", :eacces}}) ==
+               "could not write /s/prepare.json: permission denied; " <>
+                 "nothing was committed; fix the cause and run init again"
+    end
+
+    test "the five refusals each end with the next action" do
+      repo = Autonomous.Config.repo() |> Path.expand()
+      secs = div(Autonomous.Config.refresh_base_timeout_ms(), 1000)
+
+      assert Report.format_reason({:init_fetch_failed, "origin", "fatal: unable to access"}) ==
+               "could not fetch origin within #{secs}s: fatal: unable to access; " <>
+                 "check the remote and its credentials, then run init again"
+
+      assert Report.format_reason({:init_base_missing, "origin/main"}) ==
+               "origin/main does not exist after the fetch; " <>
+                 "push the base branch or set the PR base, then run init again"
+
+      assert Report.format_reason({:init_file_exists, "origin/main"}) ==
+               "origin/main already has .autonomous.toml; pull it into #{repo} " <>
+                 "and start with: scripts/autonomous console --target #{repo}"
+
+      branch = Report.format_reason({:init_leftover, :branch, "autonomous-init"})
+
+      assert branch =~
+               "branch autonomous-init is left from a previous init; review it, or remove it with: " <>
+                 "git -C #{repo} worktree remove "
+
+      assert branch =~ " && git -C #{repo} branch -D autonomous-init"
+
+      assert Report.format_reason({:init_leftover, :worktree, "/s/wt/init"}) ==
+               "worktree /s/wt/init is left from a previous init; review it, or remove it with: " <>
+                 "git -C #{repo} worktree remove /s/wt/init && " <>
+                 "git -C #{repo} branch -D autonomous-init"
+    end
+
+    test "feature 062 reasons render their contract lines with real identifiers" do
+      assert Report.format_reason(
+               {:init_publish_credential,
+                [
+                  {:publish_credential_missing, :push, :no_agent},
+                  {:publish_credential_missing, :pr, :no_login}
+                ]}
+             ) ==
+               Report.format_reason({:publish_credential_missing, :push, :no_agent}) <>
+                 "\n" <>
+                 Report.format_reason({:publish_credential_missing, :pr, :no_login}) <>
+                 "\ninit needs both credentials to open its pull request; nothing was started"
+
+      assert Report.format_reason({:init_pr_open, ["https://github.com/o/r/pull/7"]}) ==
+               "pull request https://github.com/o/r/pull/7 from autonomous-init is still open; " <>
+                 "review or close it, then run init again"
+
+      two = Report.format_reason({:init_pr_open, ["https://x/1", "https://x/2"]})
+      assert two =~ "https://x/1" and two =~ "https://x/2" and two =~ "\n"
+
+      assert Report.format_reason({:init_lookup_failed, "origin", :pull_request, "gh: HTTP 401"}) ==
+               "could not look up pull requests from autonomous-init on origin: gh: HTTP 401; " <>
+                 "check the remote and the gh login, then run init again"
+
+      assert Report.format_reason({:init_lookup_failed, "origin", :remote_branch, "fatal: nope"}) ==
+               "could not look up branch autonomous-init on origin: fatal: nope; " <>
+                 "check the remote and its credentials, then run init again"
+
+      assert Report.format_reason(
+               {:init_leftover, :remote_branch,
+                %{ref: "origin/autonomous-init", remote: "origin", repo: "/r", base: "main"}}
+             ) ==
+               "branch origin/autonomous-init exists with no open pull request; " <>
+                 "open one with: cd /r && gh pr create --head autonomous-init --base main --fill, " <>
+                 "or delete it with: git -C /r push origin --delete autonomous-init"
+    end
+
+    test ":publish_failed keeps its existing wording" do
+      reason =
+        {:publish_failed, :push_failed,
+         %{branch: "autonomous-init", remote: "origin", output: "rejected"}}
+
+      assert Report.format_reason(reason) =~
+               "publish_failed :push_failed — git push origin autonomous-init:\nrejected"
     end
   end
 end

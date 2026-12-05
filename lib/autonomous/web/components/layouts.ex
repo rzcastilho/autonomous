@@ -14,7 +14,7 @@ defmodule Autonomous.Web.Layouts do
 
   use Autonomous.Web, :html
 
-  alias Autonomous.{Config, ConsoleProjection, Ledger, RepoIdentity, Store}
+  alias Autonomous.{Config, ConsoleProjection, HarnessCatalog, Ledger, RepoIdentity, Store}
 
   embed_templates("layouts/*")
 
@@ -61,11 +61,19 @@ defmodule Autonomous.Web.Layouts do
   end
 
   @doc "Context-strip data: target repo, CLI auth health, runtime health (FR-003)."
-  @spec context() :: %{repo: String.t(), cli_auth: String.t(), runtime: String.t()}
+  @spec context() :: %{
+          repo: String.t(),
+          cli_name: String.t(),
+          cli_auth: String.t(),
+          runtime: String.t()
+        }
   def context do
+    cli = HarnessCatalog.default_name()
+
     %{
       repo: Config.repo(),
-      cli_auth: if(System.find_executable("claude"), do: "available", else: "not found"),
+      cli_name: cli,
+      cli_auth: if(System.find_executable(cli), do: "available", else: "not found"),
       runtime: if(Process.whereis(Ledger), do: "up", else: "down")
     }
   end

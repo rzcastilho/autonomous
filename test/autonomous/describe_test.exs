@@ -1,70 +1,34 @@
 defmodule Autonomous.DescribeTest do
-  # async: false — mutates the global :transcript_root app env / :jido_claude sdk_module.
+  # async: false — the fake ACP agent is installed through the global :jido_harness provider config.
   use ExUnit.Case, async: false
 
-  alias Autonomous.{Describe, Feature}
+  alias Autonomous.{Describe, FakeAcp, Feature}
 
-  defmodule EnvCapturingSDK do
-    alias ClaudeAgentSDK.Message
+  @description ~s({"commit_message":"c","pr_title":"t","pr_body":"b"})
 
-    def query(_prompt, opts) do
-      send(self(), {:captured_env, opts.env})
-
-      [
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "sess-describe-env",
-            result: ~s({"commit_message":"c","pr_title":"t","pr_body":"b"}),
-            num_turns: 1,
-            duration_ms: 1,
-            is_error: false,
-            total_cost_usd: 0.0,
-            usage: %{input_tokens: 0, output_tokens: 0},
-            model: "m"
-          },
-          raw: %{}
-        }
-      ]
-    end
+  setup do
+    FakeAcp.configure(%{sessions: [%{steps: [%{text: @description}]}]})
+    on_exit(&FakeAcp.reset/0)
+    :ok
   end
 
-  defp restore_sdk(nil), do: Application.delete_env(:jido_claude, :sdk_module)
-  defp restore_sdk(val), do: Application.put_env(:jido_claude, :sdk_module, val)
-
   describe "no containment env markers (039)" do
-    setup do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, EnvCapturingSDK)
-      on_exit(fn -> restore_sdk(original) end)
-      :ok
-    end
-
     defp feature, do: %Feature{id: "001", number: 1, slug: "s", path: "p.md"}
 
     test "carries neither retired marker (039)" do
       assert {:ok, _} = Describe.run(feature(), %{path: "."}, nil)
-      assert_received {:captured_env, env}
+      env = FakeAcp.last_env()
       refute Map.has_key?(env, "AUTONOMOUS_ORCHESTRATED")
       refute Map.has_key?(env, "AUTONOMOUS_CONTAINMENT_PROFILE")
     end
   end
 
   describe "run_captured/4 (040)" do
-    setup do
-      original = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, EnvCapturingSDK)
-      on_exit(fn -> restore_sdk(original) end)
-      :ok
-    end
-
     test "no identity ⇒ same result as run/3, no refs, session returned" do
-      assert {{:ok, %{pr_body: "b"}},
-              %{refs: [], session: %Autonomous.PhaseResult{session_id: "sess-describe-env"}}} =
+      assert {{:ok, %{pr_body: "b"}}, %{refs: [], session: %Autonomous.PhaseResult{}}} =
                Describe.run_captured(feature(), %{path: "."}, nil, nil)
 
-      assert_received {:captured_env, env}
+      env = FakeAcp.last_env()
       refute Map.has_key?(env, "AUTONOMOUS_CONVERSATION")
     end
 

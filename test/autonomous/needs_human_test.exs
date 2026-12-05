@@ -172,4 +172,50 @@ defmodule Autonomous.NeedsHumanTest do
       assert NeedsHuman.parse_questions(block) == {:freeform, block}
     end
   end
+
+  describe "dependency_names/1 (063)" do
+    test "first backtick span wins" do
+      assert NeedsHuman.dependency_names("- `libpq-dev` — headers") == ["libpq-dev"]
+    end
+
+    test "without a backtick span, text before the first separator" do
+      assert NeedsHuman.dependency_names("- protoc: codegen") == ["protoc"]
+      assert NeedsHuman.dependency_names("- protoc — codegen") == ["protoc"]
+      assert NeedsHuman.dependency_names("* protoc - codegen") == ["protoc"]
+      assert NeedsHuman.dependency_names("- protoc") == ["protoc"]
+    end
+
+    test "deduplicates, keeping first occurrence order" do
+      assert NeedsHuman.dependency_names("- `a`\n- `a`\n- `b`") == ["a", "b"]
+      assert NeedsHuman.dependency_names("- `b`\n- `a`\n- `b`") == ["b", "a"]
+    end
+
+    test "prose without bullets yields no names" do
+      assert NeedsHuman.dependency_names("The build needs Postgres headers.") == []
+    end
+
+    test "keeps the first 20 names" do
+      block = Enum.map_join(1..25, "\n", &"- `dep#{&1}`")
+      names = NeedsHuman.dependency_names(block)
+      assert length(names) == 20
+      assert List.first(names) == "dep1"
+      assert List.last(names) == "dep20"
+    end
+
+    test "cuts each name to 100 characters" do
+      [name] = NeedsHuman.dependency_names("- `#{String.duplicate("x", 150)}`")
+      assert String.length(name) == 100
+    end
+
+    test "nil and blank input yield no names; empty names are dropped" do
+      assert NeedsHuman.dependency_names(nil) == []
+      assert NeedsHuman.dependency_names("") == []
+      assert NeedsHuman.dependency_names("- ``\n- `ok`") == ["ok"]
+    end
+
+    test "never raises on odd input" do
+      assert NeedsHuman.dependency_names("- \n-\n- :") == []
+      assert is_list(NeedsHuman.dependency_names("* `\n- `unclosed"))
+    end
+  end
 end

@@ -39,6 +39,9 @@ defmodule Autonomous.StoreCase do
     Enum.each(Schema.names(), &Mnesia.clear_table/1)
     Health.clear()
     reset_console_projection()
+    # A test that provokes a write failure leaves the node-global breaker
+    # tripped; a later non-StoreCase test would then see `store_unwritable`.
+    on_exit(fn -> Health.clear() end)
     :ok
   end
 
@@ -57,7 +60,19 @@ defmodule Autonomous.StoreCase do
         :ok
 
       pid ->
-        :sys.replace_state(pid, &%{&1 | model: Autonomous.ConsoleReadModel.new()})
+        # The miss streak is node-global too: an earlier test whose Coordinator
+        # stalled leaves `misses >= 2`, and the next LiveView mounts with the
+        # "live status delayed" notice already up. Reset it with the model.
+        :sys.replace_state(pid, fn state ->
+          %{
+            state
+            | model: Autonomous.ConsoleReadModel.new(),
+              misses: 0,
+              warned_at: nil,
+              last_known: %{coordinator: nil}
+          }
+        end)
+
         :ok
     end
   end

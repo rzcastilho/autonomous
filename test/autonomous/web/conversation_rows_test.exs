@@ -417,4 +417,16 @@ defmodule Autonomous.Web.ConversationRowsTest do
       assert ConversationRows.rows(plain) == ConversationRows.rows(tagged)
     end
   end
+
+  describe "pre-063 conversations (FR-006)" do
+    test "a conversation whose prompt holds the retired agent-root note still renders" do
+      {:ok, entries, :eof} =
+        ConversationFile.page("test/fixtures/conversations/037_agent_root.jsonl", 0, 1_000)
+
+      rows = entries |> Enum.flat_map(&elem(ConversationRows.rows([&1]), 0))
+      assert rows != []
+      assert inspect(rows) =~ "Agent root is available"
+      assert inspect(rows) =~ "sudo apt-get install"
+    end
+  end
 end

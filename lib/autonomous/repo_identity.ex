@@ -5,7 +5,7 @@ defmodule Autonomous.RepoIdentity do
 
   `canonicalize/1` and `segment/1` are pure and hermetic (`:crypto.hash/2` is
   deterministic — not one of the banned nondeterministic calls). Only
-  `resolve/1` touches git, mirroring `TargetPack.check_remote/3`'s origin read.
+  `resolve/1` touches git, mirroring `TargetPreflight.check_remote/3`'s origin read.
   See `specs/012-run-directory-layout/contracts/repo-identity.md`.
   """
 

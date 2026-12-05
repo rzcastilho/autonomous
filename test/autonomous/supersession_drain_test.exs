@@ -10,9 +10,15 @@ defmodule Autonomous.SupersessionDrainTest do
 
   # async: false — the facade run uses a fixed Coordinator name, and workers
   # are scoped by the shared default `Config.repo()`.
-  use ExUnit.Case, async: false
+  #
+  # StoreCase, not plain ExUnit.Case: both tests start a run in the default
+  # repository, so an earlier test's run that was parked there (or a
+  # Coordinator still draining into a park) refused them with
+  # `{:parked_run, "r000001", [:continue, :end]}` depending on seed. StoreCase
+  # stops lingering runs, clears every table and the persistence breaker.
+  use Autonomous.StoreCase, async: false
 
-  alias Autonomous.{Config, Feature, RepoIdentity, Store, Workers}
+  alias Autonomous.{Config, Feature, RepoIdentity, Workers}
 
   defp feat(id, slug),
     do: %Feature{id: id, number: String.to_integer(id), slug: slug, path: "#{id}.md"}

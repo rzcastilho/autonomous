@@ -10,8 +10,6 @@ defmodule Autonomous.PhaseRequestTest do
     "BASH_MAX_TIMEOUT_MS" => "2700000"
   }
   @all_phases [:specify, :plan, :tasks, :analyze, :implement, :clarify, :converge, :describe]
-  @full_tools ~w(Read Write Edit MultiEdit NotebookEdit Bash Grep Glob WebFetch WebSearch)
-  @headless_excluded ~w(Agent Task ScheduleWakeup Monitor)
 
   defp feature do
     %Feature{
@@ -36,7 +34,8 @@ defmodule Autonomous.PhaseRequestTest do
              "reuse it (allow existing branch); never create or switch to another branch"
 
     assert r.cwd == "."
-    assert r.max_turns == nil
+    assert r.phase == :specify
+    assert r.deadline_ms == Autonomous.Config.phase_timeout()
   end
 
   test "GIT_BRANCH_NAME pin is specify-only — no other phase's prompt carries it" do
@@ -46,38 +45,28 @@ defmodule Autonomous.PhaseRequestTest do
     end
   end
 
-  # 039: one containment behaviour — every phase gets the former permissive set.
-  test "every phase: bypass_permissions, the full tool set, headless exclusions only" do
+  # 065: the request carries no permission, tool-list, turn-limit, session or settings field.
+  test "every phase's request is exactly the SessionRequest field set" do
     for phase <- @all_phases do
       r = PhaseRequest.build(feature(), phase)
-      assert r.permission_mode == :bypass_permissions, "#{phase} permission_mode"
-      assert r.allowed_tools == @full_tools, "#{phase} allowed_tools"
-      assert r.disallowed_tools == @headless_excluded, "#{phase} disallowed_tools"
-    end
-  end
+      assert %Autonomous.SessionRequest{} = r
 
-  # 044 SC-003/FR-009: PhaseRequest takes no pack input, so a supplied and a
-  # committed pack yield the same session configuration by construction.
-  test "session configuration does not depend on where the pack comes from (044)" do
-    for phase <- @all_phases do
-      r = PhaseRequest.build(feature(), phase)
-      assert r.permission_mode == :bypass_permissions
-      assert r.allowed_tools == @full_tools
-      assert r.disallowed_tools == @headless_excluded
-      env = r.metadata["claude"][:env]
-      assert Map.take(env, Map.keys(@default_timeouts)) == @default_timeouts
-      refute Enum.any?(Map.keys(env), &String.contains?(&1, "PACK"))
+      assert r |> Map.from_struct() |> Map.keys() |> Enum.sort() ==
+               [:cwd, :deadline_ms, :env, :harness, :model, :phase, :prompt]
+
+      assert Map.take(r.env, Map.keys(@default_timeouts)) == @default_timeouts, "#{phase} env"
+      refute Enum.any?(Map.keys(r.env), &String.contains?(&1, "PACK"))
     end
   end
 
   test "no orchestration/profile markers reach any session's launch env (039)" do
-    for phase <- @all_phases, agent_root <- [false, true] do
-      env = PhaseRequest.build(feature(), phase, agent_root: agent_root).metadata["claude"][:env]
+    for phase <- @all_phases do
+      env = PhaseRequest.build(feature(), phase).env
       refute Map.has_key?(env, "AUTONOMOUS_ORCHESTRATED"), "#{phase}"
       refute Map.has_key?(env, "AUTONOMOUS_CONTAINMENT_PROFILE"), "#{phase}"
     end
 
-    env = PhaseRequest.build_remediation(feature(), "sonnet").metadata["claude"][:env]
+    env = PhaseRequest.build_remediation(feature(), "sonnet").env
     refute Map.has_key?(env, "AUTONOMOUS_ORCHESTRATED")
     refute Map.has_key?(env, "AUTONOMOUS_CONTAINMENT_PROFILE")
   end
@@ -97,10 +86,9 @@ defmodule Autonomous.PhaseRequestTest do
     assert r.model == "opus"
   end
 
-  test "implement: max_turns" do
+  test "implement: bare slash command, then the fixed-environment note" do
     r = PhaseRequest.build(feature(), :implement)
-    assert r.prompt == "/speckit-implement"
-    assert r.max_turns == 200
+    assert String.starts_with?(r.prompt, "/speckit-implement\n\n## Environment")
   end
 
   test "tasks and plan use their slash commands" do
@@ -141,10 +129,9 @@ defmodule Autonomous.PhaseRequestTest do
     assert r.prompt =~ "Feature 001 (core-ledger)"
   end
 
-  test "cwd and session_id options are honored" do
-    r = PhaseRequest.build(feature(), :implement, cwd: "/wt/feature-001", session_id: "sess-9")
+  test "the cwd option is honored" do
+    r = PhaseRequest.build(feature(), :implement, cwd: "/wt/feature-001")
     assert r.cwd == "/wt/feature-001"
-    assert r.session_id == "sess-9"
   end
 
   test "resume_prompt: non-blank guidance is appended as a trailing section" do
@@ -167,23 +154,16 @@ defmodule Autonomous.PhaseRequestTest do
     assert PhaseRequest.build(feature(), :implement).prompt == base.prompt
   end
 
-  test "resume_prompt: no other RunRequest field changes with or without it" do
-    base = PhaseRequest.build(feature(), :implement, cwd: "/wt", session_id: "sess-1")
+  test "resume_prompt: no other request field changes with or without it" do
+    base = PhaseRequest.build(feature(), :implement, cwd: "/wt")
 
     r =
       PhaseRequest.build(feature(), :implement,
         cwd: "/wt",
-        session_id: "sess-1",
         resume_prompt: "resolved: use integer cents"
       )
 
-    assert r.model == base.model
-    assert r.permission_mode == base.permission_mode
-    assert r.allowed_tools == base.allowed_tools
-    assert r.disallowed_tools == base.disallowed_tools
-    assert r.max_turns == base.max_turns
-    assert r.cwd == base.cwd
-    assert r.session_id == base.session_id
+    assert %{r | prompt: base.prompt} == base
     refute r.prompt == base.prompt
   end
 
@@ -226,15 +206,11 @@ defmodule Autonomous.PhaseRequestTest do
       assert PhaseRequest.build(feature(), :clarify).prompt == base.prompt
     end
 
-    test "only affects the prompt — every other RunRequest field is unchanged" do
+    test "only affects the prompt — every other request field is unchanged" do
       base = PhaseRequest.build(feature(), :clarify)
       r = PhaseRequest.build(feature(), :clarify, clarify_answers: "---\nOperator answers: x\n")
 
-      assert r.model == base.model
-      assert r.permission_mode == base.permission_mode
-      assert r.allowed_tools == base.allowed_tools
-      assert r.disallowed_tools == base.disallowed_tools
-      assert r.cwd == base.cwd
+      assert %{r | prompt: base.prompt} == base
     end
   end
 
@@ -309,11 +285,7 @@ defmodule Autonomous.PhaseRequestTest do
       base = PhaseRequest.build(feature(), :implement)
       r = PhaseRequest.build(feature(), :implement, scope: {:task_phase, tp})
 
-      assert r.model == base.model
-      assert r.max_turns == base.max_turns
-      assert r.cwd == base.cwd
-      assert r.permission_mode == base.permission_mode
-      assert r.allowed_tools == base.allowed_tools
+      assert %{r | prompt: base.prompt} == base
     end
   end
 
@@ -326,11 +298,13 @@ defmodule Autonomous.PhaseRequestTest do
       assert r2.model == "sonnet"
     end
 
-    test "same single permission set as every phase (039)" do
+    test "the same SessionRequest field set as every phase (065)" do
       r = PhaseRequest.build_remediation(feature(), "sonnet", prompt: "fix it")
-      assert r.permission_mode == :bypass_permissions
-      assert r.allowed_tools == @full_tools
-      assert r.disallowed_tools == @headless_excluded
+
+      assert r |> Map.from_struct() |> Map.keys() |> Enum.sort() ==
+               [:cwd, :deadline_ms, :env, :harness, :model, :phase, :prompt]
+
+      assert r.phase == :remediation
     end
 
     test "prompt: framing header (feature id/slug + breakdown ref) + operator text verbatim" do
@@ -343,11 +317,6 @@ defmodule Autonomous.PhaseRequestTest do
       assert r.prompt =~ "core-ledger"
       assert r.prompt =~ "docs/breakdown/001-core-ledger.md"
       assert r.prompt =~ "Fix the money-type Critical the analyze gate flagged."
-    end
-
-    test "no session_id — fresh session" do
-      r = PhaseRequest.build_remediation(feature(), "sonnet", prompt: "fix it")
-      assert r.session_id == nil
     end
   end
 
@@ -393,48 +362,44 @@ defmodule Autonomous.PhaseRequestTest do
   end
 
   describe "shell timeouts (032, US2)" do
-    defp timeouts_in_env(r),
-      do: Map.take(r.metadata["claude"][:env], Map.keys(@default_timeouts))
+    defp timeouts_in_env(r), do: Map.take(r.env, Map.keys(@default_timeouts))
 
-    defp timeouts_in_settings(r),
-      do: r.metadata["claude"][:settings] |> Jason.decode!() |> Map.fetch!("env")
-
-    test "every phase carries equal values on env and --settings" do
+    test "every phase carries the timeouts in the request env" do
       for phase <- @all_phases do
-        r = PhaseRequest.build(feature(), phase)
-        assert timeouts_in_env(r) == @default_timeouts, "#{phase} env"
-        assert timeouts_in_settings(r) == @default_timeouts, "#{phase} settings"
+        assert timeouts_in_env(PhaseRequest.build(feature(), phase)) == @default_timeouts,
+               "#{phase}"
       end
     end
 
-    test "build_remediation/3 carries both channels" do
-      r = PhaseRequest.build_remediation(feature(), "sonnet")
-      assert timeouts_in_env(r) == @default_timeouts
-      assert timeouts_in_settings(r) == @default_timeouts
+    test "build_remediation/3 and build_init/1 carry them too" do
+      assert timeouts_in_env(PhaseRequest.build_remediation(feature(), "sonnet")) ==
+               @default_timeouts
+
+      assert timeouts_in_env(PhaseRequest.build_init(cwd: "/wt/init")) == @default_timeouts
     end
 
-    test "a chunk-sized deadline_ms changes the values" do
+    test "a chunk-sized deadline_ms changes the values and is the request's deadline" do
       r = PhaseRequest.build(feature(), :implement, deadline_ms: 1_200_000)
+      assert r.deadline_ms == 1_200_000
 
       assert timeouts_in_env(r) == %{
                "BASH_DEFAULT_TIMEOUT_MS" => "900000",
                "BASH_MAX_TIMEOUT_MS" => "900000"
              }
 
-      assert timeouts_in_settings(r) == timeouts_in_env(r)
-
       rem = PhaseRequest.build_remediation(feature(), "sonnet", deadline_ms: 1_200_000)
       assert timeouts_in_env(rem) == timeouts_in_env(r)
     end
 
-    test "ClaudeAgentSDK.Options.to_args/1 carries --settings with the JSON" do
-      r = PhaseRequest.build(feature(), :implement)
-      json = r.metadata["claude"][:settings]
+    test "the env never carries a publishing, declared-environment or run-defaults variable" do
+      for phase <- @all_phases do
+        env = PhaseRequest.build(feature(), phase).env
 
-      args = ClaudeAgentSDK.Options.to_args(%ClaudeAgentSDK.Options{settings: json})
-      idx = Enum.find_index(args, &(&1 == "--settings"))
-      assert idx, "--settings missing from #{inspect(args)}"
-      assert Enum.at(args, idx + 1) == json
+        for key <-
+              ~w(GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK GH_CONFIG_DIR AUTONOMOUS_DECLARED_ENV AUTONOMOUS_RUN_DEFAULTS) do
+          refute Map.has_key?(env, key), "#{phase} #{key}"
+        end
+      end
     end
   end
 
@@ -454,12 +419,12 @@ defmodule Autonomous.PhaseRequestTest do
       c = PhaseRequest.build(feature(), :converge)
       [before, after_rule] = String.split(c.prompt, "\n\n---\n" <> @rule_marker)
       refute before =~ @rule_marker
-      assert String.ends_with?(String.trim_trailing(c.prompt), "Feature 001 (core-ledger).")
+      assert c.prompt =~ "Feature 001 (core-ledger).\n\n## Environment"
       assert after_rule =~ "Feature 001 (core-ledger)."
     end
 
     test "absent for scope nil and every other phase" do
-      assert PhaseRequest.build(feature(), :implement).prompt == "/speckit-implement"
+      refute PhaseRequest.build(feature(), :implement).prompt =~ @rule_marker
 
       for phase <- [:specify, :clarify, :plan, :tasks, :analyze, :describe] do
         refute PhaseRequest.build(feature(), phase).prompt =~ @rule_marker, "#{phase}"
@@ -467,78 +432,6 @@ defmodule Autonomous.PhaseRequestTest do
 
       refute PhaseRequest.build_remediation(feature(), "sonnet", prompt: "x").prompt =~
                @rule_marker
-    end
-  end
-
-  describe "Monitor exclusion (032, US4)" do
-    test "disallowed for every phase and remediation" do
-      for phase <- @all_phases do
-        r = PhaseRequest.build(feature(), phase)
-        assert "Monitor" in r.disallowed_tools, "#{phase}"
-      end
-
-      rem = PhaseRequest.build_remediation(feature(), "sonnet")
-      assert "Monitor" in rem.disallowed_tools
-    end
-  end
-
-  describe "conversation marker (040)" do
-    alias Autonomous.SdkProxy
-
-    test "no marker by default" do
-      r = PhaseRequest.build(feature(), :plan)
-      refute Map.has_key?(r.metadata["claude"][:env], SdkProxy.conversation_key())
-    end
-
-    test "put_conversation/2 adds only the marker and keeps the rest of the env" do
-      r = PhaseRequest.build(feature(), :plan)
-      r2 = PhaseRequest.put_conversation(r, self())
-      env = r2.metadata["claude"][:env]
-
-      assert env[SdkProxy.conversation_key()] == SdkProxy.encode(self())
-      assert Map.delete(env, SdkProxy.conversation_key()) == r.metadata["claude"][:env]
-      assert r2.metadata["claude"][:settings] == r.metadata["claude"][:settings]
-      assert %{r2 | metadata: r.metadata} == r
-    end
-  end
-
-  describe "stderr collector (036)" do
-    alias Autonomous.SdkProxy
-    alias Autonomous.WorkspaceTrust.Collector
-    import ExUnit.CaptureLog
-
-    @untrusted ~s(Ignoring 1 permissions.allow entry from x: this workspace has not been trusted. Set projects["/x"].hasTrustDialogAccepted: true)
-
-    test "no collector: env unchanged (byte-identical to pre-036)" do
-      r = PhaseRequest.build(feature(), :plan)
-      refute Map.has_key?(r.metadata["claude"][:env], SdkProxy.env_key())
-    end
-
-    test "collector pid rides in env; proxy strips it and installs the callback" do
-      pid = Collector.start()
-      r = PhaseRequest.build(feature(), :plan, stderr_collector: pid)
-      env = r.metadata["claude"][:env]
-      assert env[SdkProxy.env_key()] == SdkProxy.encode(pid)
-
-      opts = SdkProxy.prepare(%ClaudeAgentSDK.Options{env: env})
-      refute Map.has_key?(opts.env, SdkProxy.env_key())
-
-      log =
-        capture_log(fn ->
-          opts.stderr.("harmless")
-          opts.stderr.(@untrusted)
-        end)
-
-      assert log =~ "CLI stderr: harmless"
-      assert log =~ "CLI stderr: " <> String.slice(@untrusted, 0, 30)
-      assert Collector.collect(pid) == [@untrusted]
-    end
-
-    test "build_remediation carries the collector too" do
-      pid = Collector.start()
-      r = PhaseRequest.build_remediation(feature(), "sonnet", stderr_collector: pid)
-      assert r.metadata["claude"][:env][SdkProxy.env_key()] == SdkProxy.encode(pid)
-      Collector.stop(pid)
     end
   end
 
@@ -550,7 +443,7 @@ defmodule Autonomous.PhaseRequestTest do
         base = PhaseRequest.build(feature(), phase, scope: scope)
         off = PhaseRequest.build(feature(), phase, container_engine: false, scope: scope)
         assert off.prompt == base.prompt
-        assert off.metadata == base.metadata
+        assert off.env == base.env
         refute off.prompt =~ "container engine is available"
       end
     end
@@ -580,27 +473,23 @@ defmodule Autonomous.PhaseRequestTest do
       end
     end
 
-    test "true: the launch env, permissions and tools are unchanged" do
+    test "true: only the prompt changes" do
       for phase <- @all_phases do
         off = PhaseRequest.build(feature(), phase, container_engine: false)
         on = PhaseRequest.build(feature(), phase, container_engine: true)
-        assert on.metadata == off.metadata
-        assert on.permission_mode == off.permission_mode
-        assert on.allowed_tools == off.allowed_tools
-        assert on.disallowed_tools == off.disallowed_tools
+        assert %{on | prompt: off.prompt} == off
       end
     end
 
-    test "the note follows the agent-root note and precedes resume and background-retry" do
+    test "the note follows the fixed-environment note and precedes resume and background-retry" do
       r =
         PhaseRequest.build(feature(), :implement,
-          agent_root: true,
           container_engine: true,
           resume_prompt: "operator hint",
           background_retry: ["sleep 1 &"]
         )
 
-      {root, _} = :binary.match(r.prompt, "Agent root is available")
+      {root, _} = :binary.match(r.prompt, "The environment of this session is fixed")
       {engine, _} = :binary.match(r.prompt, "container engine is available")
       {resume, _} = :binary.match(r.prompt, "operator hint")
       assert root < engine
@@ -613,74 +502,104 @@ defmodule Autonomous.PhaseRequestTest do
     end
   end
 
-  describe ":agent_root option (037)" do
-    alias Autonomous.AgentRoot
+  describe "fixed-environment note (063)" do
+    @sweep {:sweep, [%Autonomous.TaskPlan.Task{id: "T001", text: "x", complete?: false, line: 1}]}
+    @statements [
+      "The environment of this session is fixed",
+      "Do not install system packages or toolchains by hand",
+      "Append this section to this",
+      "## NEEDS HUMAN",
+      "edit `.autonomous.toml` or the manager file in this branch",
+      "check each one first",
+      "delete the whole section",
+      "Do not stop for a dependency your own task adds"
+    ]
 
-    @markers %{"AUTONOMOUS_CONTAINER" => "1", "AUTONOMOUS_AGENT_ROOT" => "1"}
+    defp fixed_note_prompts do
+      for scope <- [nil, :whole_list, @sweep] do
+        PhaseRequest.build(feature(), :implement, scope: scope).prompt
+      end ++
+        [
+          PhaseRequest.build(feature(), :converge).prompt,
+          PhaseRequest.build_remediation(feature(), "sonnet").prompt,
+          PhaseRequest.build_remediation(feature(), "sonnet", prompt: "FIX-IT").prompt
+        ]
+    end
 
-    test "false: env and every prompt are byte-identical to the option-less request" do
-      for phase <- @all_phases, scope <- [nil, :whole_list] do
-        r = PhaseRequest.build(feature(), phase, agent_root: false, scope: scope)
-        refute Map.has_key?(r.metadata["claude"][:env], "AUTONOMOUS_AGENT_ROOT")
-        refute r.prompt =~ "Agent root is available"
+    test "implement (every scope), converge and both remediation builders carry every statement" do
+      for prompt <- fixed_note_prompts(), statement <- @statements do
+        assert prompt =~ statement, "missing: #{statement}"
       end
     end
 
-    test "true: env gains both markers; permissions and tools are unchanged" do
-      for phase <- @all_phases do
-        off = PhaseRequest.build(feature(), phase, agent_root: false)
-        on = PhaseRequest.build(feature(), phase, agent_root: true)
-        assert on.metadata["claude"][:env] == Map.merge(off.metadata["claude"][:env], @markers)
-        assert on.permission_mode == off.permission_mode
-        assert on.allowed_tools == off.allowed_tools
-        assert on.disallowed_tools == off.disallowed_tools
+    test "the note is unconditional and identical in every carrying prompt" do
+      note = Autonomous.Prompts.load("fixed_environment") |> String.trim_trailing()
+
+      for prompt <- fixed_note_prompts() do
+        assert prompt =~ note
       end
     end
 
-    test "true: the note lands on implement (any scope) and converge only" do
-      note = AgentRoot.prompt_note(true)
-
-      for scope <- [
-            nil,
-            :whole_list,
-            {:sweep,
-             [%Autonomous.TaskPlan.Task{id: "T001", text: "x", complete?: false, line: 1}]}
-          ] do
-        off = PhaseRequest.build(feature(), :implement, agent_root: false, scope: scope)
-        on = PhaseRequest.build(feature(), :implement, agent_root: true, scope: scope)
-        assert on.prompt == off.prompt <> note
-      end
-
-      off = PhaseRequest.build(feature(), :converge, agent_root: false)
-
-      assert PhaseRequest.build(feature(), :converge, agent_root: true).prompt ==
-               off.prompt <> note
-
+    test "other phases' prompts do not carry it" do
       for phase <- @all_phases -- [:implement, :converge] do
-        assert PhaseRequest.build(feature(), phase, agent_root: true).prompt ==
-                 PhaseRequest.build(feature(), phase, agent_root: false).prompt
+        refute PhaseRequest.build(feature(), phase).prompt =~
+                 "The environment of this session is fixed",
+               "#{phase}"
       end
+
+      refute PhaseRequest.build_init(cwd: "/wt/init").prompt =~
+               "The environment of this session is fixed"
     end
 
-    test "true: the note sits before the resume and background-retry blocks" do
+    test "the note sits before the resume and background-retry blocks" do
       r =
         PhaseRequest.build(feature(), :implement,
-          agent_root: true,
           resume_prompt: "operator hint",
           background_retry: ["sleep 1 &"]
         )
 
-      {note_at, _} = :binary.match(r.prompt, "Agent root is available")
+      {note_at, _} = :binary.match(r.prompt, "The environment of this session is fixed")
       {hint_at, _} = :binary.match(r.prompt, "operator hint")
       {retry_at, _} = :binary.match(r.prompt, "sleep 1 &")
       assert note_at < hint_at and hint_at < retry_at
     end
 
-    test "build_remediation carries the markers but no prompt note" do
-      off = PhaseRequest.build_remediation(feature(), "sonnet", agent_root: false)
-      on = PhaseRequest.build_remediation(feature(), "sonnet", agent_root: true)
-      assert on.metadata["claude"][:env] == Map.merge(off.metadata["claude"][:env], @markers)
-      assert on.prompt == off.prompt
+    test "on remediation the note precedes the attachments block" do
+      att = %Autonomous.Attachment{
+        original_name: "m.png",
+        stored_name: "m.png",
+        type: :png,
+        media_type: "image/png",
+        size: 10,
+        sha256: "x"
+      }
+
+      r =
+        PhaseRequest.build_remediation(%{feature() | spec_number: 1, attachments: [att]}, "opus",
+          prompt: "FIX-IT"
+        )
+
+      {n, _} = :binary.match(r.prompt, "The environment of this session is fixed")
+      {a, _} = :binary.match(r.prompt, "## Attachments")
+      assert n < a
+    end
+
+    test "no prompt or launch env carries any agent-root trace" do
+      requests =
+        for(phase <- @all_phases, do: PhaseRequest.build(feature(), phase)) ++
+          [
+            PhaseRequest.build_remediation(feature(), "sonnet"),
+            PhaseRequest.build_init(cwd: "/wt/init")
+          ]
+
+      for r <- requests do
+        refute r.prompt =~ "sudo apt-get install"
+        refute r.prompt =~ ~r/agent root/i
+        refute r.prompt =~ "AUTONOMOUS_AGENT_ROOT"
+        env = r.env
+        refute Map.has_key?(env, "AUTONOMOUS_AGENT_ROOT")
+        refute Map.has_key?(env, "AUTONOMOUS_CONTAINER")
+      end
     end
   end
 
@@ -704,13 +623,10 @@ defmodule Autonomous.PhaseRequestTest do
 
     test "text-only prompt is unchanged" do
       for phase <- @all_phases do
-        base = PhaseRequest.build(feature(), phase, agent_root: false, container_engine: false)
+        base = PhaseRequest.build(feature(), phase, container_engine: false)
 
         same =
-          PhaseRequest.build(%{feature() | attachments: []}, phase,
-            agent_root: false,
-            container_engine: false
-          )
+          PhaseRequest.build(%{feature() | attachments: []}, phase, container_engine: false)
 
         assert base.prompt == same.prompt
         refute base.prompt =~ "## Attachments"
@@ -721,7 +637,6 @@ defmodule Autonomous.PhaseRequestTest do
       for phase <- @all_phases do
         r =
           PhaseRequest.build(with_attachment(), phase,
-            agent_root: false,
             container_engine: false,
             resume_prompt: "RESUME-NOTE"
           )
@@ -735,10 +650,7 @@ defmodule Autonomous.PhaseRequestTest do
 
     test "remediation appends after the operator instruction" do
       r =
-        PhaseRequest.build_remediation(with_attachment(), "opus",
-          prompt: "FIX-IT",
-          agent_root: false
-        )
+        PhaseRequest.build_remediation(with_attachment(), "opus", prompt: "FIX-IT")
 
       {a, _} = :binary.match(r.prompt, "FIX-IT")
       {b, _} = :binary.match(r.prompt, "## Attachments")

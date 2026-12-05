@@ -17,13 +17,14 @@ defmodule Autonomous.Web.MissionControlLiveTest do
     Feature,
     Layout,
     RepoIdentity,
-    RunContext,
-    TargetPack
+    RunContext
   }
 
   @endpoint Autonomous.Web.Endpoint
 
   setup do
+    # Tests here feed views by hand; a reconcile tick would wipe that state.
+    Autonomous.ConsoleProjectionQuiet.quiet_reconcile()
     {:ok, conn: Phoenix.ConnTest.build_conn()}
   end
 
@@ -1141,15 +1142,20 @@ defmodule Autonomous.Web.MissionControlLiveTest do
   end
 
   # 035 US2: the console entry point shows the same cause it always did.
-  test "a refused continue flashes the pack-outdated cause verbatim", %{conn: conn} do
+  test "a refused continue flashes the preflight cause verbatim", %{conn: conn} do
     refute Process.whereis(Coordinator)
 
     repo = Path.join(System.tmp_dir!(), "mc_pack_#{System.unique_integer([:positive])}")
     root = repo <> "_wt"
     File.mkdir_p!(repo)
-    {:ok, _} = TargetPack.install(repo)
-    File.rm!(Path.join(repo, ".claude/settings.local.json"))
-    File.write!(Path.join(repo, ".specify/memory/constitution.md"), "# Real\n\n1. cents.\n")
+    File.mkdir_p!(Path.join(repo, ".claude/skills"))
+    File.mkdir_p!(Path.join(repo, ".specify/memory"))
+
+    File.write!(
+      Path.join(repo, ".specify/memory/constitution.md"),
+      "<!-- AUTONOMOUS_TEMPLATE -->\n# Template\n"
+    )
+
     git = fn args -> {_, 0} = System.cmd("git", ["-C", repo | args], stderr_to_stdout: true) end
     remote = repo <> "_remote.git"
     File.mkdir_p!(remote)
@@ -1159,10 +1165,9 @@ defmodule Autonomous.Web.MissionControlLiveTest do
     git.(["config", "user.email", "t@e.com"])
     git.(["config", "user.name", "T"])
 
-    # 039: a committed pack without the contract-6 marker lags.
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 5}))
+    # A template constitution is in place: preflight refuses it.
     git.(["add", "-A"])
-    git.(["commit", "-q", "-m", "pack lags"])
+    git.(["commit", "-q", "-m", "template constitution"])
 
     prev = for k <- [:repo, :worktree_root], do: {k, Application.get_env(:autonomous, k)}
     Application.put_env(:autonomous, :repo, repo)
@@ -1203,7 +1208,7 @@ defmodule Autonomous.Web.MissionControlLiveTest do
     {:ok, view, _html} = live(conn, "/")
     html = render_click(view, "continue_run", %{})
 
-    assert html =~ "Continue failed: {:preflight, [{:pack_outdated"
+    assert html =~ "Continue failed: {:preflight, [default_constitution:"
     assert {:ok, %{state: :parked, stopped_by: "060"}} = Store.parked_run(elem(run_key, 0))
     refute Process.whereis(Coordinator)
   end
@@ -1858,20 +1863,24 @@ defmodule Autonomous.Web.MissionControlLiveTest do
       {:ok, view, _html} = live(conn, "/")
       view |> element(~s([data-telemetry-toggle="hide"])) |> render_click()
 
+      # Through the real path: the app projection folds the event and broadcasts
+      # the feed entry. A hand-sent `{:console, :feed, _}` would be wiped by the
+      # projection's next reconcile tick (every 2 s), which rebuilds the view's
+      # feed from the projection — a race this test used to lose.
+      projection = Process.whereis(ConsoleProjection)
+
       send(
-        view.pid,
-        {:console, :feed,
-         %{
-           at: DateTime.utc_now(),
-           feature_id: "th3",
-           severity: :info,
-           text: "buffered while hidden"
-         }}
+        projection,
+        {:telemetry_event, [:speckit, :phase, :start], %{system_time: 0},
+         %{feature_id: "th3", phase: :specify}}
       )
 
-      refute render(view) =~ "buffered while hidden"
+      # The broadcast is in the view's mailbox once the projection answers.
+      ConsoleProjection.read(projection)
+
+      refute render(view) =~ "phase specify started"
       view |> element(~s([data-telemetry-toggle="show"])) |> render_click()
-      assert render(view) =~ "buffered while hidden"
+      assert render(view) =~ "phase specify started"
     end
 
     test "telemetry_restore hides without a push; other params change nothing", %{conn: conn} do

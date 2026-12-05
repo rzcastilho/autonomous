@@ -68,7 +68,7 @@ defmodule Autonomous.Store.Schema do
       },
       %{
         name: :speckit_run_settings,
-        attributes: [:run_key, :settings, :captured_at],
+        attributes: [:run_key, :settings, :captured_at, :sources],
         type: :set,
         storage: :disc_copies,
         index: []
@@ -101,7 +101,8 @@ defmodule Autonomous.Store.Schema do
           :pr_url,
           :advanced_with_findings,
           :spec_number,
-          :attachments
+          :attachments,
+          :issue
         ],
         type: :set,
         storage: :disc_copies,
@@ -127,7 +128,8 @@ defmodule Autonomous.Store.Schema do
           :substep,
           :session_id,
           :error,
-          :conversations
+          :conversations,
+          :harness
         ],
         type: :set,
         storage: :disc_copies,

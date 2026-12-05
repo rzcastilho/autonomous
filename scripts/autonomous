@@ -2,22 +2,44 @@
 # The documented entry point for operating the orchestrator (feature 031, FR-003).
 # Contract: specs/031-containerized-runtime/contracts/wrapper-cli.md
 #
-#   scripts/autonomous build [--release] [--web] [--desktop] [--android] [--apt "<pkg> ..."] [--agent-root] [--docker]
-#   scripts/autonomous shell   --target <repo> [--port <n>] [--with-login] [--docker]
-#   scripts/autonomous console --target <repo> [--port <n>] [--with-login] [--docker]
-#   scripts/autonomous release --target <repo> [--port <n>] [--with-login] [--docker]
+#   scripts/autonomous build [--release]
+#   scripts/autonomous shell   --target <repo> [--port <n>] [--with-login] [--no-ssh-agent]
+#   scripts/autonomous console --target <repo> [--port <n>] [--with-login] [--no-ssh-agent]
+#   scripts/autonomous release --target <repo> [--port <n>] [--with-login] [--no-ssh-agent]
+#   scripts/autonomous release --target <repo> --published <ref> [--port <n>] [--with-login] [--viewer] [--no-ssh-agent]
 #   scripts/autonomous remote  --target <repo>
+#   scripts/autonomous rpc     --target <repo> '<elixir expression>'
 #   scripts/autonomous port    --target <repo>
 #   scripts/autonomous stop    --target <repo> [--purge]
-#   scripts/autonomous volumes --target <repo> [--init]
+#   scripts/autonomous volumes --target <repo>
 #   scripts/autonomous reset-cache --target <repo> [--volume <name>]... [--engine]
 #   scripts/autonomous viewer  --target <repo>
+#   scripts/autonomous init    --target <repo> [--harness <name>] [--model <m>] [--with-login] [--no-ssh-agent]
 #   scripts/autonomous test  [mix test args]
 #
 # Requires Docker Engine + Compose v2 on Linux (other engines are unsupported).
 # Exit codes: 2 usage, 3 not Compose v2, 4 target not a git repo, 5 image not
 # built, 75 target already served, 76 console port busy, 77 the container-engine
-# sidecar could not start, 78 the engine was not ready in time (--docker, feature 046).
+# sidecar could not start, 78 the engine was not ready in time (docker = true, feature 046),
+# 79 --published with a command other than release, 80 host identity cannot
+# run this published selection (root host, or a pre-feature reference or labels off
+# 1000:1000), 81 published image not found, 82 registry denied access (--published,
+# features 049 and 050), 83 target has no .autonomous.toml (feature 052), 84 the target image
+# build failed or a registry token was found in a layer (feature 053, 060), 85 a declared
+# package registry's token variable is unset, empty or shorter than 8 characters
+# (feature 060), 86 init: .autonomous.toml already exists (checkout or <remote>/<base>), 87 init:
+# another init holds the target or its branch/worktree is left over (feature 062: also the branch
+# exists on the push remote with no open pull request), 88 init: the remote could not be fetched,
+# its base branch is missing, or the pull-request/branch lookup failed, 89 init: no proven file (a
+# session failed, a check failed, the commit failed, or the operator interrupted; worktree kept)
+# (feature 061), 90 init: the push or pull-request credential is missing; nothing was started,
+# 91 init: publishing failed after a proven, committed file (branch and worktree kept; an interrupt
+# after the commit too), 92 init: a pull request from autonomous-init is still open; nothing was
+# started (feature 062), 93 init: the chosen harness is not installed or has no usable
+# credentials (feature 066; nothing was started). Published images
+# run under any non-root host UID/GID. Feature 064: --web, --desktop, --android, --docker
+# and --apt are retired (exit 2 on build|shell|console|release, naming the .autonomous.toml
+# key that replaces each); capabilities and packages come from the target file only.
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,40 +56,47 @@ usage() {
   cat >&2 <<'EOF'
 usage: scripts/autonomous <command> [options]
 
-  build [--release] [--web] [--desktop] [--android] [--apt "<pkg> ..."] [--agent-root] [--docker]
-                                         build the dev image (autonomous-dev:local); --release also
-                                         builds autonomous-release:local; --web/--desktop/--android
-                                         add the opt-in testing capabilities (default: none)
+  build [--release]                      build the dev image (autonomous-dev:local); --release also
+                                         builds autonomous-release:local
   shell --target <repo> [--port <n>]     interactive iex with the console served
   console --target <repo> [--port <n>]   detached console (Phoenix server)
   release --target <repo> [--port <n>]   detached release instance (needs build --release)
-  remote  --target <repo>                remote console into a running release
+  release --target <repo> --published <ref>
+                                         pull and start a published release image instead of a local
+                                         build; <ref> is X.Y.Z | edge | latest | sha-<12 hex>
+  remote  --target <repo>                remote console into a running release (needs a terminal)
+  rpc  --target <repo> '<expression>'    evaluate one Elixir expression on a running release and
+                                         print what it writes; for scripts and pipes
   port  --target <repo>                  print the console address of a running instance
   viewer --target <repo>                 print the desktop viewer address of a running --viewer instance
   stop  --target <repo> [--purge]        stop the instance; --purge also removes build volumes and
                                          declared volumes
-  volumes --target <repo> [--init]       print the target's volume declaration path, entries and
-                                         validation result; --init writes a commented starter file
+  volumes --target <repo>                print the target's volume declaration path, entries and
+                                         validation result
   reset-cache --target <repo> [--volume <name>]... [--engine]
                                          remove declared volumes of a stopped instance (all when no
                                          --volume); --engine removes the engine storage volume
+  init --target <repo> [--harness <name>] [--model <m>]
+                                         an agent writes a first .autonomous.toml, proven to validate and
+                                         build, and opens it as a pull request (features 061, 062); the
+                                         agent harness and model default to the built-in ones (066)
   test  [mix test args]                  run the test suite inside the dev image
 
 options:
-  --agent-root                           build passwordless sudo into the image so agent sessions may
-                                         `sudo apt-get install` missing packages (build only)
-  --apt <list>                           system packages to install into the image at build time
-                                         (repeatable; space/comma separated; build only)
-  --docker                               container engine for sessions (feature 046): on build, install the
-                                         docker client and build the engine sidecar image; on shell/console/
-                                         release, start the rootless engine sidecar (needs an image built
-                                         with --docker; Compose >= 2.24.4)
+  --published <ref>                      release only (feature 049): run ghcr.io/rzcastilho/autonomous-release:<ref>
+                                         (registry prefix: AUTONOMOUS_REGISTRY); runs under your own non-root
+                                         UID/GID (root is refused); needs your own `docker login ghcr.io`
   --engine                               reset-cache only: remove the engine storage volume
   --with-login                           mount the host agent login (opt-in)
+  --no-ssh-agent                         do not forward the host SSH agent (feature 048): by default a usable
+                                         agent socket is mounted so pushes sign with your own key; without it
+                                         publishing falls back to GH_TOKEN over HTTPS; also skips the
+                                         read-only host gh login mount
   --viewer                               serve the virtual display through noVNC on loopback
-                                         (needs an image built with --desktop)
-  --android                              Android support at start: pass /dev/kvm through when present
-                                         (needs an image built with --android)
+                                         (needs image.capabilities.desktop = true)
+
+Capabilities (web, desktop, android, docker) and system packages are declared in the target's
+.autonomous.toml (image.capabilities.*, image.apt); the build and start flags for them are retired.
 EOF
   exit 2
 }
@@ -80,33 +109,49 @@ target=""
 port=""
 with_login=0
 purge=0
-init=0
 volume_names=""
 build_release=0
-with_web=0
-with_desktop=0
-with_android=0
 viewer=0
-apt_packages=""
-with_agent_root=0
 with_docker=0
+retired=""
+# Feature 055: what `[image.capabilities]` in .autonomous.toml declares, set by
+# `target_file_check` (web is a version or 0; the rest are 0|1).
+cap_web=0
+cap_desktop=0
+cap_android=0
+cap_docker=0
+tf_registries=""
+no_ssh_agent=0
+init_harness=""
+init_model=""
+init_harness_set=0
+init_model_set=0
+published_ref=""
 reset_engine=0
 test_args=""
+rpc_expr=""
 
-# Validate and accumulate one --apt value (feature 037). Runs at parse time so a
-# bad name is refused before any docker call.
-add_apt() {
-  set -f
-  for tok in $(printf '%s' "$1" | tr ',' ' '); do
-    printf '%s' "$tok" | grep -Eq '^[a-z0-9][a-z0-9+.-]+(:[a-z0-9-]+)?(=[A-Za-z0-9.+~:-]+)?$' \
-      || { set +f; die 2 "invalid package name '$tok'"; }
-    apt_packages="${apt_packages:+$apt_packages }$tok"
-  done
-  set +f
+# Feature 064: record a retired flag's replacement key (argv order, no duplicates).
+retire() { # retire <flag> <key>
+  case " $retired " in
+    *" $2 "*) ;;
+    *) retired="${retired:+$retired }$2"; retired_flags="${retired_flags:+$retired_flags, }$1" ;;
+  esac
+}
+retired_flags=""
+retired_die() {
+  keys="$(printf '%s' "$retired" | sed 's/ /, /g')"
+  die 2 "retired option(s) $retired_flags: declare $keys in .autonomous.toml instead; nothing was started"
+}
+# An unknown option met after a retired flag is reported as the retired refusal.
+unknown_opt() { # unknown_opt <option as written>
+  [ -z "$retired" ] || retired_die
+  err "unknown option '$1'"
+  usage
 }
 
 case "$cmd" in
-  build | shell | console | release | remote | port | viewer | stop | volumes | reset-cache | test) ;;
+  build | shell | console | release | remote | rpc | port | viewer | stop | volumes | reset-cache | init | test) ;;
   -h | --help | help) usage ;;
   *) err "unknown command '$cmd'"; usage ;;
 esac
@@ -116,6 +161,19 @@ if [ "$cmd" = "test" ]; then
   :
 else
   while [ "$#" -gt 0 ]; do
+    # Feature 063: --agent-root is retired on every command.
+    case "$1" in
+      --agent-root) die 2 "--agent-root is retired: declare system packages in .autonomous.toml (image.apt) or install steps (image.setup), then restart" ;;
+    esac
+    # Feature 061: init takes --target, --with-login and --no-ssh-agent only; feature 066 adds
+    # --harness and --model (contracts/init-harness-options.md).
+    if [ "$cmd" = init ]; then
+      case "$1" in
+        --target | --target=* | --with-login | --no-ssh-agent) ;;
+        --harness | --harness=* | --model | --model=*) ;;
+        -*) unknown_opt "$1" ;;
+      esac
+    fi
     case "$1" in
       --target) [ "$#" -ge 2 ] || usage; target="$2"; shift 2 ;;
       --target=*) target="${1#--target=}"; shift ;;
@@ -124,39 +182,100 @@ else
       --with-login) with_login=1; shift ;;
       --purge) purge=1; shift ;;
       --volume)
-        [ "$cmd" = reset-cache ] || { err "unknown option '$1'"; usage; }
+        [ "$cmd" = reset-cache ] || { unknown_opt "$1"; }
         [ "$#" -ge 2 ] || usage
         volume_names="${volume_names:+$volume_names }$2"; shift 2 ;;
       --volume=*)
-        [ "$cmd" = reset-cache ] || { err "unknown option '$1'"; usage; }
+        [ "$cmd" = reset-cache ] || { unknown_opt "$1"; }
         volume_names="${volume_names:+$volume_names }${1#--volume=}"; shift ;;
       --init)
-        [ "$cmd" = volumes ] || { err "unknown option '$1'"; usage; }
-        init=1; shift ;;
+        [ "$cmd" = volumes ] || { unknown_opt "$1"; }
+        die 2 "volumes --init is retired; declare [[volume]] entries in .autonomous.toml" ;;
       --release) build_release=1; shift ;;
-      --web) with_web=1; shift ;;
-      --desktop) with_desktop=1; shift ;;
-      --android) with_android=1; shift ;;
-      --viewer) viewer=1; shift ;;
-      --docker)
-        case "$cmd" in build | shell | console | release) ;; *) err "unknown option '$1'"; usage ;; esac
-        with_docker=1; shift ;;
-      --engine)
-        [ "$cmd" = reset-cache ] || { err "unknown option '$1'"; usage; }
-        reset_engine=1; shift ;;
-      --agent-root)
-        [ "$cmd" = build ] || { err "unknown option '$1'"; usage; }
-        with_agent_root=1; shift ;;
-      --apt)
-        [ "$cmd" = build ] || { err "unknown option '$1'"; usage; }
+      --web | --desktop | --android | --docker)
+        case "$cmd" in build | shell | console | release) ;; *) unknown_opt "$1" ;; esac
+        retire "$1" "image.capabilities.${1#--}"; shift ;;
+      --apt | --apt=*)
+        case "$cmd" in build | shell | console | release) ;; *) unknown_opt "$1" ;; esac
+        retire --apt image.apt
+        # `--apt <list>` consumes its value (never validated); a trailing `--apt`, or one
+        # followed by another option, is still refused by name.
+        if [ "$1" = --apt ] && [ "$#" -ge 2 ]; then
+          case "$2" in -*) shift ;; *) shift 2 ;; esac
+        else
+          shift
+        fi ;;
+      --published)
+        case "$cmd" in shell | console | release) ;; *) unknown_opt "$1" ;; esac
         [ "$#" -ge 2 ] || usage
-        add_apt "$2"; shift 2 ;;
-      --apt=*)
-        [ "$cmd" = build ] || { err "unknown option '$1'"; usage; }
-        add_apt "${1#--apt=}"; shift ;;
-      *) err "unknown option '$1'"; usage ;;
+        published_ref="$2"; shift 2 ;;
+      --published=*)
+        case "$cmd" in shell | console | release) ;; *) unknown_opt "--published" ;; esac
+        published_ref="${1#--published=}"; shift ;;
+      --harness | --harness=*)
+        [ "$cmd" = init ] || { unknown_opt "--harness"; }
+        [ "$init_harness_set" = 0 ] || die 2 "--harness was given more than once"
+        init_harness_set=1
+        if [ "$1" = --harness ]; then
+          [ "$#" -ge 2 ] || usage
+          init_harness="$2"; shift 2
+        else
+          init_harness="${1#--harness=}"; shift
+        fi
+        [ -n "$init_harness" ] || die 2 "--harness needs a harness name" ;;
+      --model | --model=*)
+        [ "$cmd" = init ] || { unknown_opt "--model"; }
+        [ "$init_model_set" = 0 ] || die 2 "--model was given more than once"
+        init_model_set=1
+        if [ "$1" = --model ]; then
+          [ "$#" -ge 2 ] || usage
+          init_model="$2"; shift 2
+        else
+          init_model="${1#--model=}"; shift
+        fi
+        [ -n "$init_model" ] || die 2 "--model needs a model name" ;;
+      --viewer) viewer=1; shift ;;
+      --no-ssh-agent)
+        case "$cmd" in shell | console | release | init) ;; *) unknown_opt "$1" ;; esac
+        no_ssh_agent=1; shift ;;
+      --engine)
+        [ "$cmd" = reset-cache ] || { unknown_opt "$1"; }
+        reset_engine=1; shift ;;
+      -*) unknown_opt "$1" ;;
+      *)
+        # `rpc` takes exactly one positional argument: the expression.
+        [ "$cmd" = rpc ] && [ -z "$rpc_expr" ] || { err "unexpected argument '$1'"; usage; }
+        rpc_expr="$1"; shift ;;
     esac
   done
+fi
+
+[ -z "$retired" ] || retired_die
+if [ "$cmd" = build ] && [ -n "${PLAYWRIGHT_VERSION:-}" ]; then
+  die 2 "PLAYWRIGHT_VERSION is retired: declare image.capabilities.web = { playwright = \"X.Y.Z\" } in .autonomous.toml instead; nothing was built"
+fi
+
+if [ "$cmd" = rpc ] && [ -z "$rpc_expr" ]; then
+  die 2 "usage: scripts/autonomous rpc --target <repo> '<elixir expression>'"
+fi
+
+# `remote` is an interactive IEx shell on the release node. When its input ends
+# (a pipe, a heredoc, a non-tty ssh), IEx answers end-of-file with System.halt/1,
+# and under --remsh that runs on the release node: the release stops with exit 0
+# and any run in flight stops with it. Refuse before any docker call.
+if [ "$cmd" = remote ] && [ ! -t 0 ]; then
+  die 2 "remote needs an interactive terminal: when its input ends, the remote shell halts the release node; for scripts use scripts/autonomous rpc --target <repo> '<elixir expression>'"
+fi
+
+# ---- published selection (feature 049): checks that need no docker call ------------
+# Order (contracts/wrapper-published.md): command (79), ref grammar (2). Feature 064: the
+# build-only option rule is gone with the options (retired flags die earlier, exit 2).
+REGISTRY="${AUTONOMOUS_REGISTRY:-ghcr.io/rzcastilho}"
+if [ -n "$published_ref" ]; then
+  [ "$cmd" = release ] \
+    || die 79 "--published works only with release: shell and console compile this checkout with its own pinned toolchain and need a local build (scripts/autonomous build)"
+  printf '%s' "$published_ref" | grep -Eq '^([0-9]+\.[0-9]+\.[0-9]+|edge|latest|sha-[0-9a-f]{12})$' \
+    || die 2 "invalid --published reference '$published_ref' (expected X.Y.Z, edge, latest or sha-<12 hex>)"
 fi
 
 # ---- engine ----------------------------------------------------------------------
@@ -173,11 +292,6 @@ compose_at_least() { # compose_at_least <major.minor.patch>
   cal_have="$(printf '%s' "$compose_version" | sed 's/^v//; s/[^0-9.].*//')"
   [ "$(printf '%s\n%s\n' "$1" "$cal_have" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" = "$1" ]
 }
-if [ "$with_docker" = 1 ]; then
-  compose_at_least 2.24.4 \
-    || die 3 "--docker needs Docker Compose >= 2.24.4 (found: $compose_version)"
-fi
-
 # ---- environment shared by every compose call ------------------------------------
 state_root="$HOME/.autonomous"
 # Bind-mount sources must exist: Docker would otherwise create them root-owned.
@@ -200,24 +314,162 @@ if [ "$with_login" = 1 ]; then
   compose_files="$compose_files -f compose.claude-login.yaml"
 fi
 
+# Feature 048: forward the host SSH agent (socket only, never key material). Resolved on
+# every start, never cached, so a restarted agent with a new socket path is picked up. Not
+# finding one is a note, not an error: the entrypoint report and the orchestrator preflight
+# say what publishing will be missing.
+if [ "$cmd" = shell ] || [ "$cmd" = console ] || [ "$cmd" = release ] || [ "$cmd" = init ]; then
+  if [ "$no_ssh_agent" = 1 ]; then
+    AUTONOMOUS_SSH_AGENT=0
+    export AUTONOMOUS_SSH_AGENT
+  else
+    agent_sock=""
+    case "$(docker info --format '{{.OperatingSystem}}' 2>/dev/null || true)" in
+      *"Docker Desktop"*) agent_sock="/run/host-services/ssh-auth.sock" ;;
+      *) if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then agent_sock="$SSH_AUTH_SOCK"; fi ;;
+    esac
+    if [ -n "$agent_sock" ]; then
+      AUTONOMOUS_SSH_AGENT_SOCK="$agent_sock"
+      export AUTONOMOUS_SSH_AGENT_SOCK
+      compose_files="$compose_files -f compose.ssh-agent.yaml"
+    else
+      err "note: no SSH agent found on the host (SSH_AUTH_SOCK unset or not a socket); pushes will need GH_TOKEN"
+    fi
+
+    # Host gh login, read-only. A login kept only in the OS keyring has no hosts.yml token
+    # to read; the entrypoint report names that case.
+    gh_dir="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}"
+    if [ -f "$gh_dir/hosts.yml" ]; then
+      AUTONOMOUS_GH_CONFIG_DIR="$gh_dir"
+      export AUTONOMOUS_GH_CONFIG_DIR
+      compose_files="$compose_files -f compose.gh-login.yaml"
+    else
+      err "note: no host gh login found ($gh_dir/hosts.yml missing); PR creation will need GH_TOKEN"
+    fi
+  fi
+fi
+
 # With the engine sidecar the viewer port lives on the sidecar (compose.engine-viewer.yaml,
 # added with the engine overlay) because the agent services share its network namespace.
-if [ "$viewer" = 1 ] && [ "$with_docker" != 1 ]; then
+# Feature 055: for shell|console|release the viewer overlay moves into capabilities_apply,
+# because the decision needs the target file's `desktop` and `docker` capabilities.
+if [ "$viewer" = 1 ] && [ "$cmd" != shell ] && [ "$cmd" != console ] && [ "$cmd" != release ]; then
   compose_files="$compose_files -f compose.desktop-viewer.yaml"
 fi
-if [ "$with_android" = 1 ] && [ "$cmd" != build ]; then
-  if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-    AUTONOMOUS_KVM_GID="$(stat -c '%g' /dev/kvm)"
+
+# Passes /dev/kvm through (overlay + group id) or warns; used when the file declares
+# `android = true` (features 055, 064).
+kvm_overlay() {
+  # AUTONOMOUS_KVM_DEVICE is a test seam (a character device such as /dev/null stands in).
+  kvm_dev="${AUTONOMOUS_KVM_DEVICE:-/dev/kvm}"
+  if [ -c "$kvm_dev" ] && [ -r "$kvm_dev" ] && [ -w "$kvm_dev" ]; then
+    AUTONOMOUS_KVM_GID="$(stat -c '%g' "$kvm_dev")"
     export AUTONOMOUS_KVM_GID
     compose_files="$compose_files -f compose.android.yaml"
   else
     err "warning: /dev/kvm is not usable here; Android sessions need the host adb fallback (see docs/container.md)"
   fi
-fi
+}
 
 require_image() {
   docker image inspect "$1" >/dev/null 2>&1 \
     || die 5 "image $1 not found; run scripts/autonomous build"
+}
+
+# ---- published images (feature 049, contracts/wrapper-published.md) ---------------
+PUBLISHED_FILE="$state_root/published-release"
+published_release_image=""
+published_engine_image=""
+
+# Steps 4-6 of the contract, before any container, network or volume exists: host
+# identity (80, `published_identity_check`, called first and ahead of the target file
+# check, feature 052), pull with stderr classification (81/82/1), label check (80). The
+# wrapper never reads, writes, mounts or passes **image** registry credentials: `docker pull`
+# uses the operator's own `docker login` (FR-026). Package-registry tokens
+# (`AUTONOMOUS_REGISTRY_TOKEN_*`, feature 060) are read at step 5 (`target_file_check`) and
+# passed by name only (`registries_apply`).
+published_identity_check() {
+  pp_uid="$(id -u)"; pp_gid="$(id -g)"
+  # Feature 050: any non-root identity runs a published image; root never does.
+  if [ "$pp_uid" = 0 ] || [ "$pp_gid" = 0 ]; then
+    die 80 "published images do not run as root; this host is $pp_uid:$pp_gid. Start as a non-root user"
+  fi
+}
+
+published_preflight() {
+  pp_uid="$(id -u)"; pp_gid="$(id -g)"
+  published_release_image="$REGISTRY/autonomous-release:$published_ref"
+  pp_images="$published_release_image"
+  if [ "$with_docker" = 1 ]; then
+    published_engine_image="$REGISTRY/autonomous-engine:$published_ref"
+    pp_images="$pp_images $published_engine_image"
+  fi
+  for pp_img in $pp_images; do
+    pp_rc=0
+    pp_out="$(docker pull "$pp_img" 2>&1)" || pp_rc=$?
+    [ "$pp_rc" = 0 ] && continue
+    if printf '%s' "$pp_out" | grep -Eqi 'manifest unknown|not found'; then
+      die 81 "published image $pp_img not found"
+    fi
+    if printf '%s' "$pp_out" | grep -Eqi 'denied|unauthorized|forbidden'; then
+      die 82 "registry denied access to $pp_img; log in with: docker login ghcr.io"
+    fi
+    printf '%s\n' "$pp_out" >&2
+    die 1 "could not pull $pp_img"
+  done
+  for pp_img in $pp_images; do
+    # "<uid> <gid> <identity>": a missing label prints as an empty field.
+    pp_labels="$(docker image inspect --format \
+      '{{index .Config.Labels "dev.autonomous.uid"}} {{index .Config.Labels "dev.autonomous.gid"}} {{index .Config.Labels "dev.autonomous.identity"}}' \
+      "$pp_img" 2>/dev/null || true)"
+    # shellcheck disable=SC2086
+    set -- $pp_labels
+    pp_l_uid="${1:-}"; pp_l_gid="${2:-}"; pp_l_identity="${3:-}"
+    [ "$pp_l_identity" = any ] && continue
+    if [ "$pp_uid:$pp_gid" = "1000:1000" ]; then
+      # Pre-050 reference on a 1000:1000 host: spec 049 rule.
+      [ "$pp_l_uid $pp_l_gid" = "1000 1000" ] \
+        || die 80 "published image $pp_img is not built for 1000:1000 (labels: ${pp_labels:-none}). Build locally: scripts/autonomous build --release"
+    else
+      die 80 "published image $pp_img predates any-identity support and runs only as 1000:1000; this host is $pp_uid:$pp_gid. Select a newer reference or build locally: scripts/autonomous build --release"
+    fi
+  done
+  AUTONOMOUS_RELEASE_IMAGE="$published_release_image"
+  export AUTONOMOUS_RELEASE_IMAGE
+  if [ "$with_docker" = 1 ]; then
+    AUTONOMOUS_ENGINE_IMAGE="$published_engine_image"
+    export AUTONOMOUS_ENGINE_IMAGE
+    ENGINE_IMAGE="$published_engine_image"
+  fi
+  compose_files="$compose_files -f compose.published.yaml"
+}
+
+# Identity image for stop, port, viewer, remote, rpc: the first present of the local dev
+# image (service dev), the local release image (service release), the reference a
+# `release --published` start recorded (service release + published overlay); none
+# is today's exit 5. `release_only` (remote, rpc) skips the dev image: they exec into
+# the release service. Sets $id_service; adds the overlay only for the recorded image.
+id_service="dev"
+identity_image() { # identity_image [release_only]
+  if [ "${1:-}" != release_only ] && docker image inspect "$DEV_IMAGE" >/dev/null 2>&1; then
+    id_service="dev"; return 0
+  fi
+  if docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1; then
+    id_service="release"; return 0
+  fi
+  ii_ref=""
+  [ ! -f "$PUBLISHED_FILE" ] || ii_ref="$(head -n1 "$PUBLISHED_FILE" 2>/dev/null | tr -d '[:space:]')"
+  if [ -n "$ii_ref" ] && docker image inspect "$ii_ref" >/dev/null 2>&1; then
+    id_service="release"
+    AUTONOMOUS_RELEASE_IMAGE="$ii_ref"
+    export AUTONOMOUS_RELEASE_IMAGE
+    compose_files="$compose_files -f compose.published.yaml"
+    return 0
+  fi
+  if [ "${1:-}" = release_only ]; then
+    die 5 "image $RELEASE_IMAGE not found; run scripts/autonomous build"
+  fi
+  die 5 "image $DEV_IMAGE not found; run scripts/autonomous build"
 }
 
 resolve_target() {
@@ -228,6 +480,83 @@ resolve_target() {
     || die 4 "target $target is not a git repository"
   AUTONOMOUS_REPO="$target"
   export AUTONOMOUS_REPO
+}
+
+# Feature 052 (contracts/wrapper-cli.md step 5): the target checkout must carry a valid
+# .autonomous.toml before any image, container, network or volume exists. Absent -> 83
+# (needs no Python); everything else, including a directory or a dangling symlink, is a
+# violation reported by target_file.py (2). Only shell, console and release call this.
+target_file_check() {
+  tf_file="$target/.autonomous.toml"
+  if [ ! -e "$tf_file" ] && [ ! -L "$tf_file" ]; then
+    die 83 "$target has no .autonomous.toml; create it with: scripts/autonomous init --target $target"
+  fi
+  command -v python3 >/dev/null 2>&1 \
+    || die 2 ".autonomous.toml needs python3 >= 3.11 (tomllib)"
+  # stdout carries only the capabilities line (feature 055); violations go to stderr.
+  tf_caps="$(python3 "$root/scripts/target_file.py" check --repo "$target" --print-capabilities)" \
+    || exit $?
+  for tf_field in $tf_caps; do
+    case "$tf_field" in
+      web=*) cap_web="${tf_field#web=}" ;;
+      desktop=*) cap_desktop="${tf_field#desktop=}" ;;
+      android=*) cap_android="${tf_field#android=}" ;;
+      docker=*) cap_docker="${tf_field#docker=}" ;;
+    esac
+  done
+  # Feature 059: the validated `[run]` table as JSON v1; nothing when absent or empty, so the
+  # variable stays unset and the start is byte-identical to 058.
+  tf_run="$(python3 "$root/scripts/target_file.py" run-defaults --repo "$target")" || exit $?
+  if [ -n "$tf_run" ]; then
+    AUTONOMOUS_RUN_DEFAULTS="$tf_run"
+    export AUTONOMOUS_RUN_DEFAULTS
+  fi
+  # Feature 060: refuse (85) a declared package registry whose host token variable is unset,
+  # empty or shorter than 8 characters. Last call of the step: nothing exists yet. Stdout is
+  # the variable names (file order), never a value; empty without `[[registry]]`.
+  tf_registries="$(python3 "$root/scripts/target_file.py" registries --repo "$target")" || exit $?
+}
+
+# Feature 060 (contracts/wrapper-cli.md step 8a): pass the declared tokens to the agent
+# services by name. The overlay holds names only (Compose reads each value from this
+# process's environment) and never lists the engine sidecar. No registry: no call, no
+# overlay, no line, so every docker/compose argv stays byte-identical to 059.
+registries_apply() {
+  [ -n "$tf_registries" ] || return 0
+  ra_overlay="$state_root/registries/$segment/applied.compose.json"
+  python3 "$root/scripts/target_file.py" registries --repo "$target" \
+    --write-overlay "$ra_overlay" >/dev/null || exit $?
+  compose_files="$compose_files -f $ra_overlay"
+  ra_names=""
+  for ra_var in $tf_registries; do
+    ra_n="${ra_var#AUTONOMOUS_REGISTRY_TOKEN_}"
+    ra_names="${ra_names:+$ra_names, }$(printf '%s' "$ra_n" | tr 'A-Z_' 'a-z-')"
+  done
+  say "registries  $ra_names"
+}
+
+# Feature 055 (contracts/wrapper-cli.md step 5a): turn the declared capabilities into start
+# options, right after the target file validates and before any pull, build, container,
+# network or volume. With no capability on and no flag it prints nothing and adds no
+# compose file, so the argv sequence stays byte-identical to 054.
+capabilities_apply() {
+  # First rule: the viewer needs the display stack in the image.
+  if [ "$viewer" = 1 ] && [ "$cap_desktop" != 1 ]; then
+    err "--viewer needs image.capabilities.desktop = true in .autonomous.toml"
+    die 2 "nothing was started; fix .autonomous.toml and retry"
+  fi
+  # Feature 064: the sidecar is decided by the file alone (with_docker = cap_docker).
+  if [ "$cap_docker" = 1 ]; then
+    compose_at_least 2.24.4 \
+      || die 3 "image.capabilities.docker needs Docker Compose >= 2.24.4 (found: $compose_version)"
+    with_docker=1
+  fi
+  if [ "$cap_android" = 1 ]; then
+    kvm_overlay
+  fi
+  if [ "$viewer" = 1 ] && [ "$with_docker" != 1 ]; then
+    compose_files="$compose_files -f compose.desktop-viewer.yaml"
+  fi
 }
 
 port_busy() {
@@ -260,54 +589,52 @@ lookup_identity() { # lookup_identity [dev|release]
 
 env_value() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
 
-# Feature 041: the host-only volume declaration for one instance (research.md R1).
-# Sets $volumes_file to ${XDG_CONFIG_HOME:-$HOME/.config}/autonomous/targets/<segment>/volumes.toml.
-# Refuses (2) when the resolved parent is inside the state root, the target repo,
-# or the orchestrator source tree: a session must never be able to read or edit it.
-volumes_declaration_path() { # volumes_declaration_path <segment>
-  vd_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autonomous/targets/$1"
-  vd_real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$vd_dir")" \
-    || die 1 "could not resolve $vd_dir"
-  vd_state="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME/.autonomous")"
-  for vd_guard in "$vd_state" "${AUTONOMOUS_REPO:-}" "$root"; do
-    [ -n "$vd_guard" ] || continue
-    case "$vd_real/" in
-      "$vd_guard"/*)
-        die 2 "$vd_real/volumes.toml is inside $vd_guard; set XDG_CONFIG_HOME outside the state root, the target repo and the orchestrator source" ;;
-    esac
-  done
-  volumes_file="$vd_real/volumes.toml"
-}
-
-# Feature 041: instance context handed to volumes.py (container-side paths; the
-# repo path is the same inside and outside). $1 = image whose environment feeds
-# the PATH composition and the override notices.
-volumes_context() { # volumes_context <image> <worktree_root> <segment>
-  vc_env="$(docker image inspect -f '{{json .Config.Env}}' "$1" 2>/dev/null || true)"
+# Feature 041/058: instance context handed to `target_file.py volumes` (the repo path is
+# the same inside and outside the container; the cross-table checks already ran in the
+# target file check). $1 = image whose environment feeds the PATH composition and the
+# override notices; empty = no docker call (the context then carries no image environment).
+volumes_context() { # volumes_context <image|""> <segment>
+  vc_env=""
+  [ -z "$1" ] || vc_env="$(docker image inspect -f '{{json .Config.Env}}' "$1" 2>/dev/null || true)"
   python3 -c '
 import json, sys
 a = sys.argv
 print(json.dumps({
-    "repo": a[1], "worktree_root": a[2], "segment": a[3],
-    "uid": int(a[4]), "gid": int(a[5]),
-    "image_env": json.loads(a[6]) if a[6].strip() else [],
+    "segment": a[1],
+    "uid": int(a[2]), "gid": int(a[3]),
+    "image_env": json.loads(a[4]) if a[4].strip() else [],
 }))
-' "$AUTONOMOUS_REPO" "$2" "$3" "$AUTONOMOUS_UID" "$AUTONOMOUS_GID" "$vc_env"
+' "$2" "$AUTONOMOUS_UID" "$AUTONOMOUS_GID" "$vc_env"
 }
 
-# Step 2* of the start sequence (wrapper-cli.md): validate the declaration before
-# anything exists. Sets $volumes_records (empty when there is nothing to apply).
-# Absent file: no volumes.py call, no output (FR-004).
+# Step 6a (feature 058, wrapper-cli.md): the retired host declaration refuses the start. Shell
+# only, no docker call; a symlink counts even when dangling.
+host_volumes_refusal() {
+  hv="${XDG_CONFIG_HOME:-$HOME/.config}/autonomous/targets/$segment/volumes.toml"
+  if [ -e "$hv" ] || [ -L "$hv" ]; then
+    err "$hv: host volume declarations are retired"
+    err "  move its [[volume]] entries into $target/.autonomous.toml and delete $hv"
+    die 2 "nothing was started; fix .autonomous.toml and retry"
+  fi
+}
+
+# Step 2* of the start sequence (wrapper-cli.md): plan the `[[volume]]` entries of the target
+# file before anything exists. Sets $volumes_records (empty when there is nothing to apply:
+# no entries, no output).
 volumes_records=""
 volumes_ctx=""
 volumes_prepare() { # volumes_prepare <image>
-  volumes_declaration_path "$segment"
-  [ -f "$volumes_file" ] || return 0
-  volumes_ctx="$(volumes_context "$1" "$(env_value "$identity" AUTONOMOUS_WORKTREE_ROOT)" "$segment")"
+  # First pass without the image environment: it validates and tells whether there is
+  # anything to apply, so a start without entries makes no docker call (no-volume argv
+  # stays byte-identical).
   vp_rc=0
-  volumes_records="$(python3 "$root/scripts/volumes.py" plan --declaration "$volumes_file" \
-    --context "$volumes_ctx" --records)" || vp_rc=$?
+  volumes_records="$(python3 "$root/scripts/target_file.py" volumes plan --repo "$target" \
+    --context "$(volumes_context "" "$segment")" --records)" || vp_rc=$?
   [ "$vp_rc" = 0 ] || exit "$vp_rc"
+  [ -n "$volumes_records" ] || return 0
+  volumes_ctx="$(volumes_context "$1" "$segment")"
+  volumes_records="$(python3 "$root/scripts/target_file.py" volumes plan --repo "$target" \
+    --context "$volumes_ctx" --records)" || exit $?
 }
 
 # Step 4*: create the labelled volumes, make their roots writable by the
@@ -347,12 +674,12 @@ VOLUMES_EOF
        [ "$(stat -c %u:%g "$d")" = "$uid:$gid" ] || chown "$uid:$gid" "$d"
      done' sh "$AUTONOMOUS_UID" "$AUTONOMOUS_GID" $va_dirs >/dev/null \
     || die 1 "could not prepare the declared volumes"
-  volumes_overlay="$(dirname "$volumes_file")/applied.compose.json"
-  python3 "$root/scripts/volumes.py" plan --declaration "$volumes_file" \
+  volumes_overlay="$state_root/volumes/$segment/applied.compose.json"
+  python3 "$root/scripts/target_file.py" volumes plan --repo "$target" \
     --context "$volumes_ctx" --write-overlay "$volumes_overlay" >/dev/null \
     || die 1 "could not write $volumes_overlay"
   compose_files="$compose_files -f $volumes_overlay"
-  say "volumes  $volumes_file"
+  say "volumes  $target/.autonomous.toml"
   printf '%s' "$va_lines" | while IFS= read -r line; do [ -z "$line" ] || say "$line"; done
   printf '%s' "$va_notices" | while IFS= read -r line; do [ -z "$line" ] || say "$line"; done
 }
@@ -379,6 +706,7 @@ print_summary() {
   say "target   $target"
   say "instance $node_name"
   say "console  http://127.0.0.1:$port/"
+  [ -z "$published_ref" ] || say "image    $published_release_image"
 }
 
 console_responds() {
@@ -428,17 +756,64 @@ wait_for_console() { # wait_for_console <project> <service>
   done
 }
 
+# ---- target image (feature 053, contracts/wrapper-cli.md) -------------------------
+# Build (or reuse) the image for this target from its .autonomous.toml, on top of $1, the
+# base image this start resolved. Needs the instance segment (it names the tag), so it runs
+# after the identity lookup and before anything but the ephemeral `--rm` identity container
+# exists. Exports AUTONOMOUS_TARGET_IMAGE and adds compose.target-image.yaml, which comes
+# after compose.published.yaml; no overlay added later sets `image:`. Exit 84: build failed.
+target_image_ensure() { # target_image_ensure <base ref>
+  declared_file="$state_root/target-images/$segment/declared.json"
+  ti_tag="$(python3 "$root/scripts/target_image.py" ensure \
+    --repo "$target" --segment "$segment" --base "$1" --state-root "$state_root" \
+    --declared-out "$declared_file")" || exit $?
+  [ -n "$ti_tag" ] || die 1 "could not build the target image for $target"
+  # Feature 054: the declared environment, for the Configuration page (captured at VM boot).
+  [ -f "$declared_file" ] || die 1 "could not read the declared environment for $target"
+  AUTONOMOUS_DECLARED_ENV="$(cat "$declared_file")"
+  export AUTONOMOUS_DECLARED_ENV
+  AUTONOMOUS_TARGET_IMAGE="$ti_tag"
+  export AUTONOMOUS_TARGET_IMAGE
+  compose_files="$compose_files -f compose.target-image.yaml"
+  run_image="$ti_tag"
+}
+
+# `up -d` would recreate a running instance of this project with the new port and silently
+# replace it; refuse instead (the entrypoint lock covers the other-project case, FR-018a).
+# Needs $project, $segment and $target.
+live_check() {
+  live="$(docker ps --filter "label=com.docker.compose.project=$project" --format '{{.Names}}' | head -n1)"
+  if [ -n "$live" ]; then
+    owner="$(python3 - "$state_root/instances/$segment/instance.json" <<'PY' 2>/dev/null || true
+import json, sys
+o = json.load(open(sys.argv[1]))
+print("%s/%s since %s" % (o.get("compose_project", "?"), o.get("service", "?"), o.get("started_at", "?")))
+PY
+)"
+    die 75 "target $target is already served by ${owner:-$live}"
+  fi
+}
+
 # ---- container engine sidecar (feature 046, contracts/wrapper-cli.md) -------------
 ENGINE_IMAGE="autonomous-engine:local"
 
 # Preconditions, checked before any container or volume exists: the engine image is
 # built (5) and the agent image carries the docker client + compose + buildx (5).
 engine_preconditions() { # engine_preconditions <agent image>
-  docker image inspect "$ENGINE_IMAGE" >/dev/null 2>&1 \
-    || die 5 "image $ENGINE_IMAGE not found; run scripts/autonomous build --docker"
+  if ! docker image inspect "$ENGINE_IMAGE" >/dev/null 2>&1; then
+    if [ -z "$published_ref" ]; then
+      # Features 055, 064: the file asked for the sidecar, so a missing local engine image is
+      # built here (exit 84 on failure) instead of refused.
+      python3 "$root/scripts/target_image.py" engine --root "$root" --segment "$segment" \
+        --state-root "$state_root" --uid "$AUTONOMOUS_UID" --gid "$AUTONOMOUS_GID" \
+        || exit $?
+    else
+      die 5 "image $ENGINE_IMAGE not found; declare image.capabilities.docker = true in .autonomous.toml (the start builds it)"
+    fi
+  fi
   docker run --rm --entrypoint sh "$1" -c \
     'command -v docker && docker compose version && docker buildx version' >/dev/null 2>&1 \
-    || die 5 "image $1 has no docker client; run scripts/autonomous build --docker"
+    || die 5 "image $1 has no docker client; declare image.capabilities.docker = true in .autonomous.toml"
 }
 
 # Adds the sidecar overlay (and its viewer variant) once everything that needs the
@@ -448,6 +823,7 @@ engine_overlay() {
   AUTONOMOUS_INSTANCE_SEGMENT="$segment"
   export AUTONOMOUS_INSTANCE_SEGMENT
   compose_files="$compose_files -f compose.engine.yaml"
+  [ -z "$published_ref" ] || compose_files="$compose_files -f compose.published-engine.yaml"
   if [ "$viewer" = 1 ]; then
     compose_files="$compose_files -f compose.engine-viewer.yaml"
   fi
@@ -492,21 +868,6 @@ case "$cmd" in
     export AUTONOMOUS_REPO
     services="dev"
     [ "$build_release" = 1 ] && services="dev release"
-    if [ "$with_docker" = 1 ]; then
-      # The client is a build arg (no-op unless 1); the sidecar image is its own service.
-      WITH_DOCKER=1
-      export WITH_DOCKER
-      AUTONOMOUS_INSTANCE_SEGMENT="bootstrap"
-      export AUTONOMOUS_INSTANCE_SEGMENT
-      compose_files="$compose_files -f compose.engine.yaml"
-      services="$services engine"
-    fi
-    # Capabilities are build args; each is a no-op in the Dockerfile unless 1.
-    WITH_WEB="$with_web"; WITH_DESKTOP="$with_desktop"; WITH_ANDROID="$with_android"
-    export WITH_WEB WITH_DESKTOP WITH_ANDROID
-    EXTRA_APT_PACKAGES="$apt_packages"
-    WITH_AGENT_ROOT="$with_agent_root"
-    export EXTRA_APT_PACKAGES WITH_AGENT_ROOT
     # shellcheck disable=SC2086
     exec docker compose -p autonomous-bootstrap $compose_files build $services
     ;;
@@ -524,8 +885,8 @@ case "$cmd" in
 
   stop)
     resolve_target
-    require_image "$DEV_IMAGE"
-    identity="$(lookup_identity)" || die 1 "could not derive the instance identity for $target"
+    identity_image
+    identity="$(lookup_identity "$id_service")" || die 1 "could not derive the instance identity for $target"
     segment="$(env_value "$identity" AUTONOMOUS_INSTANCE_SEGMENT)"
     down_flags=""
     [ "$purge" = 1 ] && down_flags="-v"
@@ -558,6 +919,14 @@ case "$cmd" in
         --filter "label=dev.autonomous.segment=$segment" 2>/dev/null); do
         docker volume rm "$pv" >/dev/null || die 1 "could not remove volume $pv"
         say "$pv removed"
+      done
+      # Feature 053: every target image of this segment (the base images stay). Plain `stop`
+      # removes none.
+      for ti in $(docker image ls --format '{{.Repository}}:{{.Tag}}' \
+        --filter "label=dev.autonomous.kind=target-image" \
+        --filter "label=dev.autonomous.segment=$segment" 2>/dev/null); do
+        docker image rm "$ti" >/dev/null || die 1 "could not remove image $ti"
+        say "$ti removed"
       done
     fi
     ;;
@@ -598,16 +967,11 @@ case "$cmd" in
       [ -n "$volume_names" ] || exit "$engine_rc"
     fi
 
-    volumes_declaration_path "$segment"
-    if [ ! -f "$volumes_file" ]; then
-      say "no declared volumes"
-      exit "$engine_rc"
-    fi
     select_args=""
     for vn in $volume_names; do select_args="$select_args --volume $vn"; done
     sel_rc=0
     # shellcheck disable=SC2086
-    selected="$(python3 "$root/scripts/volumes.py" select --declaration "$volumes_file" $select_args)" || sel_rc=$?
+    selected="$(python3 "$root/scripts/target_file.py" volumes select --repo "$target" $select_args)" || sel_rc=$?
     [ "$sel_rc" = 0 ] || exit "$sel_rc"
     if [ -z "$selected" ]; then
       say "no declared volumes"
@@ -642,23 +1006,20 @@ case "$cmd" in
     identity="$(lookup_identity)" || die 1 "could not derive the instance identity for $target"
     segment="$(env_value "$identity" AUTONOMOUS_INSTANCE_SEGMENT)"
     [ -n "$segment" ] || die 1 "could not derive the instance identity for $target"
-    volumes_declaration_path "$segment"
-
-    if [ "$init" = 1 ]; then
-      exec python3 "$root/scripts/volumes.py" init --declaration "$volumes_file"
-    fi
 
     present="$(docker volume ls -q \
       --filter "label=dev.autonomous.kind=user-volume" \
       --filter "label=dev.autonomous.segment=$segment" 2>/dev/null \
       | python3 -c 'import json, sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')"
-    ctx="$(volumes_context "$DEV_IMAGE" "$(env_value "$identity" AUTONOMOUS_WORKTREE_ROOT)" "$segment")"
-    exec python3 "$root/scripts/volumes.py" show --declaration "$volumes_file" \
+    ctx="$(volumes_context "$DEV_IMAGE" "$segment")"
+    exec python3 "$root/scripts/target_file.py" volumes show --repo "$target" \
       --context "$ctx" --present "${present:-[]}"
     ;;
 
   shell)
     resolve_target
+    target_file_check
+    capabilities_apply
     require_image "$DEV_IMAGE"
 
     identity="$(lookup_identity)" || die 1 "could not derive the instance identity for $target"
@@ -666,11 +1027,15 @@ case "$cmd" in
     node_name="$(env_value "$identity" AUTONOMOUS_NODE_NAME)"
     [ -n "$segment" ] || die 1 "could not derive the instance identity for $target"
 
-    [ "$with_docker" != 1 ] || engine_preconditions "$DEV_IMAGE"
-    volumes_prepare "$DEV_IMAGE"
+    host_volumes_refusal
+    target_image_ensure "$DEV_IMAGE"
+    registries_apply
+
+    [ "$with_docker" != 1 ] || engine_preconditions "$run_image"
+    volumes_prepare "$run_image"
     choose_port
     print_summary
-    volumes_apply "$DEV_IMAGE"
+    volumes_apply "$run_image"
 
     tty_flag=""
     [ -t 0 ] || tty_flag="-T"
@@ -690,12 +1055,301 @@ case "$cmd" in
     exec docker compose -p "autonomous-$segment" $compose_files \
       run --rm --service-ports $tty_flag dev shell
     ;;
+  init)
+    # Feature 061 (contracts/wrapper-init-cli.md). Steps: 4 file in the checkout (86), 5 tools,
+    # 6 base image and identity, 7 host lock (87), 8 state dir, 9a git snapshot, 10 session
+    # container, 11 checks, 14 commit. Feature 062: 15a pull request body, 16 publish container,
+    # 17 worktree removal, 18 report.
+    resolve_target
+    if [ -e "$target/.autonomous.toml" ] || [ -L "$target/.autonomous.toml" ]; then
+      die 86 "$target already has .autonomous.toml (in the checkout); init writes only a first file. Edit it and start with: scripts/autonomous console --target $target"
+    fi
+    command -v python3 >/dev/null 2>&1 \
+      || die 2 "init needs python3 >= 3.11 (not found)"
+    python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
+      || die 2 "init needs python3 >= 3.11"
+    command -v flock >/dev/null 2>&1 \
+      || die 2 "init needs flock (util-linux) on the host (not found)"
+
+    # Feature 066 (contracts/init-harness-options.md): --harness / --model are validated against
+    # the description files before any docker call. Without either flag nothing changes.
+    if [ -n "$init_harness" ] || [ -n "$init_model" ]; then
+      init_check_args=""
+      [ -z "$init_harness" ] || init_check_args="--harness $init_harness"
+      [ -z "$init_model" ] || init_check_args="$init_check_args --model $init_model"
+      # shellcheck disable=SC2086
+      python3 -I "$root/scripts/target_file.py" harness-check $init_check_args \
+        || exit 2
+    fi
+    # The values travel in the init-session input env; each line is omitted when its flag was.
+    init_env_args=""
+    [ -z "$init_harness" ] || init_env_args="-e AUTONOMOUS_INIT_HARNESS=$init_harness"
+    [ -z "$init_model" ] || init_env_args="$init_env_args -e AUTONOMOUS_INIT_MODEL=$init_model"
+
+    identity_image
+    if [ "$id_service" = dev ]; then
+      init_base="$DEV_IMAGE"
+    else
+      init_base="${AUTONOMOUS_RELEASE_IMAGE:-$RELEASE_IMAGE}"
+    fi
+    identity="$(lookup_identity "$id_service")" || die 1 "could not derive the instance identity for $target"
+    segment="$(env_value "$identity" AUTONOMOUS_INSTANCE_SEGMENT)"
+    [ -n "$segment" ] || die 1 "could not derive the instance identity for $target"
+
+    init_worktree="$state_root/worktrees/$segment/init"
+    init_dir="$state_root/init/$segment"
+    mkdir -p "$init_dir"
+    exec 8>"$init_dir/init.lock"
+    flock -n 8 \
+      || die 87 "another init is running for $target (branch autonomous-init, worktree $init_worktree); wait for it to finish, then run init again"
+
+    init_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    state_dir="$init_dir/$init_stamp"
+    (umask 077; mkdir "$state_dir") || die 1 "could not create $state_dir"
+    init_tmp="$(mktemp -d)"
+    init_py="$root/scripts/target_init.py"
+    init_child=""
+    init_done=0
+    # Every host-side git invocation of steps 11-14 runs with repository-configured execution
+    # disabled (FR-009a, research R16); `env` puts it in each child's environment.
+    init_host_env="env GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null"
+
+    # Ends the command with 89: print the failure block, record result.json, exit.
+    init_fail() { # init_fail <reason> [check]
+      init_done=1
+      trap - INT TERM
+      if [ -n "${2:-}" ]; then
+        python3 "$init_py" report --state "$state_dir" --outcome failed --reason "$1" --check "$2" || true
+      else
+        python3 "$init_py" report --state "$state_dir" --outcome failed --reason "$1" || true
+      fi
+      rm -rf "$init_tmp"
+      exit 89
+    }
+    # Ends the command with 91 once the file is committed (feature 062): record the publish
+    # failure, print the hand-publish block, exit. The tag is passed when check 3 produced one.
+    init_committed=0
+    init_tag=""
+    init_publish_fail() { # init_publish_fail [reason]
+      init_done=1
+      trap - INT TERM
+      set -- "${1:-}"
+      if [ -n "$1" ]; then
+        python3 "$init_py" report --state "$state_dir" --outcome publish_failed --reason "$1" --tag "$init_tag" || true
+      else
+        python3 "$init_py" report --state "$state_dir" --outcome publish_failed --tag "$init_tag" || true
+      fi
+      rm -rf "$init_tmp"
+      exit 91
+    }
+    # SIGINT/SIGTERM: stop the running child (a --rm container stops with it), run no later step.
+    # After the commit the file is proven and kept: that is a publish failure (91), not 89.
+    init_interrupted() {
+      if [ -n "$init_child" ]; then kill "$init_child" 2>/dev/null || true; fi
+      if [ "$init_committed" = 1 ]; then init_publish_fail interrupted; fi
+      init_fail interrupted
+    }
+    trap init_interrupted INT TERM
+    trap 'rm -rf "$init_tmp"' EXIT
+
+    # Runs a command in the background and waits for it, so a signal reaches the trap while
+    # it runs. Sets init_rc.
+    init_wait() { # init_wait <pid>
+      init_child="$1"
+      init_rc=0
+      wait "$init_child" || init_rc=$?
+      init_child=""
+    }
+    init_exec() { # init_exec <stdout file> <stderr file> <command> [args]
+      ie_out="$1"; ie_err="$2"; shift 2
+      "$@" >"$ie_out" 2>"$ie_err" &
+      init_wait "$!"
+    }
+
+    say "init     $target"
+
+    # Step 9: the same overlays a start gets are in $compose_files (SSH agent, gh login), so the
+    # session's fetch can authenticate. Step 9a: git control files before the session.
+    python3 "$init_py" snapshot --repo "$target" --state "$state_dir" --attempt 1 \
+      || die 1 "could not snapshot the git directory of $target"
+
+    # Step 10: one attempt's session container. 86/87/88 are the container's refusals.
+    init_session() { # init_session <attempt>
+      AUTONOMOUS_HOST_PORT=""
+      export AUTONOMOUS_HOST_PORT
+      # shellcheck disable=SC2086
+      docker compose -p "autonomous-$segment" $compose_files run --rm --no-deps -T \
+        -e "AUTONOMOUS_INIT_STATE=$state_dir" -e "AUTONOMOUS_INIT_ATTEMPT=$1" $init_env_args \
+        "$id_service" init-session &
+      init_wait "$!"
+      case "$init_rc" in
+        0) return 0 ;;
+        # Pre-session refusals (feature 062, contracts/init-preflight.md "Wrapper side"): nothing
+        # was started, so this run's state directory goes too; init.lock and the segment's init
+        # directory stay.
+        86 | 87 | 88 | 90 | 92 | 93) rm -rf "$state_dir"; exit "$init_rc" ;;
+        130 | 143) init_fail interrupted ;;
+      esac
+      # Any other non-zero: the session failed (or never ran); no checks, no retry.
+      if [ -f "$state_dir/attempt-$1.session.json" ]; then
+        python3 "$init_py" session --state "$state_dir" --attempt "$1"
+      fi
+      init_fail session_failed
+    }
+
+    # Step 11: checks 1-3 in order, stopping at the first failure. A failing check's own text is
+    # shown and saved to attempt-<n>.check<k>.txt; nothing is committed unless all three pass.
+    # The failing check's number is left in init_failed_check; the caller decides whether this
+    # attempt earns the one retry (step 12) or ends the command (step 13).
+    init_failed_check=""
+    init_check_failed() { # init_check_failed <attempt> <check> <text file>
+      cat "$3" >&2
+      cp "$3" "$state_dir/attempt-$1.check$2.txt"
+      chmod 600 "$state_dir/attempt-$1.check$2.txt"
+      init_failed_check="$2"
+    }
+
+    init_check3() { # the body of check 3 (runs in the background, stderr to the capture)
+      $init_host_env python3 "$root/scripts/target_file.py" registries --repo "$init_wt" >"$init_tmp/regs" || return $?
+      for ic_var in $(cat "$init_tmp/regs"); do
+        printf 'autonomous: check 3  hands $%s to build steps written by the agent (not yet reviewed)\n' "$ic_var" >&2
+      done
+      $init_host_env python3 "$root/scripts/target_image.py" ensure \
+        --repo "$init_wt" --segment "$segment" --base "$init_base" --state-root "$state_root" \
+        >"$init_tmp/tag" || return $?
+      if [ "$init_cap_docker" = 1 ]; then
+        python3 "$root/scripts/target_image.py" engine --root "$root" --segment "$segment" \
+          --state-root "$state_root" --uid "$AUTONOMOUS_UID" --gid "$AUTONOMOUS_GID" || return $?
+      fi
+    }
+
+    init_checks() { # init_checks <attempt>
+      init_wt="$(python3 "$init_py" field --state "$state_dir" --name worktree)"
+      ic_n="$1"
+
+      init_exec "$init_tmp/c1.out" "$init_tmp/c1.err" \
+        $init_host_env python3 "$init_py" scope --state "$state_dir"
+      [ "$init_rc" = 0 ] || { init_check_failed "$ic_n" 1 "$init_tmp/c1.out"; return 1; }
+      say "check 1  only .autonomous.toml changed  ok"
+
+      init_exec "$init_tmp/c2.out" "$init_tmp/c2.err" \
+        $init_host_env python3 "$root/scripts/target_file.py" check --repo "$init_wt" --print-capabilities
+      [ "$init_rc" = 0 ] || { init_check_failed "$ic_n" 2 "$init_tmp/c2.err"; return 1; }
+      init_cap_docker=0
+      for ic_f in $(cat "$init_tmp/c2.out"); do
+        case "$ic_f" in docker=*) init_cap_docker="${ic_f#docker=}" ;; esac
+      done
+      say "check 2  file validates  ok"
+
+      # Check 3 shows its stderr (build progress) as it happens and keeps a copy.
+      ic_fifo="$init_tmp/c3.fifo"
+      mkfifo "$ic_fifo"
+      tee "$init_tmp/c3.err" <"$ic_fifo" >&2 &
+      ic_tee=$!
+      init_check3 2>"$ic_fifo" &
+      init_wait "$!"
+      wait "$ic_tee" || true
+      if [ "$init_rc" != 0 ]; then
+        # Already shown live; save the copy without printing it twice.
+        cp "$init_tmp/c3.err" "$state_dir/attempt-$ic_n.check3.txt"
+        chmod 600 "$state_dir/attempt-$ic_n.check3.txt"
+        init_failed_check=3
+        return 1
+      fi
+      say "check 3  target image builds  ok ($(cat "$init_tmp/tag"))"
+    }
+
+    init_session 1
+    python3 "$init_py" header --state "$state_dir"
+    python3 "$init_py" session --state "$state_dir" --attempt 1
+    if ! init_checks 1; then
+      # Step 12: the first failing check's text is the retry's input; one more session in the
+      # same worktree. Never a third run (FR-012, FR-013).
+      python3 "$init_py" feedback --state "$state_dir" --attempt 1 --check "$init_failed_check" \
+        || die 1 "could not write the retry feedback in $state_dir"
+      python3 "$init_py" snapshot --repo "$target" --state "$state_dir" --attempt 2 \
+        || die 1 "could not snapshot the git directory of $target"
+      init_session 2
+      python3 "$init_py" session --state "$state_dir" --attempt 2
+      # Step 13: checks again from the first; a second failure ends the command.
+      init_checks 2 || init_fail check_failed "$init_failed_check"
+    fi
+
+    # Step 14: commit exactly .autonomous.toml; step 15: report.
+    init_exec "$init_tmp/commit.out" "$init_tmp/commit.err" \
+      $init_host_env python3 "$init_py" commit --state "$state_dir"
+    if [ "$init_rc" != 0 ]; then
+      cat "$init_tmp/commit.err" >&2
+      init_fail commit_failed
+    fi
+    init_committed=1
+    init_tag="$(cat "$init_tmp/tag")"
+
+    # Step 15a (feature 062): the pull request body, from the committed file and the agent's
+    # closing message. A failure publishes nothing; the commit is kept and the hand-publish
+    # lines use --fill because no pr-body.md exists.
+    init_exec "$init_tmp/body.out" "$init_tmp/body.err" \
+      python3 "$init_py" body --state "$state_dir" --tag "$init_tag"
+    if [ "$init_rc" != 0 ]; then
+      cat "$init_tmp/body.err" >&2
+      init_publish_fail body
+    fi
+
+    # Step 16: the publish container (the third init-session run: no session, no model cost).
+    # Same overlays as steps 10 and 12, so the SSH agent and gh login reach it.
+    AUTONOMOUS_HOST_PORT=""
+    export AUTONOMOUS_HOST_PORT
+    # shellcheck disable=SC2086
+    docker compose -p "autonomous-$segment" $compose_files run --rm --no-deps -T \
+      -e "AUTONOMOUS_INIT_STATE=$state_dir" -e "AUTONOMOUS_INIT_ATTEMPT=publish" \
+      "$id_service" init-session &
+    init_wait "$!"
+    case "$init_rc" in
+      0) ;;
+      91) init_publish_fail ;;
+      130 | 143) init_publish_fail interrupted ;;
+      *) init_publish_fail publish_container ;;
+    esac
+
+    # Step 17: the pull request exists; the worktree has done its job. The local branch stays:
+    # it is the pull request's head. A removal failure is reported, never fatal.
+    init_url="$(python3 "$init_py" field --state "$state_dir" --file publish --name url)" \
+      || init_publish_fail publish_container
+    init_kept=""
+    init_exec "$init_tmp/wt.out" "$init_tmp/wt.err" \
+      $init_host_env git -C "$target" worktree remove "$init_wt"
+    if [ "$init_rc" != 0 ]; then
+      init_kept="$(cat "$init_tmp/wt.out" "$init_tmp/wt.err" | tr '\n' ' ' | sed 's/ *$//')"
+      [ -n "$init_kept" ] || init_kept="git worktree remove failed (exit $init_rc)"
+    fi
+
+    # Step 18: report.
+    init_done=1
+    trap - INT TERM
+    if [ -n "$init_kept" ]; then
+      python3 "$init_py" report --state "$state_dir" --outcome published --url "$init_url" \
+        --tag "$init_tag" --worktree-kept "$init_kept"
+    else
+      python3 "$init_py" report --state "$state_dir" --outcome published --url "$init_url" \
+        --tag "$init_tag"
+    fi
+    ;;
+
   console | release)
     service="$cmd"
     image="$DEV_IMAGE"
     [ "$service" = release ] && image="$RELEASE_IMAGE"
     resolve_target
-    require_image "$image"
+    [ -z "$published_ref" ] || published_identity_check
+    target_file_check
+    capabilities_apply
+    if [ -n "$published_ref" ]; then
+      # Feature 049: nothing below runs before the pull and the identity checks pass.
+      published_preflight
+      image="$published_release_image"
+    else
+      require_image "$image"
+    fi
 
     lookup_service="dev"
     [ "$service" = release ] && lookup_service="release"
@@ -705,25 +1359,21 @@ case "$cmd" in
     [ -n "$segment" ] || die 1 "could not derive the instance identity for $target"
 
     project="autonomous-$segment"
-    [ "$with_docker" != 1 ] || engine_preconditions "$image"
-    volumes_prepare "$image"
-    # `up -d` would recreate a running instance of this project with the new port
-    # and silently replace it; refuse instead (the entrypoint lock covers the
-    # other-project case, FR-018a).
-    live="$(docker ps --filter "label=com.docker.compose.project=$project" --format '{{.Names}}' | head -n1)"
-    if [ -n "$live" ]; then
-      owner="$(python3 - "$state_root/instances/$segment/instance.json" <<'PY' 2>/dev/null || true
-import json, sys
-o = json.load(open(sys.argv[1]))
-print("%s/%s since %s" % (o.get("compose_project", "?"), o.get("service", "?"), o.get("started_at", "?")))
-PY
-)"
-      die 75 "target $target is already served by ${owner:-$live}"
-    fi
+    host_volumes_refusal
+    # Before the build: a target that is already served needs no long build to be refused.
+    live_check
+    target_image_ensure "$image"
+    registries_apply
+    # A second start of this target can pass the check above, wait on the build lock, and
+    # meanwhile the first start brings its instance up; `up -d` would recreate it (FR-025).
+    live_check
+
+    [ "$with_docker" != 1 ] || engine_preconditions "$run_image"
+    volumes_prepare "$run_image"
 
     choose_port
     print_summary
-    volumes_apply "$image"
+    volumes_apply "$run_image"
 
     if [ "$with_docker" = 1 ]; then
       engine_overlay
@@ -744,12 +1394,17 @@ PY
       die 1 "could not start the $service for $target"
     fi
     wait_for_console "$project" "$service"
+    if [ -n "$published_ref" ]; then
+      # Atomic: stop/port/viewer/remote/rpc read this to find the identity image.
+      printf '%s\n' "$published_release_image" >"$PUBLISHED_FILE.tmp.$$" \
+        && mv -f "$PUBLISHED_FILE.tmp.$$" "$PUBLISHED_FILE"
+    fi
     say "console ready at http://127.0.0.1:$port/"
     ;;
 
-  remote)
+  remote | rpc)
     resolve_target
-    require_image "$RELEASE_IMAGE"
+    identity_image release_only
 
     identity="$(lookup_identity release)" || die 1 "could not derive the instance identity for $target"
     segment="$(env_value "$identity" AUTONOMOUS_INSTANCE_SEGMENT)"
@@ -761,20 +1416,24 @@ PY
     [ -n "$running" ] || die 1 "no running release for $target; start it with scripts/autonomous release --target $target"
 
     # `exec` sees the container's configured environment, not what the entrypoint
-    # exported, so hand the derived node name and cookie path to `remote`.
+    # exported, so hand the derived node name and cookie path to the release script.
     env_flags=""
     for line in $identity; do env_flags="$env_flags -e $line"; done
-    tty_flag=""
-    [ -t 0 ] || tty_flag="-T"
+    if [ "$cmd" = rpc ]; then
+      # `bin/autonomous rpc` evaluates on the node with no shell attached, so the
+      # end of input cannot halt it.
+      # shellcheck disable=SC2086
+      exec docker compose -p "$project" $compose_files exec -T $env_flags release /app/bin/autonomous rpc "$rpc_expr"
+    fi
     # shellcheck disable=SC2086
-    exec docker compose -p "$project" $compose_files exec $tty_flag $env_flags release /app/bin/autonomous remote
+    exec docker compose -p "$project" $compose_files exec $env_flags release /app/bin/autonomous remote
     ;;
 
   port)
     resolve_target
-    require_image "$DEV_IMAGE"
+    identity_image
 
-    identity="$(lookup_identity)" || die 1 "could not derive the instance identity for $target"
+    identity="$(lookup_identity "$id_service")" || die 1 "could not derive the instance identity for $target"
     segment="$(env_value "$identity" AUTONOMOUS_INSTANCE_SEGMENT)"
     [ -n "$segment" ] || die 1 "could not derive the instance identity for $target"
 
@@ -793,9 +1452,9 @@ PY
 
   viewer)
     resolve_target
-    require_image "$DEV_IMAGE"
+    identity_image
 
-    identity="$(lookup_identity)" || die 1 "could not derive the instance identity for $target"
+    identity="$(lookup_identity "$id_service")" || die 1 "could not derive the instance identity for $target"
     segment="$(env_value "$identity" AUTONOMOUS_INSTANCE_SEGMENT)"
     [ -n "$segment" ] || die 1 "could not derive the instance identity for $target"
 

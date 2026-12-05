@@ -1,0 +1,1 @@
+{"run":{"analyze":{"auto_remediation_threshold":"critical"},"limits":{"phase_timeout_min":30},"models":{"implement":"sonnet","specify":"opus"},"plan_stack":["Python 3"]},"version":1}

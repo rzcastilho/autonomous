@@ -5,6 +5,7 @@ defmodule Autonomous.ResumeRunTest do
 
   alias Autonomous.{
     Coordinator,
+    FakeAcp,
     Feature,
     Layout,
     Ledger,
@@ -73,7 +74,7 @@ defmodule Autonomous.ResumeRunTest do
 
   # ---- store fixtures (018) --------------------------------------------------
 
-  defp open_run(repo, layout, features, context) do
+  defp open_run(repo, layout, features, context, sources \\ nil) do
     repo_id = RepoIdentity.partition(repo)
 
     {:ok, run_id} =
@@ -91,6 +92,7 @@ defmodule Autonomous.ResumeRunTest do
             }
           ),
         settings: RunContext.to_map(context),
+        sources: sources,
         scope: :ad_hoc,
         layout: layout
       })
@@ -358,6 +360,80 @@ defmodule Autonomous.ResumeRunTest do
     assert detail.settings["pr_remote"] == "upstream"
   end
 
+  # ---- setting sources on resume (059, T029) ---------------------------------
+
+  describe "setting sources recorded on resume" do
+    setup do
+      prev = Application.get_env(:autonomous, :run_defaults)
+
+      on_exit(fn ->
+        if prev,
+          do: Application.put_env(:autonomous, :run_defaults, prev),
+          else: Application.delete_env(:autonomous, :run_defaults)
+      end)
+
+      :ok
+    end
+
+    defp resume_and_finish(opts \\ []) do
+      me = self()
+      assert {:ok, pid} = Autonomous.resume_run([runner: capturing_runner(me), owner: me] ++ opts)
+      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+      assert_receive {:started, id, notify}, 1_000
+      notify.(id, :done, nil)
+      assert_receive {:run_complete, _report}, 1_000
+    end
+
+    test "record-taken keys become recorded, fell-through keys file or default, settings untouched" do
+      layout = done_layout("999-src")
+      on_exit(fn -> File.rm_rf(layout.worktree_root) end)
+      repo = Application.get_env(:autonomous, :repo)
+
+      {:ok, snapshot} =
+        Autonomous.RunDefaults.decode(
+          Jason.encode!(%{"version" => 1, "run" => %{"clarify" => %{"max_rounds" => 2}}})
+        )
+
+      Application.put_env(:autonomous, :run_defaults, snapshot)
+
+      context = %RunContext{plan_stack: ["a"], auto_remediation_threshold: "high"}
+      run_key = open_run(repo, layout, [feat("001")], context, %{"plan_stack" => "file"})
+      {:ok, before} = Store.run(run_key)
+
+      resume_and_finish()
+
+      {:ok, detail} = Store.run(run_key)
+      assert detail.settings == before.settings
+      assert detail.sources["plan_stack"] == "recorded"
+      assert detail.sources["auto_remediation_threshold"] == "recorded"
+      # recorded nil, declared by the file snapshot
+      assert detail.sources["clarify_max_rounds"] == "file"
+      # recorded nil, no file value
+      assert detail.sources["auto_remediation_model"] == "default"
+      refute Map.has_key?(detail.sources, "pr_base")
+    end
+
+    test "an explicit option leaves the stored entry as is" do
+      layout = done_layout("999-opt")
+      on_exit(fn -> File.rm_rf(layout.worktree_root) end)
+      repo = Application.get_env(:autonomous, :repo)
+
+      context = %RunContext{plan_stack: ["a"], clarify_max_rounds: 3}
+
+      run_key =
+        open_run(repo, layout, [feat("001")], context, %{
+          "plan_stack" => "file",
+          "clarify_max_rounds" => "run_option"
+        })
+
+      resume_and_finish(clarify_max_rounds: 1)
+
+      {:ok, detail} = Store.run(run_key)
+      assert detail.sources["clarify_max_rounds"] == "run_option"
+      assert detail.sources["plan_stack"] == "recorded"
+    end
+  end
+
   # ---- detect-only (T026) ----------------------------------------------------
 
   test "resumable_run/0 reports the reconciled summary and starts no Coordinator process" do
@@ -440,116 +516,39 @@ defmodule Autonomous.ResumeRunTest do
   # Reports a critical finding for `/speckit-analyze` (so an illegitimate
   # rewind to `:analyze` is loudly distinguishable from the correct resume at
   # `:implement` — `:escalated` vs `:done`), and otherwise drives the chunked
-  # `:implement` loop like `chunk_runner_test.exs`'s FakeSDK: checks off the
-  # scoped task-phase's own task and writes a real source file so the
-  # artifact gate sees genuine implementation changes. Dispatching an
-  # already-complete task-phase is a hard bug, reported as a terminal
-  # (non-transient) session error rather than silently succeeding.
-  defmodule CheckpointFirstFakeSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(prompt, options) do
-      cond do
-        String.contains?(prompt, "/speckit-analyze") ->
-          critical_finding()
-
-        true ->
-          case Regex.run(~r/Implement ONLY the tasks in "Phase (\d+):/, prompt) do
-            [_, n] ->
-              if n in illegal_phases() do
-                error_messages("illegal redispatch of already-complete task-phase #{n}")
-              else
-                check_off_and_succeed(Map.get(options, :cwd), n)
-              end
-
-            nil ->
-              success_messages()
-          end
-      end
-    end
-
-    defp illegal_phases,
-      do: Application.get_env(:autonomous, :checkpoint_first_illegal_phases, [])
-
-    defp check_off_and_succeed(cwd, n) when is_binary(cwd) do
-      case cwd |> Path.join("specs/**/tasks.md") |> Path.wildcard() |> List.first() do
-        nil -> :ok
-        path -> check_off(path, cwd, n)
+  # `:implement` loop like `chunk_runner_test.exs`: checks off the scoped
+  # task-phase's own task and writes a real source file so the artifact gate
+  # sees genuine implementation changes. Dispatching an already-complete
+  # task-phase is a hard bug, reported as a failed turn rather than silently
+  # succeeding.
+  defp checkpoint_first_scenario(illegal_phases) do
+    illegal =
+      for n <- illegal_phases do
+        %{
+          match: ~s(Implement ONLY the tasks in "Phase #{n}:),
+          steps: [],
+          prompt_error: "illegal redispatch of already-complete task-phase #{n}"
+        }
       end
 
-      success_messages()
-    end
+    analyze =
+      ~s({"summary":"should never run","findings":[{"severity":"critical","title":"bad"}]})
 
-    defp check_off_and_succeed(_cwd, _n), do: success_messages()
-
-    defp check_off(path, cwd, n) do
-      content =
-        path
-        |> File.read!()
-        |> String.split("\n")
-        |> Enum.map(&check_line(&1, n))
-        |> Enum.join("\n")
-
-      File.write!(path, content)
-
-      impl_path = Path.join(cwd, "lib/fake_phase_#{n}.ex")
-      File.mkdir_p!(Path.dirname(impl_path))
-      File.write!(impl_path, "defmodule FakePhase#{n} do\nend\n")
-    end
-
-    defp check_line(line, n) do
-      if String.contains?(line, "T00#{n} "), do: String.replace(line, "[ ]", "[X]"), else: line
-    end
-
-    defp critical_finding do
-      text = ~s({"summary":"should never run","findings":[{"severity":"critical","title":"bad"}]})
-
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => text}},
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.05},
-          raw: %{}
-        }
-      ]
-    end
-
-    defp success_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "s",
-            result: "done",
-            num_turns: 3,
-            is_error: false,
-            total_cost_usd: 0.1,
-            usage: %{input_tokens: 0, output_tokens: 0}
-          },
-          raw: %{}
-        }
-      ]
-    end
-
-    defp error_messages(reason) do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :error,
-          data: %{session_id: "s", error: reason, is_error: true, total_cost_usd: 0.05},
-          raw: %{}
-        }
-      ]
-    end
+    %{
+      rules:
+        illegal ++
+          [
+            %{
+              match: "/speckit-analyze",
+              steps: [%{text: analyze}, %{usage: %{cost: 0.05}}]
+            },
+            %{
+              match: "Implement ONLY the tasks in",
+              steps: [%{check_off: "scoped"}, %{text: "done"}, %{usage: %{cost: 0.1}}]
+            }
+          ],
+      sessions: [%{steps: [%{text: "done"}, %{usage: %{cost: 0.1}}]}]
+    }
   end
 
   defp checkpoint_first_git!(repo, args),
@@ -566,7 +565,6 @@ defmodule Autonomous.ResumeRunTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
 
     spec_dir = Path.join(repo, "specs/#{Feature.spec_id(feature)}-#{feature.slug}")
     File.mkdir_p!(spec_dir)
@@ -591,16 +589,8 @@ defmodule Autonomous.ResumeRunTest do
 
   describe "025 US1: whole-run resume dispatches at the checkpoint, not the trail" do
     setup do
-      prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-      Application.put_env(:jido_claude, :sdk_module, CheckpointFirstFakeSDK)
-
-      on_exit(fn ->
-        if prev_sdk,
-          do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-          else: Application.delete_env(:jido_claude, :sdk_module)
-
-        Application.delete_env(:autonomous, :checkpoint_first_illegal_phases)
-      end)
+      FakeAcp.configure(checkpoint_first_scenario([]))
+      on_exit(&FakeAcp.reset/0)
 
       :ok
     end
@@ -610,7 +600,7 @@ defmodule Autonomous.ResumeRunTest do
     # newest boundary commit is `:tasks` — two phases behind. Before 025,
     # `resume_run/1`'s dispatch derived the resume phase from the trail alone
     # (`phase_after(:tasks) == :analyze`), rewinding a feature interrupted
-    # mid-implement and re-running `:analyze`. `CheckpointFirstFakeSDK` reports
+    # mid-implement and re-running `:analyze`. the fake agent reports
     # a critical finding for any `:analyze` dispatch, so a regression surfaces
     # as `report.escalated == [id]` instead of `report.done == [id]`.
     test "a feature interrupted mid-implement resumes at :implement, not :analyze (the defect)" do
@@ -633,7 +623,7 @@ defmodule Autonomous.ResumeRunTest do
       ]
 
       repo = checkpoint_first_chunked_repo(feature, phases, ["1", "2"])
-      Application.put_env(:autonomous, :checkpoint_first_illegal_phases, ["1", "2"])
+      FakeAcp.configure(checkpoint_first_scenario(["1", "2"]))
       put_repo(repo)
 
       {:ok, segment} = RepoIdentity.resolve(repo)

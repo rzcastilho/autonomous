@@ -1,105 +1,69 @@
 defmodule Autonomous.FeatureRunnerClarifyWaitTest do
-  # async: false — swaps the global :jido_claude sdk_module + test app env,
+  # async: false — swaps the global fake ACP provider + test app env,
   # same discipline as feature_runner_test.exs. Every test opens its own
   # store-backed run under a unique repo id so runs never collide.
   use ExUnit.Case, async: false
 
-  alias Autonomous.{Feature, FeatureRunner, Ledger, RunContext, Worktree, Workers}
+  alias Autonomous.{FakeAcp, Feature, FeatureRunner, Ledger, RunContext, Worktree, Workers}
   alias Autonomous.Store.{Mnesia, Query, Records, Writer}
 
-  # A FakeSDK whose clarify response is round-aware: it keeps escalating
-  # `## NEEDS HUMAN` until a test-controlled call count is reached (or never,
-  # for the rounds-exhausted scenario), then clears. Every other phase
-  # completes plainly, writing the artifacts the plan/tasks/implement gates
-  # require via the shared `FakeArtifacts` helper.
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
+  # A fake ACP scenario whose clarify response is round-aware: it keeps escalating
+  # `## NEEDS HUMAN` until the n-th clarify launch (`clears_at`), or never (`:never`, the
+  # rounds-exhausted scenario), then clears. Every other phase completes plainly, leaving the
+  # artifacts the plan/tasks/implement gates require (`phase_artifacts`).
+  @needs_human "Reviewed the spec.\n\n## NEEDS HUMAN\nWhich timezone does billing use?"
+  @clean [%{phase_artifacts: true}, %{text: "Phase completed."}, %{usage: %{cost: 0.01}}]
+  @escalating [%{text: @needs_human}, %{usage: %{cost: 0.01}}]
 
-    def query(prompt, options) do
-      Autonomous.FakeArtifacts.write(prompt, options)
-      text = response_text(prompt)
+  defp use_clarify(clears_at) do
+    # Launch order: specify, then one clarify session per round; the last session repeats.
+    # `clears_at: n` escalates the first n-1 clarify launches; the rest is clean.
+    sessions =
+      case clears_at do
+        :never ->
+          [%{steps: @clean}]
 
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => text}},
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.01},
-          raw: %{}
-        }
-      ]
-    end
-
-    defp response_text(prompt) do
-      cond do
-        String.contains?(prompt, "clarify reviewer") ->
-          clarify_text()
-
-        String.contains?(prompt, "pull-request description") ->
-          pr_json()
-
-        String.contains?(prompt, "/speckit-analyze") ->
-          ~s({"summary":"clean","findings":[]})
-
-        String.contains?(prompt, "ready for human PR review") ->
-          "Tests green.\n\n## CONVERGE: READY"
-
-        true ->
-          "Phase completed."
+        n ->
+          [%{steps: @clean}] ++ List.duplicate(%{steps: @escalating}, n - 1) ++ [%{steps: @clean}]
       end
-    end
 
-    defp pr_json,
-      do: ~s|{"commit_message":"feat: built","pr_title":"t","pr_body":"b"}|
+    rules =
+      Enum.reject(
+        [
+          if(clears_at == :never, do: %{match: "clarify reviewer", steps: @escalating}),
+          %{
+            match: "pull-request description",
+            steps: [%{text: ~s|{"commit_message":"feat: built","pr_title":"t","pr_body":"b"}|}]
+          },
+          %{match: "/speckit-analyze", steps: [%{text: ~s({"summary":"clean","findings":[]})}]},
+          %{
+            match: "ready for human PR review",
+            steps: [%{text: "Tests green.\n\n## CONVERGE: READY"}]
+          }
+        ],
+        &is_nil/1
+      )
 
-    defp clarify_text do
-      n = next_clarify_call()
-      clears_at = Application.get_env(:autonomous, :test_clarify_clears_at, 1)
-
-      if clears_at != :never and n >= clears_at do
-        "Clarified: all ambiguities resolved from the constitution."
-      else
-        "Reviewed the spec.\n\n## NEEDS HUMAN\nWhich timezone does billing use?"
-      end
-    end
-
-    defp next_clarify_call do
-      case Application.get_env(:autonomous, :test_clarify_counter) do
-        nil -> 1
-        agent -> Agent.get_and_update(agent, fn n -> {n + 1, n + 1} end)
-      end
-    end
+    FakeAcp.configure(%{
+      sessions: Enum.map(sessions, &Map.put(&1, :stop_reason, "end_turn")),
+      rules: rules
+    })
   end
 
   setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
     prev_poll = Application.get_env(:autonomous, :clarify_poll_ms)
-    {:ok, counter} = Agent.start_link(fn -> 0 end)
 
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
+    use_clarify(1)
     # Fast polling so a real timeout/rounds-exhausted scenario resolves in
     # milliseconds rather than the production default (1s).
     Application.put_env(:autonomous, :clarify_poll_ms, 20)
-    Application.put_env(:autonomous, :test_clarify_counter, counter)
-    Application.put_env(:autonomous, :test_clarify_clears_at, 1)
 
     on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
+      FakeAcp.reset()
 
       if prev_poll,
         do: Application.put_env(:autonomous, :clarify_poll_ms, prev_poll),
         else: Application.delete_env(:autonomous, :clarify_poll_ms)
-
-      Application.delete_env(:autonomous, :test_clarify_counter)
-      Application.delete_env(:autonomous, :test_clarify_clears_at)
-      if Process.alive?(counter), do: Agent.stop(counter)
     end)
 
     :ok
@@ -128,7 +92,6 @@ defmodule Autonomous.FeatureRunnerClarifyWaitTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["add", "-A"])
     git!(repo, ["commit", "-q", "-m", "base"])
 
@@ -225,7 +188,7 @@ defmodule Autonomous.FeatureRunnerClarifyWaitTest do
       wt = scaffolded_worktree()
       run_key = open_store_run()
       {:ok, ledger} = Ledger.start_link(name: nil)
-      Application.put_env(:autonomous, :test_clarify_clears_at, :never)
+      use_clarify(:never)
 
       task =
         Task.async(fn ->
@@ -253,7 +216,7 @@ defmodule Autonomous.FeatureRunnerClarifyWaitTest do
     test "answer_round/3 triggers the clarify re-run and the feature proceeds past clarify" do
       wt = scaffolded_worktree()
       run_key = open_store_run()
-      Application.put_env(:autonomous, :test_clarify_clears_at, 2)
+      use_clarify(2)
 
       task =
         Task.async(fn ->
@@ -288,7 +251,7 @@ defmodule Autonomous.FeatureRunnerClarifyWaitTest do
     test "mode off: NEEDS HUMAN escalates exactly as before, byte-identical" do
       wt = scaffolded_worktree()
       run_key = open_store_run()
-      Application.put_env(:autonomous, :test_clarify_clears_at, :never)
+      use_clarify(:never)
 
       result =
         FeatureRunner.run(feature(),
@@ -310,7 +273,7 @@ defmodule Autonomous.FeatureRunnerClarifyWaitTest do
     test "an expired deadline escalates {:needs_human, :answer_timeout}" do
       wt = scaffolded_worktree()
       run_key = open_store_run()
-      Application.put_env(:autonomous, :test_clarify_clears_at, :never)
+      use_clarify(:never)
 
       task =
         Task.async(fn ->
@@ -334,7 +297,7 @@ defmodule Autonomous.FeatureRunnerClarifyWaitTest do
       wt = scaffolded_worktree()
       run_key = open_store_run()
       {repo_id, _run_id} = run_key
-      Application.put_env(:autonomous, :test_clarify_clears_at, :never)
+      use_clarify(:never)
 
       {:ok, _pid} =
         Workers.spawn(run_key, "001", fn ->
@@ -375,7 +338,7 @@ defmodule Autonomous.FeatureRunnerClarifyWaitTest do
     test "rounds exhausted: opens rounds 1..max, then escalates {:needs_human, :rounds_exhausted}" do
       wt = scaffolded_worktree()
       run_key = open_store_run()
-      Application.put_env(:autonomous, :test_clarify_clears_at, :never)
+      use_clarify(:never)
 
       task =
         Task.async(fn ->

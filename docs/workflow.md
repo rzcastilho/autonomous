@@ -14,12 +14,13 @@ breakdown file is inert prose.
 
 ```mermaid
 flowchart TB
-  OP([Operator · iex]) -->|Autonomous.run/1| BL[Load backlog<br/>docs/breakdown/NNN-*.md<br/>order by NNN ascending · raises only on<br/>numerically duplicate numbers]
+  OP([Operator · iex]) -->|Autonomous.run/1| PF[Preflight<br/>TargetPreflight.verify/2 · publishing credentials<br/>instance started from .autonomous.toml]
+  PF --> BL[Load backlog<br/>specs/autonomous/breakdown/&lt;pkg&gt;/NNN-*.md<br/>order by NNN ascending · raises only on<br/>numerically duplicate numbers]
   BL --> CO{{Coordinator · per-run GenServer}}
 
   subgraph CTRL[Control plane]
     direction TB
-    CO -->|release next| REL[Release.next/3<br/>anything running ⇒ none<br/>lowest-ordered pending ⇒ release<br/>any non-done terminal ⇒ stopped]
+    CO -->|release next| REL[Release.next/3<br/>anything running or awaiting answers ⇒ none<br/>store unwritable ⇒ none<br/>lowest-ordered pending ⇒ release<br/>any non-done terminal ⇒ stopped]
     LED[(Ledger · cost accumulator<br/>record / spent · never gates)]
     REL -->|release one at a time| RUN[FeatureRunner<br/>Task under RunnerSup]
   end
@@ -33,14 +34,22 @@ flowchart TB
     direction TB
     SP[specify<br/>create-new-feature.sh → spec.md<br/>022: empty-checkpoint net armed] --> CL[clarify<br/>Opus reviewer]
     CL -->|emits NEEDS HUMAN| GESC{material<br/>ambiguity?}
-    GESC -->|yes| ESC(((escalated)))
+    GESC -->|yes · interactive clarify off| ESC(((escalated)))
+    GESC -->|yes · interactive clarify on| AW[awaiting_answers<br/>operator answers via answer/4]
+    AW -->|answered · next round| CL
+    AW -->|timeout or max rounds| ESC
     GESC -->|no · defaults applied| PL[plan<br/>setup-plan.sh + plan_stack → plan.md<br/>022: empty-checkpoint net armed]
     PL --> TK[tasks<br/>→ tasks.md<br/>022: empty-checkpoint net armed]
     TK --> AN[analyze<br/>vs constitution MUSTs]
-    AN -->|Critical finding| GHALT{halt?}
-    GHALT -->|yes| HALT(((halted)))
-    GHALT -->|clean| IM[implement<br/>writes src + tests, self-commits]
+    AN -->|finding ≥ threshold · attempts left| REM[auto-remediation<br/>corrective session]
+    REM --> AN
+    AN --> GHALT{gate}
+    GHALT -->|Critical| HALT(((halted)))
+    GHALT -->|High · threshold ≤ High| ESC
+    GHALT -->|clean, below threshold,<br/>or exhausted + :proceed| IM[implement<br/>task chunks, writes src + tests]
     IM --> CV[converge] --> DONE(((done)))
+    PIPE_FAIL[any phase: missing artifact · incomplete session ·<br/>branch drift · session died · converge not ready ·<br/>empty checkpoint] --> FAIL(((failed)))
+    IM -->|missing dependency| ESC
   end
 
   PIPE -.each phase records cost.-> LED
@@ -51,9 +60,9 @@ flowchart TB
   BR -->|next feature stacks here| RUN
   ESC -->|Worktree.commit → KEEP| KEPT[[Kept worktree<br/>for human]]
   HALT -->|Worktree.commit → KEEP| KEPT
-  FAIL(((failed))) -->|Worktree.commit → KEEP| KEPT
+  FAIL -->|Worktree.commit → KEEP| KEPT
 
-  KEPT -->|human answers in<br/>breakdown Decisions<br/>commit on branch| RES[Autonomous.resolve/1<br/>frees worktree · keeps branch]
+  KEPT -->|human answers in<br/>breakdown Decisions<br/>commit on branch| RES[Autonomous.resolve/2<br/>frees worktree · keeps branch<br/>decision: :continue or :end]
   RES -->|re-run reuses branch| CO
 
   ESC -->|nothing left in flight| PARK[[Run parked<br/>stopped_by = feature, status, reason]]
@@ -77,6 +86,7 @@ flowchart TB
   classDef park fill:#7c3aed,stroke:#4c1d95,color:#fff;
   class ESC,HALT,DONE,FAIL,SNFAIL term;
   class GESC,GHALT,DEC,ALLOC gate;
+  class AW,REM park;
   class BR,REP sink;
   class PARK,ENDR park;
 ```
@@ -93,8 +103,15 @@ flowchart TB
   configured cap — there is no concurrency setting anywhere.
 - **Data plane** is the Spec Kit loop run through the `claude` CLI, one phase
   per fresh `claude -p` session, in an isolated **git worktree** per feature.
+- **Preflight first.** The instance was started from the target's
+  `.autonomous.toml` (a start without it exits 83). Every run, resume and
+  continue runs `TargetPreflight.verify/2` (skills, committed constitution, push
+  remote) and the publishing-credential check before anything else.
 - **Two gates** divert the linear pipeline: `clarify` escalates on a *material*
   `## NEEDS HUMAN` (→ `escalated`) — no run setting can wave that one through;
+  with interactive clarify on (feature 029) the feature first waits in
+  `:awaiting_answers` for operator answers, and escalates on timeout or after
+  the last round;
   `analyze` halts on a Critical constitution violation (→ `halted`) and
   escalates on a High finding (→ `escalated`) when the run's severity threshold
   is High or lower.
@@ -111,13 +128,22 @@ flowchart TB
   only an exhausted loop plus an explicit `:proceed` advances past one — the
   default (`:escalate`), a loop that is off, and a loop with attempts left all
   still halt.
-- **Spec number allocation, before the worktree exists (022).** Wave numbering
-  restarts at `001` per wave, so a later wave's feature almost certainly shares
-  its `number` with an earlier wave's finished feature. Before the worktree is
+- **Failure gates.** A phase that reports success but produced nothing fails
+  the feature: missing or untouched artifact, tool calls left unreturned
+  (incomplete session), a session that ended off the feature branch (branch
+  drift, never retried), a session that died at startup or ended without a
+  result, converge reporting "not ready", or the empty-checkpoint net below.
+  An untouched template artifact, an incomplete session and a session death
+  are retried once; a plainly missing artifact is not.
+  A session that lacks a tool writes `## NEEDS HUMAN` and the feature escalates
+  with the missing dependency names (063).
+- **Spec number allocation, before the worktree exists (022).** A breakdown
+  package's `number` is local to that package, so it can repeat a number an
+  earlier package or ad-hoc run already used. Before the worktree is
   created, the run allocates (or, on resume, reuses) a repo-monotonic
   `spec_number` — one past the highest conforming `specs/NNN-slug/` directory
   on the base ref — and composes the spec directory and branch from *that*,
-  never the wave-local `number`. A fresh allocation that collides with an
+  never the package-local `number`. A fresh allocation that collides with an
   existing directory refuses loud, before any phase runs: the base moved, or
   the numbering is damaged, and nothing legitimately fixes that but the
   operator.
@@ -146,20 +172,19 @@ flowchart TB
   watchable live from the console.
 - **A broken link stops the chain.** As soon as a feature reaches a
   non-`:done` terminal state and nothing else is in flight, `Release.next/3`
-  reports `{:stopped, id, status}` instead of an empty wave that looks the
-  same as "backlog exhausted." The Coordinator **parks** the run
+  reports `{:stopped, id, status}`, distinct from "backlog exhausted". The Coordinator **parks** the run
   (`Store.Writer.park_run/2`), records `stopped_by`, and refuses any new
   `run/1`/`run_spec/2` for that repository until the operator resolves it.
 - **Human-resolve loop** (fixing the stopping feature itself). Answer the
   escalation in the breakdown's `## Decisions` (specify regenerates the spec
   from it), commit on the branch, then resolve with an explicit decision.
 - **Park/continue/end loop** (deciding what the *run* does next).
-  `resolve(id, decision: :continue)` flips the run back to `:in_flight`,
+  `continue_run/0`, or `resolve(id, decision: :continue)`, flips the run back to `:in_flight`,
   resets the stopping feature to `:pending`, and resumes the chain in order
-  from there. `resolve(id, decision: :end)` closes the run out —
+  from there. `end_run/0`, or `resolve(id, decision: :end)`, closes the run out —
   `outcome: :ended_by_operator`, every still-`:pending` feature recorded
   `:never_started` — and releases nothing further. Absent a decision, both
-  facade entry points refuse to guess.
+  `resolve/2` refuses to guess (`{:error, :decision_required}`).
 
 ## Retired settings are refused, not ignored
 
@@ -167,7 +192,9 @@ There is no `pr_workflow` toggle and no `max_concurrency` setting — this
 *is* the only run shape. Since 039 there is also no `budget_usd` (cost is
 informational; runs never stop on spend) and no `containment_profile` (one
 containment behaviour; run in the container). All four are refused loudly at
-three independent edges, because each is read at a different time:
+three independent edges, because each is read at a different time
+(`AUTONOMOUS_PLAN_STACK` is refused at config load too since 059: declare
+`run.plan_stack` in `.autonomous.toml`):
 
 - `config/runtime.exs` raises at config load if `AUTONOMOUS_PR_WORKFLOW`,
   `AUTONOMOUS_MAX_CONCURRENCY`, `AUTONOMOUS_BUDGET_USD` or
@@ -177,8 +204,7 @@ three independent edges, because each is read at a different time:
   any of them as a run-start option with `{:error, {:preflight, [{:retired_option, key}]}}`,
   before any side effect.
 
-See `docs/runbook.md` → "Parked runs" for the operator step-by-step and
-`docs/autonomous-implementation-plan.md` for scope and rationale.
+See `docs/runbook.md` → "Parked runs" for the operator step-by-step.
 
 ## Attachments (047)
 

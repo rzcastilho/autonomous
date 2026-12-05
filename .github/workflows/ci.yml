@@ -1,0 +1,227 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/mix-setup
+      - name: Compile (warnings are errors)
+        run: mise exec -- mix compile --warnings-as-errors
+
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/mix-setup
+      - name: Check formatting
+        run: mise exec -- mix format --check-formatted
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/mix-setup
+        with:
+          mix-env: test
+      - name: Test (default suite)
+        run: mise exec -- mix test
+
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate fixture target file
+        run: python3 -I scripts/target_file.py check --repo "$GITHUB_WORKSPACE/test/fixtures/ci_target" --print-capabilities
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+      - name: Set up buildx builder
+        run: docker buildx create --name ci --driver docker-container --use
+      - name: Restore image layer cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/buildx-cache
+          key: buildx-ci-${{ runner.os }}-${{ hashFiles('Dockerfile', 'docker-bake.hcl', 'mise.toml') }}-${{ github.sha }}
+          restore-keys: buildx-ci-${{ runner.os }}-
+      - name: Build dev, release and engine images
+        run: |
+          mkdir -p /tmp/buildx-cache /tmp/buildx-cache-new
+          docker buildx bake -f docker-bake.hcl ci --load \
+            --allow=fs.read=/tmp/buildx-cache --allow=fs.write=/tmp/buildx-cache-new \
+            --set 'dev.cache-from=type=local,src=/tmp/buildx-cache/dev' \
+            --set 'dev.cache-to=type=local,dest=/tmp/buildx-cache-new/dev,mode=max' \
+            --set 'release.cache-from=type=local,src=/tmp/buildx-cache/release' \
+            --set 'release.cache-to=type=local,dest=/tmp/buildx-cache-new/release,mode=max' \
+            --set 'engine.cache-from=type=local,src=/tmp/buildx-cache/engine' \
+            --set 'engine.cache-to=type=local,dest=/tmp/buildx-cache-new/engine,mode=max'
+          rm -rf /tmp/buildx-cache
+          mv /tmp/buildx-cache-new /tmp/buildx-cache
+      - name: Runtime check dev - prepare
+        run: scripts/ci/image-runtime-check.sh prepare dev autonomous-dev:ci
+      - name: Runtime check dev - start
+        run: scripts/ci/image-runtime-check.sh start dev autonomous-dev:ci
+      - name: Runtime check dev - entrypoint
+        run: scripts/ci/image-runtime-check.sh entrypoint dev
+      - name: Runtime check dev - identity
+        run: scripts/ci/image-runtime-check.sh identity dev
+      - name: Runtime check dev - worktree
+        run: scripts/ci/image-runtime-check.sh worktree dev
+      - name: Runtime check dev - stop
+        if: always()
+        run: scripts/ci/image-runtime-check.sh stop dev
+      - name: Runtime check release - start
+        run: scripts/ci/image-runtime-check.sh start release autonomous-release:ci
+      - name: Runtime check release-any - start
+        run: scripts/ci/image-runtime-check.sh start release-any autonomous-release:ci
+      - name: Runtime check release - entrypoint
+        run: scripts/ci/image-runtime-check.sh entrypoint release
+      - name: Runtime check release - minimal
+        run: scripts/ci/image-runtime-check.sh minimal release
+      - name: Runtime check release - identity
+        run: scripts/ci/image-runtime-check.sh identity release
+      - name: Runtime check release - worktree
+        run: scripts/ci/image-runtime-check.sh worktree release
+      - name: Runtime check release-any - entrypoint
+        run: scripts/ci/image-runtime-check.sh entrypoint release-any
+      - name: Runtime check release-any - minimal
+        run: scripts/ci/image-runtime-check.sh minimal release-any
+      - name: Runtime check release-any - identity
+        run: scripts/ci/image-runtime-check.sh identity release-any
+      - name: Runtime check release-any - worktree
+        run: scripts/ci/image-runtime-check.sh worktree release-any
+      - name: Runtime check release - stop
+        if: always()
+        run: scripts/ci/image-runtime-check.sh stop release
+      - name: Runtime check release-any - stop
+        if: always()
+        run: scripts/ci/image-runtime-check.sh stop release-any
+      - name: Fixture target image - build
+        env:
+          BUILDX_BUILDER: default
+        run: scripts/ci/image-runtime-check.sh build fixture "$GITHUB_WORKSPACE/test/fixtures/ci_target" autonomous-release:ci
+      - name: Runtime check fixture - start
+        run: scripts/ci/image-runtime-check.sh start fixture
+      - name: Runtime check fixture - entrypoint
+        run: scripts/ci/image-runtime-check.sh entrypoint fixture
+      - name: Runtime check fixture - browsers
+        run: scripts/ci/image-runtime-check.sh browsers fixture
+      - name: Runtime check fixture - display
+        run: scripts/ci/image-runtime-check.sh display fixture
+      - name: Runtime check fixture - viewer
+        run: scripts/ci/image-runtime-check.sh viewer fixture
+      - name: Runtime check fixture - manager
+        run: scripts/ci/image-runtime-check.sh manager fixture fixture-tool
+      - name: Runtime check fixture - package
+        run: scripts/ci/image-runtime-check.sh package fixture jq
+      - name: Runtime check fixture - docker
+        run: scripts/ci/image-runtime-check.sh docker fixture
+      - name: Runtime check fixture - stop
+        if: always()
+        run: scripts/ci/image-runtime-check.sh stop fixture
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [compile, format, test, images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compute release kind and tags
+        id: meta
+        run: |
+          set -eu
+          commit_tag="sha-$(printf '%s' "$GITHUB_SHA" | cut -c1-12)"
+          if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+            kind=version
+            version="${GITHUB_REF#refs/tags/v}"
+          else
+            kind=edge
+            version=edge
+          fi
+          {
+            echo "kind=$kind"
+            echo "version=$version"
+            echo "commit_tag=$commit_tag"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Tag must equal the mix.exs version
+        if: steps.meta.outputs.kind == 'version'
+        env:
+          TAG_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          mix_version="$(python3 -I scripts/ci/registry.py version --mix mix.exs)"
+          if [ "$mix_version" != "$TAG_VERSION" ]; then
+            echo "::error::tag v$TAG_VERSION does not match mix.exs version $mix_version; nothing was built or pushed"
+            exit 1
+          fi
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+      - name: Set up buildx builder
+        run: docker buildx create --name ci --driver docker-container --use
+      - name: Restore image layer cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/buildx-cache
+          key: buildx-ci-${{ runner.os }}-${{ hashFiles('Dockerfile', 'docker-bake.hcl', 'mise.toml') }}-${{ github.sha }}
+          restore-keys: buildx-ci-${{ runner.os }}-
+      - name: Log in to ghcr.io
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+      - name: Build release and engine images
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          REVISION: ${{ github.sha }}
+          CREATED: ${{ steps.meta.outputs.created }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          docker buildx bake -f docker-bake.hcl release engine --load \
+            --allow=fs.read=/tmp/buildx-cache \
+            --provenance=false --sbom=false \
+            --set 'release.cache-from=type=local,src=/tmp/buildx-cache/release' \
+            --set 'engine.cache-from=type=local,src=/tmp/buildx-cache/engine'
+      - name: Runtime check release - start
+        run: scripts/ci/image-runtime-check.sh start release autonomous-release:ci
+      - name: Runtime check release - entrypoint
+        run: scripts/ci/image-runtime-check.sh entrypoint release
+      - name: Runtime check release - minimal
+        run: scripts/ci/image-runtime-check.sh minimal release
+      - name: Runtime check release - stop
+        if: always()
+        run: scripts/ci/image-runtime-check.sh stop release
+      - name: Publish images
+        env:
+          REVISION: ${{ github.sha }}
+          KIND: ${{ steps.meta.outputs.kind }}
+          COMMIT_TAG: ${{ steps.meta.outputs.commit_tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if [ "$KIND" = version ]; then
+            scripts/ci/publish-images.sh version "$COMMIT_TAG" "$VERSION"
+          else
+            scripts/ci/publish-images.sh edge "$COMMIT_TAG"
+          fi

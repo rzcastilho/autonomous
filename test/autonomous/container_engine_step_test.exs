@@ -113,7 +113,7 @@ defmodule Autonomous.ContainerEngineStepTest do
   test "requested but no docker client on PATH: exits 78 naming the remedy", ctx do
     assert {"", err, 78} = capture(ctx, @requested)
     assert err =~ "no docker client"
-    assert err =~ "build --docker"
+    assert err =~ "image.capabilities.docker"
   end
 
   test "an inherited AUTONOMOUS_CONTAINER_ENGINE=1 is never honoured", ctx do

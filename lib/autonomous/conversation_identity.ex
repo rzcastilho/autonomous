@@ -18,7 +18,7 @@ defmodule Autonomous.ConversationIdentity do
     :transcript_root
   ]
 
-  @kinds [:phase, :implement_chunk, :auto_remediation, :remediation, :describe]
+  @kinds [:phase, :implement_chunk, :auto_remediation, :remediation, :describe, :init]
 
   @type t :: %__MODULE__{
           repo_id: String.t() | nil,
@@ -26,7 +26,8 @@ defmodule Autonomous.ConversationIdentity do
           feature_id: String.t(),
           phase: atom(),
           ordinal: pos_integer(),
-          kind: :phase | :implement_chunk | :auto_remediation | :remediation | :describe | nil,
+          kind:
+            :phase | :implement_chunk | :auto_remediation | :remediation | :describe | :init | nil,
           chunk: term() | nil,
           attempt: pos_integer() | nil,
           transcript_root: Path.t()

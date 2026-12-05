@@ -20,11 +20,19 @@ defmodule Autonomous.LiveConfig do
   no-op with no live `Coordinator` (most unit tests) or no store-backed run.
   """
 
-  alias Autonomous.{Config, Coordinator, RepoIdentity, Store}
+  alias Autonomous.{
+    Config,
+    Coordinator,
+    HarnessCatalog,
+    HarnessDescription,
+    HarnessRoute,
+    RepoIdentity,
+    Store
+  }
+
   alias Autonomous.Store.Writer
 
   @app :autonomous
-  @valid_models ~w(opus sonnet)
 
   @type change :: %{
           optional(:models) => %{(atom() | String.t()) => String.t()},
@@ -87,7 +95,18 @@ defmodule Autonomous.LiveConfig do
     do: {:error, "budget_usd is retired (039: cost is informational; runs never stop on spend)"}
 
   defp validate_field(:models, models) when is_map(models) do
-    invalid = for {phase, model} <- models, model not in @valid_models, do: {phase, model}
+    # 066: a model is valid when the harness the phase routes to accepts it (the live run's
+    # routes; the built-in default harness when it has none).
+    ctx = %{harness_default: Config.harness_default(), harness_routes: Config.harness_routes()}
+
+    invalid =
+      for {phase, model} <- models,
+          not HarnessDescription.accepts_model?(
+            HarnessCatalog.fetch!(HarnessRoute.resolve(phase, ctx)),
+            model
+          ),
+          do: {phase, model}
+
     if invalid == [], do: :ok, else: {:error, "invalid model(s): #{inspect(invalid)}"}
   end
 
@@ -102,12 +121,32 @@ defmodule Autonomous.LiveConfig do
   # ---- dispatch (the apply table) ------------------------------------------
 
   defp dispatch({:models, models}) do
-    updated =
-      Enum.reduce(models, Config.models(), fn {phase, model}, acc ->
-        Map.put(acc, phase_atom(phase), model)
+    ctx = %{harness_default: Config.harness_default(), harness_routes: Config.harness_routes()}
+
+    current =
+      Map.new(Config.models(), fn {phase, _} -> {phase, HarnessRoute.model_for(phase, ctx)} end)
+
+    # Only a changed phase becomes an explicit choice (066): a value equal to what the phase
+    # already resolves to is not stored, so a default never leaks to another harness.
+    {updated, edited} =
+      Enum.reduce(models, {Config.explicit_models(), MapSet.new()}, fn {phase, model},
+                                                                       {acc, edited} ->
+        phase = phase_atom(phase)
+
+        if Map.get(current, phase) == model,
+          do: {acc, edited},
+          else: {Map.put(acc, phase, model), MapSet.put(edited, phase)}
       end)
 
     Application.put_env(@app, :models, updated)
+
+    # 059: remember which phases an operator changed, so the Configuration page can label them
+    # `live edit` instead of `file`/`default` (SettingSource.config_source/2).
+    Application.put_env(
+      @app,
+      :models_live_edited,
+      MapSet.union(Application.get_env(@app, :models_live_edited, MapSet.new()), edited)
+    )
   end
 
   defp dispatch({:pr_base, v}), do: Application.put_env(@app, :pr_base, v)

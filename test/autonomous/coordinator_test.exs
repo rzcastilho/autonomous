@@ -82,10 +82,11 @@ defmodule Autonomous.CoordinatorTest do
 
   for {status, reason} <- [
         {:escalated, :needs_human},
+        {:escalated, {:needs_human, {:missing_dependencies, ["libpq-dev"]}}},
         {:halted, :critical_finding},
         {:failed, {:phase_error, :boom}}
       ] do
-    test "stop on #{status}: later features are never started and the report names the stopper" do
+    test "stop on #{status} (#{inspect(reason)}): later features are never started and the report names the stopper" do
       features = for n <- 1..7, do: feat(String.pad_leading("#{n}", 3, "0"), n)
       start(features)
 

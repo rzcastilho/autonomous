@@ -1,5 +1,5 @@
 # Opt-in (feature 046): the noVNC viewer with the container-engine sidecar.
-# Added by `scripts/autonomous ... --docker --viewer`, in place of
+# Added by `scripts/autonomous ... --viewer` with `image.capabilities.docker = true`, in place of
 # compose.desktop-viewer.yaml: with `network_mode: service:engine` the agent
 # services cannot publish ports, so the viewer port is published on `engine`.
 # Loopback only; empty AUTONOMOUS_VIEWER_PORT = Docker picks a free port.

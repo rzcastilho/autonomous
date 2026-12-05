@@ -18,82 +18,31 @@ defmodule Autonomous.SpecNumberSplitRegressionTest do
   """
 
   # async: false — StoreCase clears the node-global Mnesia store, and this
-  # test swaps the global :jido_claude sdk_module.
+  # test swaps the global fake ACP provider.
   use Autonomous.StoreCase, async: false
 
-  alias Autonomous.{Feature, RepoIdentity}
+  alias Autonomous.{FakeAcp, Feature, RepoIdentity}
 
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
-
-    # Writes real artifacts for `specify`/`plan`, exactly like a working
-    # session would, but reports success for `tasks` having written nothing —
-    # the observed false-green this whole feature exists to catch.
-    def query(prompt, options) do
-      cwd = cwd_of(options)
-
-      cond do
-        String.contains?(prompt, "/speckit-specify") -> write_specify(prompt, cwd)
-        String.contains?(prompt, "/speckit-plan") -> write_plan(cwd)
-        true -> :ok
-      end
-
-      success_messages()
-    end
-
-    defp cwd_of(%{cwd: cwd}), do: cwd
-    defp cwd_of(options) when is_list(options), do: Keyword.get(options, :cwd)
-    defp cwd_of(_), do: nil
-
-    # `PhaseRequest` pins `SPECIFY_FEATURE_DIRECTORY=specs/<spec_id>-<slug>`
-    # verbatim into the specify prompt — the real CLI's own source of truth
-    # for where to write, so the fake reads the same text instead of guessing
-    # a directory name.
-    defp write_specify(prompt, cwd) do
-      [_, dir] = Regex.run(~r{SPECIFY_FEATURE_DIRECTORY=(specs/[\w-]+)\.}, prompt)
-      path = Path.join(cwd, dir)
-      File.mkdir_p!(path)
-      File.write!(Path.join(path, "spec.md"), "# Spec\n\nReal feature spec, nothing ambiguous.\n")
-      Application.put_env(:autonomous, :regression_spec_dir, dir)
-    end
-
-    # `plan`'s prompt carries no directory of its own — the CLI (and this
-    # fake) locates its own feature by the directory `specify` already wrote.
-    defp write_plan(cwd) do
-      dir = Application.fetch_env!(:autonomous, :regression_spec_dir)
-      path = Path.join(cwd, dir)
-
-      File.write!(
-        Path.join(path, "plan.md"),
-        "# Plan\n\nReal implementation plan, not a template.\n"
-      )
-    end
-
-    defp success_messages do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: "done", is_error: false, total_cost_usd: 0.1},
-          raw: %{}
+  # The fake ACP agent writes real artifacts for `specify`/`plan` (`phase_artifacts`, into the
+  # directory the specify prompt pins — the real CLI's own source of truth), exactly like a
+  # working session would, but reports success for `tasks` having written nothing — the
+  # observed false-green this whole feature exists to catch.
+  setup do
+    FakeAcp.configure(%{
+      sessions: [%{steps: [%{text: "done"}, %{usage: %{cost: 0.1}}], stop_reason: "end_turn"}],
+      rules: [
+        %{
+          match: "/speckit-specify",
+          steps: [%{phase_artifacts: true}, %{text: "done"}, %{usage: %{cost: 0.1}}]
+        },
+        %{
+          match: "/speckit-plan",
+          steps: [%{phase_artifacts: true}, %{text: "done"}, %{usage: %{cost: 0.1}}]
         }
       ]
-    end
-  end
+    })
 
-  setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
-
-    on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-
-      Application.delete_env(:autonomous, :regression_spec_dir)
-    end)
-
+    on_exit(&FakeAcp.reset/0)
     :ok
   end
 
@@ -112,7 +61,6 @@ defmodule Autonomous.SpecNumberSplitRegressionTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
 
     # The earlier wave's finished feature this wave's "001" collides with —
     # complete, with every task checked off, so a resolution leak would make
@@ -211,8 +159,8 @@ defmodule Autonomous.SpecNumberSplitRegressionTest do
     # US3/net one: this feature's own directory carries its own real content —
     # never the collision target's.
     own_dir = Path.join(worktree_path, "specs/002-newthing")
-    assert File.read!(Path.join(own_dir, "spec.md")) =~ "nothing ambiguous"
-    assert File.read!(Path.join(own_dir, "plan.md")) =~ "not a template"
+    assert File.read!(Path.join(own_dir, "spec.md")) =~ "Fake feature spec"
+    assert File.read!(Path.join(own_dir, "plan.md")) =~ "Fake implementation plan"
     refute File.exists?(Path.join(own_dir, "tasks.md"))
 
     # The collision target itself is untouched — its complete task list was

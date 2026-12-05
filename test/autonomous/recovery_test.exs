@@ -1,10 +1,11 @@
 defmodule Autonomous.RecoveryTest do
   # async: false — real worktree/git fixtures + global :transcript_root/
-  # :autonomous_root/:repo/:jido_claude sdk_module app env, plus the shared
+  # :autonomous_root/:repo app env + the FakeAcp provider config, plus the shared
   # store (StoreCase clears tables per test).
   use Autonomous.StoreCase, async: false
 
   alias Autonomous.{
+    FakeAcp,
     Feature,
     Layout,
     Recovery,
@@ -17,7 +18,7 @@ defmodule Autonomous.RecoveryTest do
 
   @coordinator Autonomous.Coordinator
 
-  # Generic FakeSDK — every phase "completes" with plain text and writes no
+  # Generic fake agent — every phase "completes" with plain text and writes no
   # real output file, so an artifact-gated phase (:plan/:tasks/:implement)
   # always trips the missing-artifact gate. That is exploited here as an
   # independent, side-channel proof of which phase a resumed run actually
@@ -26,42 +27,19 @@ defmodule Autonomous.RecoveryTest do
   # `.speckit_logs/04-tasks.md` exists while `01-specify.md`/`02-clarify.md`/
   # `03-plan.md` do not — proving `specify`/`clarify`/`plan` were never
   # regenerated.
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
-
-    def query(_prompt, _options) do
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => "Phase completed."}},
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{
-            session_id: "s",
-            result: "Phase completed.",
-            is_error: false,
-            total_cost_usd: 0.01
-          },
-          raw: %{}
-        }
-      ]
-    end
-  end
+  @plain_scenario %{
+    sessions: [%{steps: [%{text: "Phase completed."}, %{usage: %{cost: 0.01}}]}]
+  }
 
   setup do
     root = Path.join(System.tmp_dir!(), "rt_#{System.unique_integer([:positive])}")
     prev_transcript = Application.get_env(:autonomous, :transcript_root)
     prev_autonomous = Application.get_env(:autonomous, :autonomous_root)
     prev_repo = Application.get_env(:autonomous, :repo)
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
 
     Application.put_env(:autonomous, :transcript_root, root)
     Application.put_env(:autonomous, :autonomous_root, root)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
+    FakeAcp.configure(@plain_scenario)
 
     stop_coordinator()
 
@@ -81,9 +59,7 @@ defmodule Autonomous.RecoveryTest do
         do: Application.put_env(:autonomous, :repo, prev_repo),
         else: Application.delete_env(:autonomous, :repo)
 
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
+      FakeAcp.reset()
     end)
 
     :ok
@@ -109,7 +85,6 @@ defmodule Autonomous.RecoveryTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["init", "-q", "-b", "main"])
     git!(repo, ["config", "user.email", "t@example.com"])
     git!(repo, ["config", "user.name", "Tester"])

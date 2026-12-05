@@ -172,7 +172,7 @@ defmodule Autonomous.Web.RunsLive do
                   {RunStateView.label(run.state)}
                 </span>
                 <span :if={run.state == :parked} class="run-context-chip" data-marker="stopped-by">
-                  stopped at {run.stopped_by} ({describe_reason(run.stopped_reason)})
+                  stopped at {run.stopped_by} (<span>{describe_reason(run.stopped_reason)}</span>)
                 </span>
               </td>
               <td class="cell-progress">{run.outcome || "—"}</td>

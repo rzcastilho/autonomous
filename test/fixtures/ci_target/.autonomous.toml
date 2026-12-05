@@ -1,0 +1,18 @@
+version = 1
+
+[image]
+apt = ["jq"]
+setup = ["jq --version && fixture-tool"]
+
+[image.capabilities]
+web = { playwright = "1.49.1" }
+desktop = true
+docker = true
+android = false
+
+[[image.manager]]
+name = "fixture"
+install = ["mkdir -p /opt/toolchain/fixture/bin"]
+files = ["bin/fixture-tool"]
+run = ["install -D -m 0755 bin/fixture-tool /opt/toolchain/fixture/bin/fixture-tool"]
+path = ["/opt/toolchain/fixture/bin"]

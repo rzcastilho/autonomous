@@ -1,5 +1,5 @@
 defmodule Autonomous.ResumeBacklogE2ETest do
-  # async: false — swaps global SDK + app env; runs the real stack end-to-end
+  # async: false — swaps the global fake ACP provider + app env; runs the real stack end-to-end
   # (mirrors facade_e2e_test.exs's conventions).
   #
   # 016 T037 / quickstart.md S6: reproduces the exact `../quickpoll` failure
@@ -13,51 +13,28 @@ defmodule Autonomous.ResumeBacklogE2ETest do
 
   @moduletag :integration
 
-  # Offline end-to-end fake: writes the real artifacts a phase would produce
-  # (mirrors facade_e2e_test.exs's FakeSDK/FakeArtifacts pairing) and gates
-  # `:analyze` on a toggle the test flips between the initial run (which must
-  # halt) and the resume (which must succeed) — set once, globally, exactly
-  # like resume_test.exs's ChunkFakeSDK toggles `:chunk_fake_illegal_phases`.
-  # A single boolean suffices: only the first feature's first analyze attempt
-  # happens before the toggle flips; every later analyze call (that feature's
-  # retry, and every dependent's own first attempt) happens after.
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
+  alias Autonomous.FakeAcp
 
-    def query(prompt, opts) do
-      Autonomous.FakeArtifacts.write(prompt, opts)
+  # Offline end-to-end fake ACP agent: leaves the real artifacts a phase would produce and
+  # gates `:analyze` on a scenario the test swaps between the initial run (which must halt)
+  # and the resume (which must succeed): `FakeAcp.configure/1` is re-called before resume.
+  @clean [%{phase_artifacts: true}, %{text: "done"}, %{usage: %{cost: 0.05}}]
 
-      text =
-        cond do
-          String.contains?(prompt, "clarify reviewer") -> "Clarified."
-          String.contains?(prompt, "/speckit-analyze") -> analyze_result()
-          true -> "done"
-        end
-
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => text}},
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.05},
-          raw: %{}
-        }
+  defp scenario(analyze_text) do
+    %{
+      sessions: [%{steps: @clean, stop_reason: "end_turn"}],
+      rules: [
+        %{match: "clarify reviewer", steps: [%{text: "Clarified."}]},
+        %{match: "/speckit-analyze", steps: [%{text: analyze_text}]}
       ]
-    end
-
-    defp analyze_result do
-      if Application.get_env(:autonomous, :e2e_gate_cleared, false) do
-        ~s({"summary":"ok","findings":[]})
-      else
-        ~s({"summary":"blocked","findings":[{"severity":"critical","title":"bad"}]})
-      end
-    end
+    }
   end
+
+  @blocked ~s({"summary":"blocked","findings":[{"severity":"critical","title":"bad"}]})
+  @cleared ~s({"summary":"ok","findings":[]})
+
+  # 019: every :done feature publishes a PR; fake only the publisher (network/`gh`).
+  defp publisher, do: fn feature, _base -> {:ok, "https://example/pr/#{feature.id}"} end
 
   defp git!(repo, args),
     do: {_, 0} = System.cmd("git", ["-C", repo | args], stderr_to_stdout: true)
@@ -73,15 +50,11 @@ defmodule Autonomous.ResumeBacklogE2ETest do
   end
 
   setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    prev_gate = Application.get_env(:autonomous, :e2e_gate_cleared)
-
     prev =
       for k <- [:repo, :breakdown_dir, :worktree_root, :autonomous_root],
           do: {k, Application.get_env(:autonomous, k)}
 
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
-    Application.delete_env(:autonomous, :e2e_gate_cleared)
+    FakeAcp.configure(scenario(@blocked))
 
     repo = Path.join(System.tmp_dir!(), "e2e_backlog_repo_#{System.unique_integer([:positive])}")
     root = Path.join(System.tmp_dir!(), "e2e_backlog_root_#{System.unique_integer([:positive])}")
@@ -96,7 +69,6 @@ defmodule Autonomous.ResumeBacklogE2ETest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["init", "-q", "-b", "main"])
     git!(repo, ["config", "user.email", "t@e.com"])
     git!(repo, ["config", "user.name", "T"])
@@ -110,13 +82,7 @@ defmodule Autonomous.ResumeBacklogE2ETest do
     Application.put_env(:autonomous, :autonomous_root, root)
 
     on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-
-      if prev_gate,
-        do: Application.put_env(:autonomous, :e2e_gate_cleared, prev_gate),
-        else: Application.delete_env(:autonomous, :e2e_gate_cleared)
+      FakeAcp.reset()
 
       for {k, v} <- prev do
         if v,
@@ -132,7 +98,7 @@ defmodule Autonomous.ResumeBacklogE2ETest do
   end
 
   test "a resume after a gate divert continues the whole three-feature backlog to :done, not just the resumed feature" do
-    {:ok, pid} = Autonomous.run(owner: self())
+    {:ok, pid} = Autonomous.run(owner: self(), publisher: publisher())
     on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
 
     # First run: 001 diverts at analyze (critical finding); 002/003 never
@@ -146,16 +112,21 @@ defmodule Autonomous.ResumeBacklogE2ETest do
     # The store's run record still names all three going into the resume —
     # this is the exact defect surface: a pre-016 resume/2 would collapse
     # this to one (018: the record is `run_detail/1`, not a JSON manifest).
-    run_id = Autonomous.current_run_id()
+    # A diverted run is parked, not in flight (so `current_run_id/0` is nil here).
+    {:ok, %{run_id: run_id}} =
+      Autonomous.Store.parked_run(Autonomous.RepoIdentity.partition(Autonomous.Config.repo()))
+
     {:ok, detail} = Autonomous.run_detail(run_id)
     assert Enum.sort(Enum.map(detail.features, & &1.feature_id)) == ["001", "002", "003"]
 
     # Operator fix: the condition that produced the critical finding is
     # resolved before the resume — mirrors a real remediation.
-    Application.put_env(:autonomous, :e2e_gate_cleared, true)
+    FakeAcp.configure(scenario(@cleared))
 
     me = self()
-    assert {:ok, resumed_pid} = Autonomous.resume("001", owner: me)
+    # A parked run resumes through continue_run/1 (it re-runs the stopping feature, 001, at its
+    # checkpoint through the same machinery resume/2 uses).
+    assert {:ok, resumed_pid} = Autonomous.continue_run(owner: me, publisher: publisher())
     on_exit(fn -> if Process.alive?(resumed_pid), do: GenServer.stop(resumed_pid) end)
 
     assert_receive {:run_complete, final_report}, 30_000

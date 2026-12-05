@@ -79,7 +79,10 @@ defmodule Autonomous.Pipeline do
           optional(:outstanding_work?) => boolean(),
           optional(:backgrounded) => [String.t()],
           optional(:branch_drift) => Autonomous.BranchGuard.drift(),
-          optional(:session_died) => %{kind: :start_failed | :ended_early, excerpt: String.t()}
+          optional(:session_died) => %{kind: :start_failed | :ended_early, excerpt: String.t()},
+          # 063 — dependency names from an unresolved `## NEEDS HUMAN` section left
+          # in this feature's `spec.md` by an implement/converge session.
+          optional(:missing_dependencies) => [String.t()]
         }
 
   @typedoc "Result of a transition."
@@ -132,6 +135,16 @@ defmodule Autonomous.Pipeline do
   """
   @spec next(phase(), outcome(), signals()) :: transition()
   def next(phase, outcome, signals \\ %{})
+
+  # Missing-dependency escalation (063, FR-010) — a session that cannot proceed
+  # without something the fixed environment lacks says so in `spec.md`. Whatever
+  # the session's own outcome was, the feature escalates naming the dependencies;
+  # the action classifier only sets this signal after the drift and session-death
+  # gates, so it never coexists with them.
+  def next(phase, _outcome, %{missing_dependencies: names})
+      when phase in [:implement, :converge] and is_list(names) do
+    {:escalated, {:needs_human, {:missing_dependencies, names}}}
+  end
 
   # Branch-drift gate (027, US2) — ahead of the incomplete-session clause and
   # every other error clause. A session that ended off the orchestrator's

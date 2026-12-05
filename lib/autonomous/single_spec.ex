@@ -120,8 +120,11 @@ defmodule Autonomous.SingleSpec do
   end
 
   # Reuses slug/1 (rather than a second parsing pass) so the seed's title and
-  # the feature's branch/path slug always agree.
-  defp title(description) do
+  # the feature's branch/path slug always agree. Public since feature 051: the
+  # issue seed (`Autonomous.Issue.seed_body/3`) titles itself the same way.
+  @doc false
+  @spec title(String.t()) :: String.t()
+  def title(description) do
     description
     |> slug()
     |> String.split("-")

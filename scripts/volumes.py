@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""User-defined persistent volumes (feature 041): declaration parsing and planning.
+"""User-defined persistent volumes: rules, naming and planning (library).
 
-Host-side only, stdlib only. Called by scripts/autonomous; never mounted into a
-container. Contracts: specs/041-user-defined-volumes/contracts/.
-
-  volumes.py plan|show|init|select ...
+Host-side only, stdlib only. Since feature 058 the declaration is the `[[volume]]`
+table of `.autonomous.toml`, read by scripts/target_file.py (`check` and
+`volumes plan|show|select`), which imports this module. Contracts:
+specs/058-volumes-in-target-file/contracts/.
 """
-import argparse
 import json
 import os
 import posixpath
@@ -31,6 +30,9 @@ RESERVED_VARIABLES = (
     "COMPOSE_PROJECT_NAME",
     "DISPLAY",
     "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_CONFIG_DIR",
+    "SSH_AUTH_SOCK",
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -38,6 +40,10 @@ RESERVED_VARIABLES = (
     "CLAUDE_CONFIG_DIR",
     "MISE_TRUSTED_CONFIG_PATHS",
     "MISE_YES",
+    # Account shim for an arbitrary host uid (feature 050, entrypoint `account_identity`).
+    "LD_PRELOAD",
+    "NSS_WRAPPER_PASSWD",
+    "NSS_WRAPPER_GROUP",
 )
 
 # Image-set variables an entry may override despite living under a reserved
@@ -69,10 +75,6 @@ LABEL_KIND = "dev.autonomous.kind"
 LABEL_SEGMENT = "dev.autonomous.segment"
 LABEL_VOLUME = "dev.autonomous.volume"
 KIND_USER_VOLUME = "user-volume"
-
-
-class Malformed(Exception):
-    """The declaration cannot be read as a volume declaration (FR-010)."""
 
 
 def volume_name(segment, name):
@@ -123,48 +125,12 @@ def check_python():
     return None
 
 
-# --- parse --------------------------------------------------------------------
-
-
-def parse(text, path="volumes.toml"):
-    """Return the declared entries (dicts, declaration order) or raise Malformed."""
-    import tomllib
-
-    try:
-        doc = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as e:
-        raise Malformed(f"{path}: not valid TOML: {e}") from None
-
-    stray = sorted(k for k in doc if k != "volume")
-    if stray:
-        raise Malformed(
-            f"{path}: not valid TOML: unexpected top-level key {stray[0]!r} "
-            "(only [[volume]] entries are allowed)"
-        )
-
-    entries = doc.get("volume", [])
-    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
-        raise Malformed(f"{path}: not valid TOML: 'volume' must be an array of tables")
-    return entries
-
-
 # --- validate ------------------------------------------------------------------
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ENTRY_KEYS = ("name", "path", "env", "path_dirs")
 NAME_MAX = 63
-
-
-def violation(entry, field, reason):
-    return {"entry": entry, "field": field, "reason": reason}
-
-
-def entry_label(entry, index):
-    name = entry.get("name")
-    if isinstance(name, str) and NAME_RE.match(name) and len(name) <= NAME_MAX:
-        return name
-    return f"#{index}"
 
 
 def inside(path, root):
@@ -189,32 +155,6 @@ def path_problem(value):
     return None
 
 
-def name_violations(entries):
-    """Name rules only; these also gate reset-cache (research.md R11 step 3)."""
-    out = []
-    seen = {}
-    for i, entry in enumerate(entries, 1):
-        label = entry_label(entry, i)
-        name = entry.get("name")
-        if not isinstance(name, str):
-            out.append(violation(label, "name", "name is required and must be a string"))
-            continue
-        if len(name) > NAME_MAX or not NAME_RE.match(name):
-            out.append(
-                violation(
-                    label,
-                    "name",
-                    f"name {name!r} must be a lowercase slug (a-z, 0-9, '-', starting with "
-                    f"a letter or digit, at most {NAME_MAX} characters)",
-                )
-            )
-            continue
-        seen[name] = seen.get(name, 0) + 1
-        if seen[name] == 2:
-            out.append(violation(name, "name", "name is declared more than once"))
-    return out
-
-
 def reserved_reason(var):
     if var in ALLOWED_IMAGE_OVERRIDES:
         return None
@@ -225,104 +165,118 @@ def reserved_reason(var):
     return None
 
 
+def unknown_kind(value):
+    is_table = isinstance(value, dict) or (
+        isinstance(value, list) and value and all(isinstance(v, dict) for v in value)
+    )
+    return "unknown table" if is_table else "unknown key"
+
+
 def validate(entries, ctx):
-    """Return every violation ({entry, field, reason}); empty when valid (FR-009)."""
-    out = name_violations(entries)
+    """Return every violation as `(key, reason)`; empty when valid.
+
+    Keys are dotted with 1-based indexes (`volume[n].path`, `volume[n].env.<VAR>`,
+    `volume[n].path_dirs[k]`). A rule between two entries is reported once, on the
+    later one. Optional ctx fields (research R7): `setters` ({VAR: "image.manager[m]"})
+    and `manager_paths` ([(key, path)]); absent means no cross-table rule applies.
+    """
+    out = []
     protected = protected_labelled(ctx)
-    labels = [entry_label(e, i) for i, e in enumerate(entries, 1)]
-    valid_paths = {}
-    setters = {}
+    capability_vars = ctx.get("capability_vars") or {}
+    ctx_setters = ctx.get("setters") or {}
+    manager_paths = [(k, p) for k, p in (ctx.get("manager_paths") or []) if not path_problem(p)]
+    names = {}
+    var_setters = {}
+    valid_paths = []  # (index, path)
 
     for i, entry in enumerate(entries, 1):
-        label = labels[i - 1]
-        for key in sorted(k for k in entry if k not in ENTRY_KEYS):
-            out.append(violation(label, key, f"unknown key {key!r}"))
+        base = f"volume[{i}]"
+        for key, value in entry.items():
+            if key not in ENTRY_KEYS:
+                out.append((f"{base}.{key}", unknown_kind(value)))
+
+        name = entry.get("name")
+        if "name" not in entry:
+            out.append((f"{base}.name", "is required"))
+        elif not isinstance(name, str):
+            out.append((f"{base}.name", "must be a string"))
+        elif len(name) > NAME_MAX or not NAME_RE.fullmatch(name):
+            out.append((f"{base}.name", "must be a lowercase slug of at most 63 characters"))
+        else:
+            names[name] = names.get(name, 0) + 1
+            if names[name] == 2:
+                out.append((f"{base}.name", f"{name} is declared more than once"))
 
         path = entry.get("path")
         if "path" not in entry:
-            out.append(violation(label, "path", "path is required"))
+            out.append((f"{base}.path", "is required"))
         else:
             problem = path_problem(path)
             if problem:
-                out.append(violation(label, "path", f"path {problem}"))
+                out.append((f"{base}.path", problem))
             else:
-                valid_paths[label] = (i, path)
                 for prot, what in protected:
                     if inside(path, prot):
-                        out.append(
-                            violation(label, "path", f"path {path} is inside {prot} ({what})")
-                        )
+                        out.append((f"{base}.path", f"{path} is inside {prot} ({what})"))
                     elif inside(prot, path):
+                        out.append((f"{base}.path", f"{path} contains {prot} ({what})"))
+                for m, other in valid_paths:
+                    if path == other:
+                        out.append((f"{base}.path", f"{path} is also volume[{m}].path"))
+                    elif inside(path, other):
                         out.append(
-                            violation(label, "path", f"path {path} contains {prot} ({what})")
+                            (f"{base}.path", f"{path} is nested in volume[{m}].path ({other})")
                         )
-
-        env = entry.get("env", {})
-        if not isinstance(env, dict):
-            out.append(violation(label, "env", "env must be a table of string values"))
-        else:
-            for var, value in env.items():
-                if not VAR_RE.match(var):
-                    out.append(violation(label, "env", f"variable name {var!r} is not valid"))
-                    continue
-                reason = reserved_reason(var)
-                if reason:
-                    out.append(violation(label, "env", reason))
-                if not isinstance(value, str) or "\0" in value or "\n" in value or "\r" in value:
-                    out.append(
-                        violation(
-                            label,
-                            "env",
-                            f"{var} must be a string without NUL or newline characters",
+                    elif inside(other, path):
+                        out.append(
+                            (f"{base}.path", f"{path} contains volume[{m}].path ({other})")
                         )
-                    )
-                setters.setdefault(var, []).append(label)
+                for mkey, mpath in manager_paths:
+                    if inside(mpath, path):
+                        out.append((f"{base}.path", f"{path} would hide {mkey} ({mpath})"))
+                    elif inside(path, mpath):
+                        out.append((f"{base}.path", f"{path} is inside {mkey} ({mpath})"))
+                valid_paths.append((i, path))
 
-        dirs = entry.get("path_dirs", [])
-        if not isinstance(dirs, list):
-            out.append(violation(label, "path_dirs", "path_dirs must be a list of paths"))
-        else:
-            for d in dirs:
-                problem = path_problem(d)
-                if problem:
-                    out.append(violation(label, "path_dirs", f"path_dirs entry {problem}"))
-                elif label in valid_paths and not inside(d, valid_paths[label][1]):
-                    out.append(
-                        violation(
-                            label,
-                            "path_dirs",
-                            f"path_dirs entry {d} is outside the entry's own path "
-                            f"{valid_paths[label][1]}",
-                        )
-                    )
+        if "env" in entry:
+            env = entry["env"]
+            if not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()):
+                out.append((f"{base}.env", "must be a table of strings"))
+            else:
+                for var, value in env.items():
+                    key = f"{base}.env.{var}"
+                    if not VAR_RE.fullmatch(var):
+                        out.append((key, "is not a valid variable name"))
+                        continue
+                    reason = reserved_reason(var)
+                    if reason:
+                        out.append((key, reason))
+                    if any(c in value for c in "\0\r\n"):
+                        out.append((key, "value must not contain NUL, CR or LF"))
+                    if var in capability_vars:
+                        # Feature 055 (FR-008): a variable a capability recipe sets has one setter.
+                        out.append((key, f"{var} is set by image.capabilities.{capability_vars[var]}"))
+                    if var in ctx_setters:
+                        out.append((key, f"{var} is already set by {ctx_setters[var]}"))
+                    elif var in var_setters and var_setters[var] != i:
+                        out.append((key, f"{var} is already set by volume[{var_setters[var]}]"))
+                    if var not in ctx_setters:
+                        var_setters.setdefault(var, i)
 
-    for var, who in setters.items():
-        distinct = list(dict.fromkeys(who))
-        if len(distinct) > 1:
-            out.append(violation(distinct, "env", f"both set {var}"))
-
-    items = list(valid_paths.items())
-    for a in range(len(items)):
-        for b in range(a + 1, len(items)):
-            (la, (_, pa)), (lb, (_, pb)) = items[a], items[b]
-            if inside(pa, pb) or inside(pb, pa):
-                what = "the same path" if pa == pb else "nested paths"
-                out.append(violation([la, lb], "path", f"{what} ({pa} and {pb})"))
+        if "path_dirs" in entry:
+            dirs = entry["path_dirs"]
+            if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
+                out.append((f"{base}.path_dirs", "must be a list of strings"))
+            else:
+                own = path if "path" in entry and not path_problem(path) else None
+                for k, d in enumerate(dirs, 1):
+                    key = f"{base}.path_dirs[{k}]"
+                    problem = path_problem(d)
+                    if problem:
+                        out.append((key, problem))
+                    elif own is not None and not inside(d, own):
+                        out.append((key, f"{d} is outside the entry's own path {own}"))
     return out
-
-
-def render_violations(path, violations):
-    """Violation lines per contracts/declaration-format.md "Validation output"."""
-    n = len(violations)
-    lines = [f"autonomous: {path}: {n} problem{'' if n == 1 else 's'}"]
-    for v in violations:
-        who = v["entry"]
-        if isinstance(who, (list, tuple)):
-            lines.append(f"autonomous:   entries {', '.join(who)}: {v['reason']}")
-        else:
-            lines.append(f"autonomous:   entry {who}: {v['reason']}")
-    lines.append("autonomous: nothing was started; fix the declaration and retry")
-    return "\n".join(lines)
 
 
 # --- plan ---------------------------------------------------------------------
@@ -418,76 +372,6 @@ def write_private(path, text):
     os.replace(tmp, path)
 
 
-# --- starter ------------------------------------------------------------------
-
-
-def starter():
-    """The commented starter file written by `volumes --init` (no active entries)."""
-    reserved = ", ".join(RESERVED_VARIABLES)
-    return f"""\
-# Persistent volumes for this target (autonomous feature 041).
-#
-# This file lives on the host only. It is never mounted into a container, so
-# agent sessions cannot read or edit it. Each [[volume]] becomes a named Docker
-# volume for this target; it survives stop/start and image rebuilds.
-#
-# Rules (every violation is reported and nothing starts until all are fixed):
-#   name       lowercase slug (a-z, 0-9, '-'), at most 63 characters, unique
-#   path       absolute container path, normalized; not the target repo, the
-#              worktree root, the state root, /workspace, /app or the agent
-#              configuration; entries may not nest inside one another
-#   env        optional table of variables set for every session; values are
-#              literal strings (no $VAR expansion); one entry per variable
-#   path_dirs  optional absolute directories inside this entry's path, put in
-#              front of PATH in declaration order
-#
-# Reserved variables (refused): AUTONOMOUS_*, RELEASE_*, {reserved}
-#
-# Put mounts under /var/lib/autonomous/volumes/<name>. Use `scripts/autonomous
-# reset-cache --target <repo>` to empty volumes, `stop --purge` to remove them.
-
-# --- Rust ---------------------------------------------------------------------
-# [[volume]]
-# name = "rust-toolchains"
-# path = "/var/lib/autonomous/volumes/rust-toolchains"
-# path_dirs = ["/var/lib/autonomous/volumes/rust-toolchains/cargo/bin"]
-# [volume.env]
-# RUSTUP_HOME = "/var/lib/autonomous/volumes/rust-toolchains/rustup"
-# CARGO_HOME = "/var/lib/autonomous/volumes/rust-toolchains/cargo"
-#
-# [[volume]]
-# name = "cargo-target"
-# path = "/var/lib/autonomous/volumes/cargo-target"
-# env = {{ CARGO_TARGET_DIR = "/var/lib/autonomous/volumes/cargo-target" }}
-
-# --- Node + pnpm --------------------------------------------------------------
-# [[volume]]
-# name = "pnpm-store"
-# path = "/var/lib/autonomous/volumes/pnpm-store"
-# path_dirs = ["/var/lib/autonomous/volumes/pnpm-store/bin"]
-# [volume.env]
-# PNPM_HOME = "/var/lib/autonomous/volumes/pnpm-store/bin"
-# npm_config_store_dir = "/var/lib/autonomous/volumes/pnpm-store/store"
-
-# --- Elixir -------------------------------------------------------------------
-# [[volume]]
-# name = "mix-build"
-# path = "/var/lib/autonomous/volumes/mix-build"
-# [volume.env]
-# MIX_BUILD_PATH = "/var/lib/autonomous/volumes/mix-build/_build"
-# MIX_DEPS_PATH = "/var/lib/autonomous/volumes/mix-build/deps"
-
-# --- Python -------------------------------------------------------------------
-# [[volume]]
-# name = "python-env"
-# path = "/var/lib/autonomous/volumes/python-env"
-# path_dirs = ["/var/lib/autonomous/volumes/python-env/venv/bin"]
-# [volume.env]
-# VIRTUAL_ENV = "/var/lib/autonomous/volumes/python-env/venv"
-# PIP_CACHE_DIR = "/var/lib/autonomous/volumes/python-env/pip-cache"
-"""
-
-
 # --- select -------------------------------------------------------------------
 
 
@@ -503,54 +387,7 @@ def select(entries, names):
     return [n for n in declared if n in names], unknown
 
 
-# --- CLI ----------------------------------------------------------------------
-
-
-def build_parser():
-    p = argparse.ArgumentParser(prog="volumes.py", description=__doc__)
-    sub = p.add_subparsers(dest="command", required=True)
-    for name in ("plan", "show", "init", "select"):
-        sp = sub.add_parser(name)
-        sp.add_argument("--declaration", required=True, help="path of volumes.toml")
-        if name in ("plan", "show"):
-            sp.add_argument("--context", default="{}", help="instance context (JSON)")
-        if name == "plan":
-            sp.add_argument("--write-overlay", help="write the Compose overlay to this path")
-            sp.add_argument(
-                "--records",
-                action="store_true",
-                help="print tab-separated records for the wrapper instead of JSON",
-            )
-        if name == "show":
-            sp.add_argument("--present", default="[]", help="JSON list of present docker volume names")
-        if name == "select":
-            sp.add_argument("--volume", action="append", default=[])
-    return p
-
-
-def load_entries(path):
-    """Entries of the declaration at `path`; a missing file declares nothing."""
-    if not os.path.exists(path):
-        return []
-    with open(path, encoding="utf-8") as f:
-        return parse(f.read(), path)
-
-
-def cmd_plan(args):
-    ctx = json.loads(args.context)
-    entries = load_entries(args.declaration)
-    violations = validate(entries, ctx)
-    if violations:
-        print(render_violations(args.declaration, violations), file=sys.stderr)
-        return EXIT_USAGE
-    result = plan(entries, ctx, args.declaration)
-    if args.write_overlay and "overlay" in result:
-        write_private(args.write_overlay, json.dumps(result["overlay"], indent=2) + "\n")
-    if args.records:
-        print_records(result)
-    else:
-        print(json.dumps(result))
-    return 0
+# --- records ------------------------------------------------------------------
 
 
 def plural(n, word):
@@ -576,91 +413,6 @@ def print_records(result):
         print(f"notice\t{notice}")
 
 
-def cmd_select(args):
-    entries = load_entries(args.declaration)
-    problems = name_violations(entries)
-    if problems:
-        print(render_violations(args.declaration, problems), file=sys.stderr)
-        return EXIT_USAGE
-    selected, unknown = select(entries, args.volume)
-    if unknown:
-        declared = ", ".join(e["name"] for e in entries) or "none"
-        for n in unknown:
-            print(f"autonomous: volume {n} is not declared; declared: {declared}", file=sys.stderr)
-        return EXIT_USAGE
-    for n in selected:
-        print(n)
-    return 0
-
-
-def cmd_init(args):
-    if os.path.exists(args.declaration):
-        print(f"autonomous: {args.declaration} already exists; not changed")
-        return 1
-    write_private(args.declaration, starter())
-    print(f"autonomous: wrote {args.declaration}")
-    return 0
-
-
-def cmd_show(args):
-    ctx = json.loads(args.context)
-    path = args.declaration
-    if not os.path.exists(path):
-        print(f"autonomous: declaration {path}")
-        print("autonomous: no declaration (create one with --init)")
-        return 0
-    entries = load_entries(path)
-    present = set(json.loads(args.present))
-    segment = ctx.get("segment", "")
-    print(f"autonomous: declaration {path}")
-    declared = set()
-    for e in entries:
-        name = str(e.get("name", "?"))
-        docker = volume_name(segment, name)
-        declared.add(docker)
-        state = "present" if docker in present else "absent"
-        print(f"autonomous: volume {name}  {e.get('path', '?')}  {state}")
-        for key, value in (e.get("env") or {}).items():
-            print(f"autonomous:   {key}={value}")
-        for d in e.get("path_dirs") or []:
-            print(f"autonomous:   PATH += {d}")
-    for docker in sorted(present - declared):
-        short = docker.split("_vol-", 1)[-1]
-        print(
-            f"autonomous: volume {short}  kept, not declared — "
-            f"remove with: docker volume rm {docker}"
-        )
-    violations = validate(entries, ctx)
-    if violations:
-        print(render_violations(path, violations))
-        return EXIT_USAGE
-    n = len(entries)
-    print(f"autonomous: declaration valid ({n} volume{'' if n == 1 else 's'})")
-    return 0
-
-
-def main(argv=None):
-    args = build_parser().parse_args(argv)
-    problem = check_python()
-    if problem:
-        where = getattr(args, "declaration", None) or sys.argv[0]
-        print(f"autonomous: {where} needs {problem}", file=sys.stderr)
-        return EXIT_USAGE
-    try:
-        if args.command == "plan":
-            return cmd_plan(args)
-        if args.command == "init":
-            return cmd_init(args)
-        if args.command == "show":
-            return cmd_show(args)
-        if args.command == "select":
-            return cmd_select(args)
-    except Malformed as e:
-        print(f"autonomous: {e}", file=sys.stderr)
-        return EXIT_USAGE
-    print(f"autonomous: volumes {args.command}: not implemented yet", file=sys.stderr)
-    return 1
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    print("autonomous: volumes.py is a library; use target_file.py volumes", file=sys.stderr)
+    sys.exit(EXIT_USAGE)

@@ -132,8 +132,13 @@ defmodule Autonomous.Web.SessionStatus do
   defp fold(s, %ConversationEntry{kind: :thinking} = e),
     do: assistant_side(s, e.body["message_id"])
 
+  defp fold(s, %ConversationEntry{kind: :text}),
+    do: %{assistant_side(s, nil) | activity: {:responding}}
+
+  defp fold(s, %ConversationEntry{kind: :permission}), do: s
+
   defp fold(s, %ConversationEntry{kind: :tool_call} = e) do
-    id = e.body["tool_use_id"]
+    id = e.body["call_id"] || e.body["tool_use_id"]
     name = e.body["name"] || "tool"
     s = assistant_side(s, nil)
     open = if id, do: Map.put(s.open_calls, id, name), else: s.open_calls
@@ -142,7 +147,7 @@ defmodule Autonomous.Web.SessionStatus do
   end
 
   defp fold(s, %ConversationEntry{kind: :tool_result} = e) do
-    open = Map.delete(s.open_calls, e.body["tool_use_id"])
+    open = Map.delete(s.open_calls, e.body["call_id"] || e.body["tool_use_id"])
     s = %{s | open_calls: open, side: :user}
 
     case next_open(open) do
@@ -154,6 +159,21 @@ defmodule Autonomous.Web.SessionStatus do
   # Streamed per-message usage (feature 043, R2/R6). Per message the latest value
   # of each field wins (deltas are cumulative); a new `message_start` closes the
   # scope's previous message. Cache fields are kept but not in the figure.
+  # Format 3: one `usage` entry carries the counts the agent reported (and the cost, when
+  # it did); each adds to the totals.
+  defp fold(s, %ConversationEntry{kind: :usage, body: body}) when not is_map_key(body, "event") do
+    fields = Map.take(body, @usage_fields)
+    usage = %{s.usage | done: close_message(s.usage.done, fields)}
+
+    %{
+      s
+      | usage: usage,
+        input_tokens: total(usage, "input_tokens"),
+        output_tokens: total(usage, "output_tokens"),
+        cost_usd: add_cost(s.cost_usd, body["cost_usd"])
+    }
+  end
+
   defp fold(s, %ConversationEntry{kind: :usage, body: body}) do
     scope = body["parent_tool_use_id"] || :main
     fields = Map.take(body, @usage_fields)
@@ -292,6 +312,9 @@ defmodule Autonomous.Web.SessionStatus do
 
   defp result_error(%{"is_error" => true} = body), do: body["error"] || "no reason given"
   defp result_error(_body), do: nil
+
+  defp add_cost(total, cost) when is_number(cost), do: (total || 0) + cost
+  defp add_cost(total, _cost), do: total
 
   defp int(n) when is_integer(n), do: n
   defp int(n) when is_float(n), do: round(n)

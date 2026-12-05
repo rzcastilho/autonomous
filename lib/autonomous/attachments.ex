@@ -134,22 +134,23 @@ defmodule Autonomous.Attachments do
   prompt is byte-identical. Only `stored_name`/`media_type`/size are rendered,
   never `original_name`.
   """
-  @spec prompt_block(Feature.t(), atom()) :: String.t()
-  def prompt_block(%Feature{attachments: []}, _phase), do: ""
-  def prompt_block(%Feature{attachments: nil}, _phase), do: ""
+  @spec prompt_block(Feature.t(), atom(), String.t() | nil) :: String.t()
+  def prompt_block(feature, phase, harness \\ nil)
+  def prompt_block(%Feature{attachments: []}, _phase, _harness), do: ""
+  def prompt_block(%Feature{attachments: nil}, _phase, _harness), do: ""
 
-  def prompt_block(%Feature{attachments: manifest} = feature, phase) do
+  def prompt_block(%Feature{attachments: manifest} = feature, phase, harness) do
     list =
       Enum.map_join(manifest, "\n", fn %Attachment{} = a ->
         "- #{Attachment.location(feature, a)} (#{a.media_type}, #{Attachment.format_size(a.size)})"
       end)
 
-    common = String.replace(Prompts.load("attachments"), "{{LIST}}", list)
+    common = String.replace(Prompts.render("attachments", harness), "{{LIST}}", list)
 
     extra =
       case phase do
-        :specify -> "\n" <> Prompts.load("attachments_specify")
-        :clarify -> "\n" <> Prompts.load("attachments_clarify")
+        :specify -> "\n" <> Prompts.render("attachments_specify", harness)
+        :clarify -> "\n" <> Prompts.render("attachments_clarify", harness)
         _ -> ""
       end
 

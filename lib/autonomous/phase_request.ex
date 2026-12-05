@@ -1,6 +1,6 @@
 defmodule Autonomous.PhaseRequest do
   @moduledoc """
-  Pure builder: `(feature, phase)` → `%Jido.Harness.RunRequest{}`.
+  Pure builder: `(feature, phase)` → `%Autonomous.SessionRequest{}`.
 
   Keeps request construction side-effect free (no IO, no CLI) so it is fully
   unit-testable. The prompt invokes the Spec Kit command by its **slash name**
@@ -9,55 +9,28 @@ defmodule Autonomous.PhaseRequest do
   Spec Kit command (`clarify` reviewer, `converge`) use the versioned prompt
   packs in `priv/prompts/`.
 
-  Permissions are set as **first-class RunRequest fields** (`permission_mode`,
-  `allowed_tools`, `disallowed_tools`) — Phase 0 confirmed the adapter
-  forwards them. 039: there is one containment behaviour — every phase,
-  remediation and describe session gets `:bypass_permissions`, the full tool
-  set, and only the headless exclusions; the container (`scripts/autonomous`)
-  is the outer boundary.
+  The request carries no permission, tool-list, turn-limit or settings field (065):
+  the v3 harness has none of them. Every session runs unattended; the orchestrator
+  answers permission requests (`Autonomous.Harness.Permission`) and the container
+  (`scripts/autonomous`) is the outer boundary. The shell timeouts and the session
+  `PATH` travel in `SessionRequest.env`.
   """
 
-  alias Jido.Harness.RunRequest
-
   alias Autonomous.{
-    AgentRoot,
     Config,
     ContainerEngine,
     Feature,
+    HarnessCatalog,
+    HarnessDescription,
     Layout,
     Prompts,
-    SdkProxy,
+    SessionPath,
+    SessionRequest,
     ShellTimeouts,
     Worktree
   }
 
   alias Autonomous.TaskPlan.TaskPhase
-
-  @slash %{
-    specify: "/speckit-specify",
-    plan: "/speckit-plan",
-    tasks: "/speckit-tasks",
-    analyze: "/speckit-analyze",
-    implement: "/speckit-implement"
-  }
-
-  # Tools every headless phase must never reach, regardless of `allowed_tools`
-  # (which only pre-approves; it does not hide). `Agent`/`Task` background work
-  # into a subagent and let the model end its turn "waiting on results" —
-  # headless, ending the turn ends the session and the subagent dies with it
-  # (the incomplete-session gate then fails the phase). `ScheduleWakeup` is the
-  # interactive `/loop` scheduler, meaningless in a one-shot session. `Monitor`
-  # (032) is the background watcher a model reaches for after a command is moved
-  # to the background — the exact stall shape the headless session cannot survive.
-  @headless_disallowed ~w(Agent Task ScheduleWakeup Monitor)
-
-  # The full tool set every session gets (039; the former `permissive` set,
-  # 030 FR-005–FR-007). Pre-approved via `--allowedTools` so the headless CLI
-  # runs them non-interactively — Bash is required because the Spec Kit phase
-  # scripts (`.specify/scripts/*.sh`) run under Bash. The FR-008 exclusions
-  # (`Agent`/`Task`/`ScheduleWakeup`, and `Monitor`, 032) are the only thing
-  # disallowed.
-  @allowed_tools ~w(Read Write Edit MultiEdit NotebookEdit Bash Grep Glob WebFetch WebSearch)
 
   @doc """
   Build the RunRequest for `feature` at `phase`.
@@ -65,7 +38,6 @@ defmodule Autonomous.PhaseRequest do
   Options:
     * `:cwd` — working directory (defaults to `Config.repo/0`; in a real run this
       is the feature worktree, supplied by the runner in Phase 3).
-    * `:session_id` — resume an existing Claude session (nil = fresh).
     * `:resume_prompt` — operator's free-text guidance for a resumed phase;
       appended as a trailing section to the built prompt. `nil`/blank = no-op.
     * `:layout` — the run's resolved `%Layout{}` (FR-011), used to resolve the
@@ -88,46 +60,40 @@ defmodule Autonomous.PhaseRequest do
     * `:deadline_ms` — (032) the wall-clock deadline `PhaseSession.reduce/2` will
       enforce for this session; the Bash timeouts are derived from it
       (`ShellTimeouts.for_deadline/1`). Defaults to `Config.phase_timeout/0`.
-    * `:agent_root` — (037) boolean, default `AgentRoot.advertised?/0`. `true` adds
-      the `AUTONOMOUS_CONTAINER`/`AUTONOMOUS_AGENT_ROOT` markers to the launch env
-      and appends the agent-root note to the `:implement` and `:converge` prompts
-      (after the scope/headless rule, before resume/clarify/background-retry).
-      `false` leaves the request byte-identical to pre-037.
     * `:container_engine` — (046) boolean, default `ContainerEngine.advertised?/0`.
       `true` appends the container-engine note to the `:implement` and `:converge`
-      prompts, right after the agent-root note (before resume/clarify/background-
+      prompts, right after the fixed-environment note (before resume/clarify/background-
       retry). `false` leaves the request byte-identical to pre-046. The launch env
       never changes: sessions inherit `DOCKER_HOST` from the container.
-    * `:stderr_collector` — (036) pid of a `WorkspaceTrust.Collector`; the session's
-      CLI stderr callback (installed by `SdkProxy`) forwards untrusted-workspace
-      lines to it. `nil`/absent = lines are only logged.
+    * `:harness` — (066) the catalog name of the harness the session runs on (default: the
+      built-in default). The skill invocation, the tool words of every prompt pack and the
+      default model come from its description; the request carries it as `harness`.
   """
-  @spec build(Feature.t(), atom(), keyword()) :: RunRequest.t()
+  @spec build(Feature.t(), atom(), keyword()) :: SessionRequest.t()
   def build(%Feature{} = feature, phase, opts \\ []) when is_atom(phase) do
     layout = Keyword.get(opts, :layout)
-    agent_root = Keyword.get_lazy(opts, :agent_root, &AgentRoot.advertised?/0)
-    opts = Keyword.put(opts, :agent_root, agent_root)
     container_engine = Keyword.get_lazy(opts, :container_engine, &ContainerEngine.advertised?/0)
+    harness = harness(opts)
 
-    %{
+    SessionRequest.new!(
       prompt:
         feature
-        |> prompt(phase, layout)
-        |> apply_scope(phase, Keyword.get(opts, :scope))
-        |> append_agent_root(phase, agent_root)
+        |> prompt(phase, layout, harness)
+        |> apply_scope(phase, Keyword.get(opts, :scope), harness)
+        |> append_fixed_environment(phase)
         |> append_container_engine(phase, container_engine)
-        |> append_attachments(feature, phase)
+        |> append_attachments(feature, phase, harness)
+        |> append_issue(feature, phase)
         |> append_resume_prompt(Keyword.get(opts, :resume_prompt))
         |> append_clarify_answers(Keyword.get(opts, :clarify_answers))
         |> append_background_retry(Keyword.get(opts, :background_retry)),
       cwd: Keyword.get(opts, :cwd, Config.repo()),
-      model: Config.model_for(phase),
-      metadata: session_metadata(opts)
-    }
-    |> maybe_put(:max_turns, max_turns(phase))
-    |> maybe_put(:session_id, Keyword.get(opts, :session_id))
-    |> Map.merge(permissions())
-    |> RunRequest.new!()
+      model: Config.model_for(phase, harness),
+      env: session_env(opts),
+      deadline_ms: deadline_ms(opts),
+      phase: phase,
+      harness: harness
+    )
   end
 
   @doc """
@@ -142,65 +108,126 @@ defmodule Autonomous.PhaseRequest do
     * `:prompt` — the operator's verbatim remediation instruction, appended
       after a short framing header.
     * `:deadline_ms` — (032) same as `build/3`.
-    * `:stderr_collector` — (036) same as `build/3`.
+    * `:harness` — (066) same as `build/3`.
 
-  No `session_id` (fresh session, like every phase).
+  Always a fresh session, like every phase.
   """
-  @spec build_remediation(Feature.t(), String.t(), keyword()) :: RunRequest.t()
+  @spec build_remediation(Feature.t(), String.t(), keyword()) :: SessionRequest.t()
   def build_remediation(%Feature{} = feature, model, opts \\ []) when is_binary(model) do
     layout = Keyword.get(opts, :layout)
-    opts = Keyword.put_new_lazy(opts, :agent_root, &AgentRoot.advertised?/0)
+    harness = harness(opts)
 
-    %{
+    SessionRequest.new!(
       prompt:
         remediation_prompt(feature, layout, Keyword.get(opts, :prompt))
-        |> append_attachments(feature, :remediation),
+        |> append_fixed_environment(:remediation)
+        |> append_attachments(feature, :remediation, harness)
+        |> append_issue(feature, :remediation),
       cwd: Keyword.get(opts, :cwd, Config.repo()),
       model: model,
-      metadata: session_metadata(opts)
-    }
-    |> Map.merge(permissions())
-    |> RunRequest.new!()
+      env: session_env(opts),
+      deadline_ms: deadline_ms(opts),
+      phase: :remediation,
+      harness: harness
+    )
   end
-
-  # 032: the Bash timeouts travel on two channels — the launch env and an inline
-  # `--settings` JSON — so a target's own settings cannot silently drop them
-  # (contracts/session-timeouts.md §2–§3). 039: no orchestration/profile markers
-  # — the hook that read them is gone; only agent-root markers remain (037).
-  defp session_metadata(opts) do
-    timeouts =
-      (Keyword.get(opts, :deadline_ms) || Config.phase_timeout())
-      |> ShellTimeouts.for_deadline()
-
-    %{
-      "claude" => %{
-        env:
-          timeouts
-          |> Map.merge(AgentRoot.session_env(Keyword.get(opts, :agent_root, false)))
-          |> put_collector(Keyword.get(opts, :stderr_collector)),
-        settings: Jason.encode!(%{"env" => timeouts})
-      }
-    }
-  end
-
-  # 036 — the adapter drops `:stderr`, so the session's collector rides in the env
-  # to `Autonomous.SdkProxy`, which strips it before the CLI launches.
-  defp put_collector(env, nil), do: env
-  defp put_collector(env, pid), do: Map.put(env, SdkProxy.env_key(), SdkProxy.encode(pid))
 
   @doc """
-  Add the 040 conversation marker (the recorder pid) to the request's launch
-  env. `Autonomous.SdkProxy` strips it before the CLI starts.
-  """
-  @spec put_conversation(RunRequest.t(), pid()) :: RunRequest.t()
-  def put_conversation(%RunRequest{} = request, pid) when is_pid(pid) do
-    claude = Map.get(request.metadata || %{}, "claude", %{})
-    env = Map.put(Map.get(claude, :env, %{}), SdkProxy.conversation_key(), SdkProxy.encode(pid))
+  Build the RunRequest for an `init` session (feature 061): an agent writes the
+  first `.autonomous.toml` in a dedicated worktree. Pure; the prompt is the
+  static `init` pack plus the embedded schema, with nothing derived from the
+  target (FR-007).
 
-    %{
-      request
-      | metadata: Map.put(request.metadata || %{}, "claude", Map.put(claude, :env, env))
-    }
+  Options: `:cwd` (the init worktree, required), `:attempt` (1 or 2, default 1),
+  `:fork` and `:feedback` (required on attempt 2: the fork sha and the failed
+  check's text, the only variable content of any `init` prompt),
+  `:deadline_ms` (as `build/3`).
+
+  The model is the `:model` option (`init --model`, 066), else `Config.model_for(:init, harness)`
+  — never read from the target file. `:harness` selects the harness (`init --harness`). Every
+  attempt is a fresh session. The fixed-environment and container-engine notes are
+  not appended.
+  """
+  @spec build_init(keyword()) :: SessionRequest.t()
+  def build_init(opts) when is_list(opts) do
+    cwd = Keyword.fetch!(opts, :cwd)
+    harness = harness(opts)
+
+    SessionRequest.new!(
+      prompt: init_prompt(Keyword.get(opts, :attempt, 1), opts),
+      cwd: cwd,
+      model: Keyword.get(opts, :model) || Config.model_for(:init, harness),
+      env: session_env(opts),
+      deadline_ms: deadline_ms(opts),
+      phase: :init,
+      harness: harness
+    )
+  end
+
+  defp init_prompt(1, opts) do
+    Prompts.load("init") <>
+      "\n\n---\n" <> Prompts.load("init_schema") <> headless_rule(harness(opts))
+  end
+
+  # Attempt 2 is attempt 1's prompt plus the retry text. `{{FORK}}` goes in first so the
+  # feedback (which may hold any text) is never itself substituted.
+  defp init_prompt(2, opts) do
+    fork = Keyword.fetch!(opts, :fork)
+    feedback = Keyword.fetch!(opts, :feedback)
+
+    retry =
+      Prompts.load("init_retry")
+      |> String.replace("{{FORK}}", fn _ -> fork end)
+      |> String.replace("{{FEEDBACK}}", fn _ -> fenced(feedback) end)
+
+    init_prompt(1, opts) <> "\n\n---\n" <> retry
+  end
+
+  # A fence longer than any backtick run in the text, so the block cannot be closed early.
+  defp fenced(text) do
+    text = String.trim_trailing(text, "\n")
+
+    longest =
+      ~r/`+/
+      |> Regex.scan(text)
+      |> Enum.map(fn [run] -> String.length(run) end)
+      |> Enum.max(fn -> 0 end)
+
+    fence = String.duplicate("`", max(3, longest + 1))
+    fence <> "\n" <> text <> "\n" <> fence
+  end
+
+  # The catalog name of the harness a request is built for (066).
+  defp harness(opts), do: Keyword.get(opts, :harness) || HarnessCatalog.default_name()
+
+  # The skill invocation of `command` for `harness`: the description's template.
+  defp invoke(harness, command),
+    do: harness |> HarnessCatalog.fetch!() |> HarnessDescription.invocation(command)
+
+  defp deadline_ms(opts), do: Keyword.get(opts, :deadline_ms) || Config.phase_timeout()
+
+  # 032: the Bash timeouts derive from the session's own deadline (`ShellTimeouts`) and
+  # travel in the request env (065: the v3 harness has no inline `--settings`; whether the
+  # env wins over a target's `.claude/settings.json` `env` is a recorded limit, Q4).
+  # Never a publishing, declared-env or run-defaults variable.
+  defp session_env(opts) do
+    opts
+    |> deadline_ms()
+    |> ShellTimeouts.for_deadline()
+    |> put_path()
+  end
+
+  # 053 — declared volume dirs and the target image's manager `path` go first in every
+  # session. The VM re-prepends its own dirs to the inherited `PATH`, so only the launch env
+  # can put them ahead (contracts/session-path.md). Neither variable set: no `PATH` key.
+  defp put_path(env) do
+    vars =
+      Map.new(~w(AUTONOMOUS_VOLUME_PATH AUTONOMOUS_TARGET_PATH PATH), &{&1, System.get_env(&1)})
+
+    case SessionPath.prefixed(vars) do
+      nil -> env
+      path -> Map.put(env, "PATH", path)
+    end
   end
 
   defp remediation_prompt(feature, layout, prompt) do
@@ -220,15 +247,15 @@ defmodule Autonomous.PhaseRequest do
   # feature.json/branch-name — a divergent spec dir silently orphans it, so
   # spec.md gets written but plan/tasks/implementation never do (see
   # specs/001-single-spec-run — manual validation caught this in production).
-  defp prompt(feature, :specify, layout) do
-    "#{@slash.specify} Implement the feature specified in #{breakdown_ref(feature, layout)} " <>
+  defp prompt(feature, :specify, layout, harness) do
+    "#{invoke(harness, :specify)} Implement the feature specified in #{breakdown_ref(feature, layout)} " <>
       "(id #{feature.id}, #{feature.slug}). Use SPECIFY_FEATURE_DIRECTORY=specs/#{Feature.spec_id(feature)}-#{feature.slug}. " <>
       "Use GIT_BRANCH_NAME=#{Worktree.branch_name(feature)} — that branch already exists and is " <>
       "checked out: reuse it (allow existing branch); never create or switch to another branch. " <>
       "Follow the constitution."
   end
 
-  defp prompt(feature, :clarify, layout) do
+  defp prompt(feature, :clarify, layout, _harness) do
     Prompts.load("clarify") <>
       "\n\n---\nFeature under review: #{feature.id} #{feature.slug} " <>
       "(#{breakdown_ref(feature, layout)})."
@@ -239,33 +266,34 @@ defmodule Autonomous.PhaseRequest do
   # early — classically, having dispatched background subagents — leaves a file
   # that looks like output and contains no plan. `priv/prompts/plan.md` states
   # the completion conditions and names the gates that will check them.
-  defp prompt(feature, :plan, _layout) do
+  defp prompt(feature, :plan, _layout, harness) do
     case Config.plan_stack() do
       [] ->
-        "#{@slash.plan}\n\n" <> Prompts.load("plan")
+        "#{invoke(harness, :plan)}\n\n" <> Prompts.load("plan")
 
       stack ->
-        "#{@slash.plan} Preferred stack: #{Enum.join(stack, ", ")}. " <>
+        "#{invoke(harness, :plan)} Preferred stack: #{Enum.join(stack, ", ")}. " <>
           feature_tag(feature) <> "\n\n" <> Prompts.load("plan")
     end
   end
 
-  defp prompt(_feature, :tasks, _layout), do: @slash.tasks
+  defp prompt(_feature, :tasks, _layout, harness), do: invoke(harness, :tasks)
 
-  defp prompt(_feature, :analyze, _layout), do: "#{@slash.analyze}\n\n" <> Prompts.load("analyze")
+  defp prompt(_feature, :analyze, _layout, harness),
+    do: "#{invoke(harness, :analyze)}\n\n" <> Prompts.load("analyze")
 
-  defp prompt(_feature, :implement, _layout), do: @slash.implement
+  defp prompt(_feature, :implement, _layout, harness), do: invoke(harness, :implement)
 
-  defp prompt(feature, :converge, _layout),
-    do: Prompts.load("converge") <> headless_rule() <> "\n\n" <> feature_tag(feature)
+  defp prompt(feature, :converge, _layout, harness),
+    do: Prompts.load("converge") <> headless_rule(harness) <> "\n\n" <> feature_tag(feature)
 
-  defp prompt(feature, :describe, layout) do
-    Prompts.load("describe") <>
+  defp prompt(feature, :describe, layout, harness) do
+    Prompts.render("describe", harness) <>
       "\n\n---\nFeature just built: #{feature.id} #{feature.slug} " <>
       "(#{breakdown_ref(feature, layout)})."
   end
 
-  defp prompt(_feature, phase, _layout) do
+  defp prompt(_feature, phase, _layout, _harness) do
     raise ArgumentError, "no prompt defined for phase #{inspect(phase)}"
   end
 
@@ -274,14 +302,14 @@ defmodule Autonomous.PhaseRequest do
   # and `nil` (the FR-004 fallback / absent-option case) are also no-ops, so
   # the built prompt stays byte-identical to today's bare `/speckit-implement`
   # (SC-005).
-  defp apply_scope(prompt, :implement, {:task_phase, %TaskPhase{} = tp}),
-    do: prompt <> task_phase_block(tp) <> headless_rule()
+  defp apply_scope(prompt, :implement, {:task_phase, %TaskPhase{} = tp}, harness),
+    do: prompt <> task_phase_block(tp) <> headless_rule(harness)
 
-  defp apply_scope(prompt, :implement, {:sweep, tasks}),
-    do: prompt <> sweep_block(tasks) <> headless_rule()
+  defp apply_scope(prompt, :implement, {:sweep, tasks}, harness),
+    do: prompt <> sweep_block(tasks) <> headless_rule(harness)
 
-  defp apply_scope(prompt, :implement, :whole_list), do: prompt <> headless_rule()
-  defp apply_scope(prompt, _phase, _scope), do: prompt
+  defp apply_scope(prompt, :implement, :whole_list, harness), do: prompt <> headless_rule(harness)
+  defp apply_scope(prompt, _phase, _scope, _harness), do: prompt
 
   # The "[X] immediately, do not batch" clause is load-bearing, not style:
   # `ChunkRunner` measures progress purely as the checked-task count moving
@@ -314,16 +342,19 @@ defmodule Autonomous.PhaseRequest do
 
   # 032: versioned headless rule (contracts/prompt-and-tools.md §1), appended only
   # to the implement scopes and converge — every other prompt stays byte-identical.
-  defp headless_rule, do: "\n\n---\n" <> String.trim_trailing(Prompts.load("headless_rule"))
+  defp headless_rule(harness),
+    do: "\n\n---\n" <> String.trim_trailing(Prompts.render("headless_rule", harness))
 
-  # 037 — only the phases that build and run the target's tests learn about agent
-  # root; every other prompt stays byte-identical.
-  defp append_agent_root(prompt, phase, true) when phase in [:implement, :converge],
-    do: prompt <> AgentRoot.prompt_note(true)
+  # 063 — the fixed-environment note (contracts/session-prompt.md), unconditional, only
+  # for the sessions that build and run the target: implement, converge and both
+  # remediation builders. Every other prompt stays byte-identical.
+  defp append_fixed_environment(prompt, phase)
+       when phase in [:implement, :converge, :remediation],
+       do: prompt <> "\n\n" <> String.trim_trailing(Prompts.load("fixed_environment"))
 
-  defp append_agent_root(prompt, _phase, _agent_root), do: prompt
+  defp append_fixed_environment(prompt, _phase), do: prompt
 
-  # 046 — same scope as agent root: only the phases that build and run the target's
+  # 046 — same scope as the fixed-environment note: only the phases that build and run the target's
   # tests learn about the engine; every other prompt stays byte-identical.
   defp append_container_engine(prompt, phase, true) when phase in [:implement, :converge],
     do: prompt <> ContainerEngine.prompt_note(true)
@@ -331,8 +362,12 @@ defmodule Autonomous.PhaseRequest do
   defp append_container_engine(prompt, _phase, _container_engine), do: prompt
 
   # 047: every session is told about the operator's attachments (`""` when none).
-  defp append_attachments(prompt, feature, phase),
-    do: prompt <> Autonomous.Attachments.prompt_block(feature, phase)
+  defp append_attachments(prompt, feature, phase, harness),
+    do: prompt <> Autonomous.Attachments.prompt_block(feature, phase, harness)
+
+  # 051: a feature started from a GitHub issue says so in every session (`""` when not).
+  defp append_issue(prompt, feature, phase),
+    do: prompt <> Autonomous.Issue.prompt_block(feature, phase)
 
   # Blank (nil/""/whitespace-only) guidance leaves the prompt byte-identical to
   # the no-opt build — only a non-blank string gets the trailing section.
@@ -386,21 +421,4 @@ defmodule Autonomous.PhaseRequest do
   end
 
   defp feature_tag(%Feature{id: id, slug: slug}), do: "Feature #{id} (#{slug})."
-
-  # ---- per-phase knobs ----------------------------------------------------
-
-  defp max_turns(:implement), do: Config.implement_max_turns()
-  defp max_turns(_), do: nil
-
-  # 039: one permission set for every phase, remediation and describe session.
-  defp permissions do
-    %{
-      permission_mode: :bypass_permissions,
-      allowed_tools: @allowed_tools,
-      disallowed_tools: @headless_disallowed
-    }
-  end
-
-  defp maybe_put(map, _key, nil), do: map
-  defp maybe_put(map, key, value), do: Map.put(map, key, value)
 end

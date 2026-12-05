@@ -1,7 +1,7 @@
 defmodule Autonomous.Coordinator do
   @moduledoc """
   Run-level control plane. Holds the backlog and per-feature statuses, releases
-  features in dependency-and-cap-respecting waves, reacts to each feature's
+  one feature at a time in `Release.order/1` order, reacts to each feature's
   terminal notification, and emits a final report when the run drains.
 
   ## Design note (deviation from the plan's "Jido agent + actions")
@@ -53,7 +53,7 @@ defmodule Autonomous.Coordinator do
 
   use GenServer
 
-  alias Autonomous.{Feature, Ledger, Release, Store}
+  alias Autonomous.{Feature, HarnessNote, Ledger, Release, Store}
   alias Autonomous.Store.{Health, Query, Writer}
 
   @type status :: Feature.status()
@@ -314,9 +314,24 @@ defmodule Autonomous.Coordinator do
       not_started: ids(grouped, :pending),
       stopped_by: format_stopped(stopped),
       spend: spend(state),
+      spend_kinds: spend_kinds(state),
       advanced_with_findings: advanced_with_findings(state, done),
-      clarify_rounds: clarify_rounds_report(state)
+      clarify_rounds: clarify_rounds_report(state),
+      harnesses: harnesses_report(state)
     }
+  end
+
+  # 066 (FR-010): `%{}` unless some attempt of this run ran on a harness other than the default
+  # (or this Coordinator isn't store-backed), so a Claude-only run's report is unchanged.
+  # Otherwise `%{feature_id => attempts}` for the features that have one.
+  defp harnesses_report(%__MODULE__{run_key: nil}), do: %{}
+
+  defp harnesses_report(%__MODULE__{run_key: run_key}) do
+    run_key
+    |> Query.attempt_harnesses()
+    |> Enum.group_by(& &1.feature_id)
+    |> Enum.filter(fn {_id, attempts} -> HarnessNote.any_non_default?(attempts) end)
+    |> Map.new()
   end
 
   # 029, data-model.md Coordinator report, research.md R15: `%{}` when the
@@ -396,6 +411,7 @@ defmodule Autonomous.Coordinator do
       totals: state.statuses |> Map.values() |> Enum.frequencies(),
       inflight: MapSet.to_list(state.inflight),
       spend: spend(state),
+      spend_kinds: spend_kinds(state),
       finished?: state.finished?,
       report: state.report,
       layout: state.layout,
@@ -426,6 +442,9 @@ defmodule Autonomous.Coordinator do
   # against.
   defp store_unwritable?(%__MODULE__{run_key: nil}), do: false
   defp store_unwritable?(%__MODULE__{run_key: _}), do: Health.failed?()
+
+  defp spend_kinds(%__MODULE__{ledger: nil}), do: %{}
+  defp spend_kinds(%__MODULE__{ledger: ledger}), do: Ledger.shares(ledger)
 
   defp spend(%__MODULE__{ledger: nil}), do: 0.0
   defp spend(%__MODULE__{ledger: ledger}), do: Ledger.spent(ledger)

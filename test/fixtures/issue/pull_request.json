@@ -1,0 +1,13 @@
+{
+  "data": {
+    "repository": {
+      "defaultBranchRef": {
+        "name": "main"
+      },
+      "issueOrPullRequest": {
+        "number": 42,
+        "__typename": "PullRequest"
+      }
+    }
+  }
+}

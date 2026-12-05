@@ -1,71 +1,48 @@
 defmodule Autonomous.FeatureRunnerEngineTest do
   # Feature 046: the end-of-phase container-engine sweep seam in FeatureRunner.
-  # async: false — swaps the global :jido_claude sdk_module and a scenario flag.
+  # async: false — swaps the global fake ACP provider.
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
 
-  alias Autonomous.{Feature, FeatureRunner, RunContext, StubEngineCli, Worktree}
+  alias Autonomous.{FakeAcp, Feature, FeatureRunner, RunContext, StubEngineCli, Worktree}
 
-  # Minimal fake SDK: every phase succeeds, with a few scenario switches.
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
+  # Minimal fake ACP agent: every phase succeeds (leaving its artifacts), with a scenario
+  # switch for the clarify escalation.
+  @clean [%{phase_artifacts: true}, %{text: "Phase completed."}, %{usage: %{cost: 0.10}}]
 
-    def query(prompt, options) do
-      Autonomous.FakeArtifacts.write(prompt, options)
-      text = response_text(prompt, Application.get_env(:autonomous, :test_fake_scenario, :happy))
+  defp use_scenario(kind) do
+    clarify =
+      case kind do
+        :escalate -> "Reviewed.\n\n## NEEDS HUMAN\nProration semantics unspecified."
+        _ -> "Clarified: all ambiguities resolved."
+      end
 
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => text}},
-          raw: %{}
+    FakeAcp.configure(%{
+      sessions: [%{steps: @clean, stop_reason: "end_turn"}],
+      rules: [
+        %{match: "clarify reviewer", steps: [%{text: clarify}]},
+        %{
+          match: "pull-request description",
+          steps: [
+            %{
+              text:
+                ~s|{"commit_message":"feat(001): built","pr_title":"Add","pr_body":"## Summary\\n- built"}|
+            }
+          ]
         },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.10},
-          raw: %{}
+        %{match: "/speckit-analyze", steps: [%{text: ~s({"summary":"clean","findings":[]})}]},
+        %{
+          match: "ready for human PR review",
+          steps: [%{text: "Tests green, committed.\n\n## CONVERGE: READY"}]
         }
       ]
-    end
-
-    defp response_text(prompt, scenario) do
-      cond do
-        String.contains?(prompt, "clarify reviewer") and scenario == :escalate ->
-          "Reviewed.\n\n## NEEDS HUMAN\nProration semantics unspecified."
-
-        String.contains?(prompt, "clarify reviewer") ->
-          "Clarified: all ambiguities resolved."
-
-        String.contains?(prompt, "pull-request description") ->
-          ~s|{"commit_message":"feat(001): built","pr_title":"Add","pr_body":"## Summary\\n- built"}|
-
-        String.contains?(prompt, "/speckit-analyze") ->
-          ~s({"summary":"clean","findings":[]})
-
-        String.contains?(prompt, "ready for human PR review") ->
-          "Tests green, committed.\n\n## CONVERGE: READY"
-
-        true ->
-          "Phase completed."
-      end
-    end
+    })
   end
 
   setup do
-    prev = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
-    Application.put_env(:autonomous, :test_fake_scenario, :happy)
-
-    on_exit(fn ->
-      if prev,
-        do: Application.put_env(:jido_claude, :sdk_module, prev),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-
-      Application.delete_env(:autonomous, :test_fake_scenario)
-    end)
+    use_scenario(:happy)
+    on_exit(&FakeAcp.reset/0)
 
     id = "fr-engine-#{System.unique_integer([:positive])}"
     test = self()
@@ -106,7 +83,6 @@ defmodule Autonomous.FeatureRunnerEngineTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["add", "-A"])
     git!(repo, ["commit", "-q", "-m", "base"])
 
@@ -158,7 +134,7 @@ defmodule Autonomous.FeatureRunnerEngineTest do
   end
 
   test "a gate divert still sweeps the phase that diverted" do
-    Application.put_env(:autonomous, :test_fake_scenario, :escalate)
+    use_scenario(:escalate)
     cli = StubEngineCli.new(&empty/1)
 
     result =
@@ -174,7 +150,10 @@ defmodule Autonomous.FeatureRunnerEngineTest do
 
   test "a failed phase (session death) still sweeps and the run still terminates" do
     cli = StubEngineCli.new(&empty/1)
-    # no worktree artifacts: a dry run against a bare repo fails an artifact gate
+    # no worktree artifacts: a dry run against a bare repo fails an artifact gate (text-only
+    # sessions, so nothing is written outside a worktree)
+    FakeAcp.configure([%{steps: [%{text: "Phase completed."}], stop_reason: "end_turn"}])
+
     result =
       FeatureRunner.run(feature(), phase_timeout: 200, notify: self(), engine: engine(cli))
 

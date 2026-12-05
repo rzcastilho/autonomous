@@ -121,9 +121,20 @@ defmodule Autonomous.Web.TranscriptMarkupTest do
       out = html(input)
       assert Enum.all?(tags(out), &(&1 in @allowed))
 
-      stripped = out |> String.replace(~r/<[^>]*>/, "") |> unescape()
+      # A fence's info string is kept as `data-lang`, not as text (moduledoc), so
+      # count that attribute's value before dropping the tags.
+      stripped =
+        out
+        |> String.replace(~r/ data-lang="([^"]*)">/, ">\\1")
+        |> String.replace(~r/<[^>]*>/, "")
+        |> unescape()
+
       assert letters(stripped) == letters(input)
     end
+  end
+
+  test "an unclosed fence keeps its info string as data-lang and loses no text" do
+    assert html("```4VbCh") == ~s(<pre><code data-lang="4VbCh"></code></pre>)
   end
 
   property "arbitrary binaries never raise and emit only allowed tags" do

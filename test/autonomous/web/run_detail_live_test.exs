@@ -106,6 +106,38 @@ defmodule Autonomous.Web.RunDetailLiveTest do
     assert html =~ "sonnet"
   end
 
+  test "066: every attempt shows its harness beside its model; a pre-066 row reads as Claude Code",
+       %{conn: conn, repo_id: repo_id} do
+    run_id = open(repo_id, ["001"])
+    record_attempt(repo_id, run_id, "001", :specify, 1)
+
+    :ok =
+      Writer.record_phase_attempt({repo_id, run_id}, %{
+        attempt: %{
+          feature_id: "001",
+          phase: :implement,
+          ordinal: 1,
+          step: 2,
+          label: "implement-1",
+          started_at: DateTime.utc_now(),
+          ended_at: DateTime.utc_now(),
+          duration_ms: 10,
+          outcome: :ok,
+          model: "stub-impl",
+          harness: "stub",
+          cost_usd: 0.1,
+          cost_kind: :actual
+        }
+      })
+
+    {:ok, view, _html} = live(conn, "/runs/#{run_id}")
+
+    assert has_element?(view, ~s(tr[data-attempt] td[data-model="sonnet"]))
+    assert has_element?(view, ~s(td[data-harness="claude"]), "Claude Code")
+    assert has_element?(view, ~s(td[data-model="stub-impl"]))
+    assert has_element?(view, ~s(td[data-harness="stub"]), "Stub Harness")
+  end
+
   test "renders both the wave number and the spec number, mono, not allocated when nil", %{
     conn: conn,
     repo_id: repo_id
@@ -143,6 +175,26 @@ defmodule Autonomous.Web.RunDetailLiveTest do
 
     assert html =~ "reason: tasks committed no change"
     assert html =~ "reason: {:missing_artifact, :tasks, &quot;tasks.md&quot;}"
+  end
+
+  test "renders a missing-dependency escalation through Report.format_reason/1 (063)", %{
+    conn: conn,
+    repo_id: repo_id
+  } do
+    run_id = open(repo_id, ["001"])
+
+    :ok =
+      Writer.record_feature_terminal(
+        {repo_id, run_id},
+        "001",
+        :escalated,
+        {:needs_human, {:missing_dependencies, ["libpq-dev", "protoc"]}}
+      )
+
+    {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+
+    assert html =~ "reason: needs human — missing dependencies: libpq-dev, protoc"
+    refute html =~ "missing_dependencies"
   end
 
   test "the phase-row transcript toggle is a text button, not a secondary button (033)", %{
@@ -325,6 +377,55 @@ defmodule Autonomous.Web.RunDetailLiveTest do
     assert html =~ "proceed"
   end
 
+  describe "setting sources (059)" do
+    defp open_with_sources(repo_id, settings, sources) do
+      {:ok, run_id} =
+        Writer.open_run(repo_id, %{
+          features: [],
+          settings: settings,
+          sources: sources,
+          scope: :ad_hoc,
+          layout: %{}
+        })
+
+      run_id
+    end
+
+    test "each recorded setting shows its stored source; pr_base shows none", %{
+      conn: conn,
+      repo_id: repo_id
+    } do
+      run_id =
+        open_with_sources(
+          repo_id,
+          %{"plan_stack" => ["Py"], "clarify_max_rounds" => 2, "pr_base" => "main"},
+          %{"plan_stack" => "file", "clarify_max_rounds" => "run_option"}
+        )
+
+      {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+
+      assert html =~ ~s(data-source="file")
+      assert html =~ ~s(data-source="run_option")
+      assert html =~ "run option"
+      refute html =~ ~s(data-source="live_edit")
+      # pr_base row renders without a data-source label chip
+      [_, pr_base_row] = String.split(html, "<dt>pr_base</dt>", parts: 2)
+      [dd | _] = String.split(pr_base_row, "</dd>", parts: 2)
+      refute dd =~ "data-source-label"
+    end
+
+    test "a pre-v11 record (sources nil) reads every recorded setting as recorded", %{
+      conn: conn,
+      repo_id: repo_id
+    } do
+      run_id = open_with_sources(repo_id, %{"plan_stack" => ["Py"]}, nil)
+      {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+
+      assert html =~ ~s(data-source="recorded")
+      refute html =~ ~s(data-source="file")
+    end
+  end
+
   test "the feature marker renders for a feature advanced past unresolved findings and is absent for a clean one",
        %{conn: conn, repo_id: repo_id} do
     run_id = open(repo_id, ["001", "002"])
@@ -418,6 +519,88 @@ defmodule Autonomous.Web.RunDetailLiveTest do
     run_id = open(repo_id, ["001"])
     {:ok, _view, html} = live(conn, "/runs/#{run_id}")
     refute html =~ "data-attachments"
+  end
+
+  describe "issue row (051)" do
+    defp issue_feature(issue) do
+      %{
+        feature_id: "001",
+        slug: "add-csv-export",
+        path: "specs/001",
+        number: 1,
+        group: :ad_hoc,
+        created_at: DateTime.utc_now(),
+        issue: issue
+      }
+    end
+
+    defp open_with(repo_id, feature) do
+      {:ok, run_id} =
+        Writer.open_run(repo_id, %{
+          features: [feature],
+          settings: %{},
+          scope: :ad_hoc,
+          layout: %{}
+        })
+
+      run_id
+    end
+
+    test "shows #N as a link plus the title, and escapes a hostile title", %{
+      conn: conn,
+      repo_id: repo_id
+    } do
+      run_id =
+        open_with(
+          repo_id,
+          issue_feature(%{
+            number: 42,
+            url: "https://github.com/o/r/issues/42",
+            title: "<script>alert(1)</script>",
+            default_branch: "main"
+          })
+        )
+
+      {:ok, view, html} = live(conn, "/runs/#{run_id}")
+
+      assert html =~ "data-issue"
+      assert html =~ ~s(href="https://github.com/o/r/issues/42")
+      assert html =~ "#42"
+      assert html =~ "issue-title"
+      refute html =~ "<script>alert(1)"
+      assert html =~ "&lt;script&gt;"
+      assert has_element?(view, "[data-issue] a.issue-number", "#42")
+    end
+
+    test "a run without an issue (v9-era record) renders no issue row", %{
+      conn: conn,
+      repo_id: repo_id
+    } do
+      run_id = open_with(repo_id, issue_feature(nil))
+      {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+      refute html =~ "data-issue"
+      refute html =~ "issue-row"
+    end
+
+    test "survives a restart of the view (the link is read from the store)", %{
+      conn: conn,
+      repo_id: repo_id
+    } do
+      run_id =
+        open_with(
+          repo_id,
+          issue_feature(%{
+            number: 7,
+            url: "https://github.com/o/r/issues/7",
+            title: "T",
+            default_branch: "main"
+          })
+        )
+
+      {:ok, _v1, _} = live(conn, "/runs/#{run_id}")
+      {:ok, _v2, html} = live(conn, "/runs/#{run_id}")
+      assert html =~ "#7"
+    end
   end
 
   test "a parked run's header names the stopper and reason, and a never-started feature renders as such",
@@ -697,6 +880,53 @@ defmodule Autonomous.Web.RunDetailLiveTest do
           conversations: conversations
         }
       })
+  end
+
+  defp record_with_cost_kind(repo_id, run_id, phase, kind) do
+    :ok =
+      Writer.record_phase_attempt({repo_id, run_id}, %{
+        attempt: %{
+          feature_id: "001",
+          phase: phase,
+          ordinal: 1,
+          step: 1,
+          label: "#{phase}",
+          started_at: DateTime.utc_now(),
+          ended_at: DateTime.utc_now(),
+          duration_ms: 10,
+          outcome: :ok,
+          model: "sonnet",
+          cost_usd: 1.25,
+          cost_kind: kind
+        }
+      })
+  end
+
+  test "the attempt cost cell carries data-cost-kind and labels non-reported figures (065)", %{
+    conn: conn,
+    repo_id: repo_id
+  } do
+    run_id = open(repo_id, ["001"])
+    record_with_cost_kind(repo_id, run_id, :specify, :actual)
+    record_with_cost_kind(repo_id, run_id, :clarify, :tokens)
+    record_with_cost_kind(repo_id, run_id, :plan, :estimate)
+
+    {:ok, view, _html} = live(conn, "/runs/#{run_id}")
+
+    assert has_element?(view, ~s(tr[data-attempt$="::specify::1"] td[data-cost-kind="actual"]))
+    refute render(view) =~ "reported)"
+
+    assert has_element?(
+             view,
+             ~s(tr[data-attempt$="::clarify::1"] td[data-cost-kind="tokens"]),
+             "from tokens"
+           )
+
+    assert has_element?(
+             view,
+             ~s(tr[data-attempt$="::plan::1"] td[data-cost-kind="estimate"]),
+             "estimate"
+           )
   end
 
   defp ref(id, status, reason \\ nil) do

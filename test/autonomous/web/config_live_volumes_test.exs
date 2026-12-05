@@ -24,7 +24,7 @@ defmodule Autonomous.Web.ConfigLiveVolumesTest do
       "AUTONOMOUS_VOLUMES",
       Jason.encode!(%{
         version: 1,
-        declaration: "/cfg/targets/x/volumes.toml",
+        declaration: "/work/target/.autonomous.toml",
         volumes:
           for {name, path} <- paths do
             %{
@@ -49,6 +49,9 @@ defmodule Autonomous.Web.ConfigLiveVolumesTest do
     assert has_element?(view, ~s([data-volume="cache"]))
     assert has_element?(view, ~s([data-volume="gone"]))
     assert render(view) =~ "as applied at start"
+    assert render(view) =~ "edits to <span class=\"config-instance-id\">.autonomous.toml</span>"
+    assert has_element?(view, "[data-volumes-declaration]", "/work/target/.autonomous.toml")
+    refute render(view) =~ "volumes.toml"
     assert render(view) =~ "BUILD_DIR=#{dir}/b"
 
     html = render_async(view, 3_000)

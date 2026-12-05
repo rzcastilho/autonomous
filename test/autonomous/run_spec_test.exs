@@ -1,5 +1,5 @@
 defmodule Autonomous.RunSpecTest do
-  # async: false — swaps the global :jido_claude sdk_module, :autonomous
+  # async: false — swaps the global fake ACP provider, :autonomous
   # app env (repo/worktree_root), and the fixed-name Coordinator.
   #
   # StoreCase, not a plain Case: these tests drive real facade runs, which record
@@ -8,57 +8,32 @@ defmodule Autonomous.RunSpecTest do
   # test's `run_spec/2` with `{:parked_run, …}`.
   use Autonomous.StoreCase, async: false
 
-  alias Autonomous.{Coordinator, Ledger, RepoIdentity, SingleSpec}
+  alias Autonomous.{Coordinator, FakeAcp, Ledger, RepoIdentity, SingleSpec}
 
-  # Fake SDK, scenario-selected via app env (mirrors feature_runner_test.exs /
-  # facade_e2e_test.exs) — no CLI, no spend, drives every phase deterministically.
-  defmodule FakeSDK do
-    alias ClaudeAgentSDK.Message
+  # Fake ACP agent, scenario-selected per test (`FakeAcp.configure/1`) — no CLI, no spend,
+  # drives every phase deterministically. Sessions leave the phase artifacts the gates read.
+  @clean [%{phase_artifacts: true}, %{text: "Phase completed."}, %{usage: %{cost: 0.05}}]
 
-    def query(prompt, opts) do
-      # Simulate the CLI's file side effects — the artifact gate reads the tree.
-      Autonomous.FakeArtifacts.write(prompt, opts)
-      text = response_text(prompt)
-
-      [
-        %Message{type: :system, subtype: :init, data: %{session_id: "s"}, raw: %{}},
-        %Message{
-          type: :assistant,
-          data: %{session_id: "s", message: %{"content" => text}},
-          raw: %{}
-        },
-        %Message{
-          type: :result,
-          subtype: :success,
-          data: %{session_id: "s", result: text, is_error: false, total_cost_usd: 0.05},
-          raw: %{}
-        }
-      ]
-    end
-
-    defp response_text(prompt) do
-      scenario = Application.get_env(:autonomous, :test_fake_scenario, :happy)
-
-      cond do
-        String.contains?(prompt, "clarify reviewer") ->
-          case scenario do
-            :escalate -> "Reviewed.\n\n## NEEDS HUMAN\nSomething is ambiguous."
-            _ -> "Clarified: no ambiguity remains."
-          end
-
-        String.contains?(prompt, "/speckit-analyze") ->
-          case scenario do
-            :halt ->
-              ~s({"summary":"violation","findings":[{"severity":"critical","title":"bad"}]})
-
-            _ ->
-              ~s({"summary":"clean","findings":[]})
-          end
-
-        true ->
-          "Phase completed."
+  defp use_scenario(kind) do
+    clarify =
+      case kind do
+        :escalate -> "Reviewed.\n\n## NEEDS HUMAN\nSomething is ambiguous."
+        _ -> "Clarified: no ambiguity remains."
       end
-    end
+
+    analyze =
+      case kind do
+        :halt -> ~s({"summary":"violation","findings":[{"severity":"critical","title":"bad"}]})
+        _ -> ~s({"summary":"clean","findings":[]})
+      end
+
+    FakeAcp.configure(%{
+      sessions: [%{steps: @clean, stop_reason: "end_turn"}],
+      rules: [
+        %{match: "clarify reviewer", steps: [%{text: clarify}]},
+        %{match: "/speckit-analyze", steps: [%{text: analyze}]}
+      ]
+    })
   end
 
   defp git!(repo, args),
@@ -78,7 +53,6 @@ defmodule Autonomous.RunSpecTest do
     File.mkdir_p!(Path.join(repo, ".claude/skills"))
     File.write!(Path.join(repo, ".claude/skills/.gitkeep"), "")
     File.write!(Path.join(repo, ".claude/settings.json"), "{}")
-    File.write!(Path.join(repo, ".claude/autonomous-pack.json"), ~s({"contract": 6}))
     git!(repo, ["add", "-A"])
     git!(repo, ["commit", "-q", "-m", "base"])
     on_exit(fn -> File.rm_rf(repo) end)
@@ -116,18 +90,8 @@ defmodule Autonomous.RunSpecTest do
   end
 
   setup do
-    prev_sdk = Application.get_env(:jido_claude, :sdk_module)
-    Application.put_env(:jido_claude, :sdk_module, FakeSDK)
-    Application.put_env(:autonomous, :test_fake_scenario, :happy)
-
-    on_exit(fn ->
-      if prev_sdk,
-        do: Application.put_env(:jido_claude, :sdk_module, prev_sdk),
-        else: Application.delete_env(:jido_claude, :sdk_module)
-
-      Application.delete_env(:autonomous, :test_fake_scenario)
-    end)
-
+    use_scenario(:happy)
+    on_exit(&FakeAcp.reset/0)
     :ok
   end
 
@@ -276,7 +240,7 @@ defmodule Autonomous.RunSpecTest do
 
   describe "guarantees preserved" do
     test "clarify escalation: the feature escalates and its worktree is kept" do
-      Application.put_env(:autonomous, :test_fake_scenario, :escalate)
+      use_scenario(:escalate)
       repo = base_repo()
       root = tmp_root()
       point_config_at(repo, root)
@@ -293,7 +257,7 @@ defmodule Autonomous.RunSpecTest do
     end
 
     test "analyze halt: the feature halts and its worktree is kept" do
-      Application.put_env(:autonomous, :test_fake_scenario, :halt)
+      use_scenario(:halt)
       repo = base_repo()
       root = tmp_root()
       point_config_at(repo, root)

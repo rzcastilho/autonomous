@@ -86,12 +86,13 @@ defmodule Autonomous.Store.Records do
 
   defmodule RunSettings do
     @moduledoc false
-    defstruct [:run_key, :settings, :captured_at]
+    defstruct [:run_key, :settings, :captured_at, :sources]
 
     @type t :: %__MODULE__{
             run_key: {binary(), binary()},
             settings: map(),
-            captured_at: DateTime.t()
+            captured_at: DateTime.t(),
+            sources: %{binary() => binary()} | nil
           }
   end
 
@@ -130,7 +131,8 @@ defmodule Autonomous.Store.Records do
       :ended_at,
       :advanced_with_findings,
       :spec_number,
-      :attachments
+      :attachments,
+      :issue
     ]
 
     @type t :: %__MODULE__{
@@ -160,7 +162,8 @@ defmodule Autonomous.Store.Records do
             ended_at: DateTime.t() | nil,
             advanced_with_findings: map() | nil,
             spec_number: pos_integer() | nil,
-            attachments: [map()] | nil
+            attachments: [map()] | nil,
+            issue: map() | nil
           }
   end
 
@@ -211,7 +214,8 @@ defmodule Autonomous.Store.Records do
       :substep,
       :session_id,
       :error,
-      :conversations
+      :conversations,
+      :harness
     ]
 
     @type t :: %__MODULE__{
@@ -228,12 +232,21 @@ defmodule Autonomous.Store.Records do
             outcome: atom(),
             model: binary(),
             cost_usd: float(),
-            cost_kind: :actual | :estimate,
+            cost_kind: :actual | :tokens | :estimate,
             substep: map() | nil,
             session_id: binary() | nil,
             error: term() | nil,
-            conversations: nil | [Autonomous.Store.Records.ConversationRef.t()]
+            conversations: nil | [Autonomous.Store.Records.ConversationRef.t()],
+            harness: nil | binary()
           }
+
+    @doc """
+    The harness name this attempt ran on (feature 066). `nil` (a row written before 066, when
+    only Claude Code existed) reads as the built-in default harness.
+    """
+    @spec harness(t()) :: binary()
+    def harness(%__MODULE__{harness: nil}), do: Autonomous.HarnessCatalog.default_name()
+    def harness(%__MODULE__{harness: name}), do: name
   end
 
   defmodule Checkpoint do
@@ -335,7 +348,7 @@ defmodule Autonomous.Store.Records do
             id: {binary(), binary(), binary(), atom(), pos_integer()},
             run_key: {binary(), binary()},
             amount_usd: float(),
-            kind: :actual | :estimate,
+            kind: :actual | :tokens | :estimate,
             recorded_at: DateTime.t()
           }
   end

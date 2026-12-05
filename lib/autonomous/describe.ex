@@ -9,7 +9,7 @@ defmodule Autonomous.Describe do
   mechanical templates, so a describe hiccup never blocks a commit or PR.
   """
 
-  alias Autonomous.{ConversationSite, Layout, PhaseRequest, PhaseResult}
+  alias Autonomous.{ConversationSite, Layout, PhaseRequest, PhaseResult, PhaseSession}
 
   @type description :: %{commit_message: String.t(), pr_title: String.t(), pr_body: String.t()}
 
@@ -31,28 +31,39 @@ defmodule Autonomous.Describe do
   `ConversationIdentity` (or `nil` for no capture). Returns the same result
   plus `%{refs: [ConversationRef], session: PhaseResult | nil}` — `session` is
   the folded session (for the caller's attempt record), `nil` when no session
-  ran. Capture never changes the result.
+  ran. Capture never changes the result. `opts[:harness]` (066) is the harness the
+  describe session runs on (default: the built-in default).
   """
-  @spec run_captured(Autonomous.Feature.t(), map(), Layout.t() | nil, struct() | nil) ::
+  @spec run_captured(Autonomous.Feature.t(), map(), Layout.t() | nil, struct() | nil, keyword()) ::
           {{:ok, description()} | {:error, term()},
            %{refs: [struct()], session: PhaseResult.t() | nil}}
-  def run_captured(feature, %{path: path}, layout, identity) do
-    request = PhaseRequest.build(feature, :describe, cwd: path, layout: layout)
+  def run_captured(feature, worktree, layout, identity, opts \\ [])
+
+  def run_captured(feature, %{path: path}, layout, identity, opts) do
+    request =
+      PhaseRequest.build(feature, :describe,
+        cwd: path,
+        layout: layout,
+        harness: Keyword.get(opts, :harness)
+      )
+
     {capture, request} = ConversationSite.open(identity, request)
 
-    case Jido.Harness.run_request(:claude, request, []) do
-      {:ok, stream} ->
-        {session, refs} =
-          ConversationSite.reduce(capture, fn -> PhaseResult.reduce(stream) end)
+    session =
+      ConversationSite.reduce(capture, fn ->
+        PhaseSession.run(request, request.deadline_ms, ConversationSite.session_opts(capture))
+      end)
 
-        {parse(session.final_text), %{refs: refs, session: session}}
+    case session do
+      {%PhaseResult{error: {:session_died, _, _} = died} = result, refs} ->
+        {{:error, died}, %{refs: refs, session: result}}
 
-      {:error, reason} ->
-        {{:error, reason}, %{refs: ConversationSite.close_error(capture, reason), session: nil}}
+      {result, refs} ->
+        {parse(result.final_text), %{refs: refs, session: result}}
     end
   end
 
-  def run_captured(_feature, _no_worktree, _layout, _identity),
+  def run_captured(_feature, _no_worktree, _layout, _identity, _opts),
     do: {{:error, :no_worktree}, %{refs: [], session: nil}}
 
   @doc """

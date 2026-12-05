@@ -4,23 +4,36 @@ defmodule Autonomous.ConversationIsolationTest do
   # recorder; its outcome, result and gate signals are identical.
   use ExUnit.Case, async: false
 
-  alias Autonomous.{Conversation, FakeSdk, Feature, Layout}
+  alias Autonomous.{Conversation, FakeAcp, Feature, Layout}
   alias Autonomous.Actions.RunFeaturePhase
 
   @moduletag :tmp_dir
 
   setup %{tmp_dir: root} do
-    prev = Application.get_env(:autonomous, :sdk_proxy_inner)
-    Application.put_env(:autonomous, :sdk_proxy_inner, FakeSdk)
-    FakeSdk.configure(frames: FakeSdk.default_frames("sess-iso"))
+    # Paced steps (the old `delay_ms`) so a watcher/killer can act mid-session; the same
+    # scenario serves every run so the outcomes are comparable.
+    pause = %{sleep_ms: 40}
 
-    on_exit(fn ->
-      FakeSdk.reset()
+    FakeAcp.configure(%{
+      sessions: [
+        %{
+          steps: [
+            %{thought: "plan"},
+            pause,
+            %{tool_call: %{id: "t1", name: "Read", kind: "read", input: %{file_path: "x"}}},
+            pause,
+            %{tool_result: %{id: "t1", status: "completed", output: "ok"}},
+            pause,
+            %{text: "done"},
+            pause,
+            %{usage: %{cost: 0.01}}
+          ],
+          stop_reason: "end_turn"
+        }
+      ]
+    })
 
-      if prev,
-        do: Application.put_env(:autonomous, :sdk_proxy_inner, prev),
-        else: Application.delete_env(:autonomous, :sdk_proxy_inner)
-    end)
+    on_exit(&FakeAcp.reset/0)
 
     state = %{
       feature: %Feature{id: "001", number: 1, slug: "s", path: "p.md"},
@@ -43,8 +56,9 @@ defmodule Autonomous.ConversationIsolationTest do
 
   defp run(state), do: RunFeaturePhase.run(%{phase: :clarify}, %{agent: %{state: state}})
 
+  # session_id is left out: the harness mints a fresh id per launched session.
   defp outcome({:ok, update}),
-    do: Map.take(update, [:last_outcome, :last_signals, :session_id, :cost_total])
+    do: Map.take(update, [:last_outcome, :last_signals, :cost_total])
 
   test "zero viewers, a never-reading viewer and a killed recorder give the same outcome", %{
     state: state
@@ -54,8 +68,6 @@ defmodule Autonomous.ConversationIsolationTest do
 
     # A subscriber that never reads its mailbox.
     stuck = spawn(fn -> Process.sleep(:infinity) end)
-
-    FakeSdk.configure(frames: FakeSdk.default_frames("sess-iso"), delay_ms: 5)
 
     watcher =
       Task.async(fn ->

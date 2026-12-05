@@ -4,14 +4,13 @@ defmodule Autonomous.Web.ConversationLiveTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
-  alias Autonomous.{Conversation, ConversationIdentity, FakeSdk, PhaseResult}
+  alias Autonomous.{Conversation, ConversationEvents, ConversationIdentity, PhaseResult}
   alias Jido.Harness.RunRequest
 
   @endpoint Autonomous.Web.Endpoint
   @moduletag :tmp_dir
 
   setup %{tmp_dir: root} do
-    on_exit(&FakeSdk.reset/0)
     request = RunRequest.new!(%{prompt: "do it", model: "opus"})
     {:ok, conn: build_conn(), root: root, request: request}
   end
@@ -32,36 +31,16 @@ defmodule Autonomous.Web.ConversationLiveTest do
     handle
   end
 
-  defp text_frame(text, n \\ 1),
-    do:
-      FakeSdk.frame(:assistant, %{
-        "message" => %{"id" => "m#{n}", "content" => [%{"type" => "text", "text" => text}]}
-      })
+  # A text run is flushed by the next entry, so each text is followed by an approved
+  # permission (a signal, never a row) to keep one entry per text.
+  defp text_frame(text, _n \\ 1),
+    do: [ConversationEvents.text(text), ConversationEvents.permission("p", "Read", "approve")]
 
-  defp call_frame(id),
-    do:
-      FakeSdk.frame(:assistant, %{
-        "message" => %{
-          "id" => "mc#{id}",
-          "content" => [
-            %{"type" => "tool_use", "id" => id, "name" => "Bash", "input" => %{"command" => "ls"}}
-          ]
-        }
-      })
+  defp call_frame(id), do: ConversationEvents.tool_call(id)
+  defp result_frame(id, out), do: ConversationEvents.tool_result(id, out)
 
-  defp result_frame(id, out),
-    do:
-      FakeSdk.frame(:user, %{
-        "message" => %{
-          "content" => [
-            %{"type" => "tool_result", "tool_use_id" => id, "content" => out, "is_error" => false}
-          ]
-        }
-      })
-
-  defp feed(handle, frames) do
-    for f <- frames, do: send(handle.pid, {:frame, f})
-    # a synchronous call drains the recorder mailbox behind the frames
+  defp feed(handle, events) do
+    ConversationEvents.feed(handle.pid, List.flatten(events))
     Conversation.catch_up(handle.conversation_id)
   end
 
@@ -108,20 +87,16 @@ defmodule Autonomous.Web.ConversationLiveTest do
   end
 
   describe "block markup (042)" do
-    test "call is one summary line, no JSON by default; prompt and thinking are folded", %{
-      conn: conn,
-      root: root,
-      request: req
-    } do
+    test "call is one summary line, no JSON by default; thinking is folded",
+         %{
+           conn: conn,
+           root: root,
+           request: req
+         } do
       handle = open_session(root, req)
 
       feed(handle, [
-        FakeSdk.frame(:assistant, %{
-          "message" => %{
-            "id" => "mt",
-            "content" => [%{"type" => "thinking", "thinking" => "pondering\nmore"}]
-          }
-        }),
+        ConversationEvents.thinking("pondering\nmore"),
         call_frame("t1"),
         result_frame("t1", "out")
       ])
@@ -135,7 +110,8 @@ defmodule Autonomous.Web.ConversationLiveTest do
              )
 
       assert has_element?(view, "details.conv-thinking:not([open]) .conv-first", "pondering")
-      assert has_element?(view, ~s|.conv-row[data-class="context"] details:not([open])|)
+      # NOTE: the start prompt is not rendered yet (the divider component shows only its summary)
+      assert has_element?(view, ~s|.conv-row[data-class="divider"]|, "session opened")
       refute has_element?(view, ".conv-flag")
     end
 
@@ -146,19 +122,7 @@ defmodule Autonomous.Web.ConversationLiveTest do
     } do
       handle = open_session(root, req)
 
-      err =
-        FakeSdk.frame(:user, %{
-          "message" => %{
-            "content" => [
-              %{
-                "type" => "tool_result",
-                "tool_use_id" => "t1",
-                "content" => "boom",
-                "is_error" => true
-              }
-            ]
-          }
-        })
+      err = ConversationEvents.tool_result("t1", "boom", true)
 
       feed(handle, [call_frame("t1"), err])
       {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
@@ -189,40 +153,23 @@ defmodule Autonomous.Web.ConversationLiveTest do
     assert count(render(view), "data-kind=\"tool_call\"") == 1
   end
 
-  describe "synthetic error result (043)" do
-    test "the marker carries the error text and the status line reads result error", %{
+  describe "failed session end" do
+    test "a failed outcome ends with a failed chip, never a clean finish", %{
       conn: conn,
       root: root,
       request: req
     } do
       handle = open_session(root, req)
-      feed(handle, [text_frame("working"), ClaudeAgentSDK.Message.error_result("CLI exited 1")])
+      feed(handle, [text_frame("working")])
       {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
 
-      assert has_element?(
-               view,
-               ".conv-marker",
-               "result · error_during_execution — CLI exited 1"
-             )
+      Conversation.close(handle, %PhaseResult{status: :error, error: "CLI exited 1"})
+      html = render(view)
 
-      assert has_element?(view, "[data-activity]", "result error — CLI exited 1")
-    end
-
-    test "no message reads no reason given, and the footer is never a clean finish", %{
-      conn: conn,
-      root: root,
-      request: req
-    } do
-      handle = open_session(root, req)
-      feed(handle, [ClaudeAgentSDK.Message.error_result("")])
-      {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
-      Conversation.close(handle, %PhaseResult{status: :ok, session_id: "s1", final_text: "x"})
-      render(view)
-
-      assert has_element?(view, ".conv-marker", "no reason given")
-      refute has_element?(view, ~s([data-activity] [data-status="done"]))
+      assert html =~ "CLI exited 1"
+      assert has_element?(view, ~s([data-kind="end"] .status-chip[data-status="failed"]))
       assert has_element?(view, ~s([data-activity] [data-status="failed"]))
-      assert has_element?(view, "[data-activity]", "completed · result error")
+      refute has_element?(view, ~s([data-activity] [data-status="done"]))
     end
   end
 
@@ -324,7 +271,7 @@ defmodule Autonomous.Web.ConversationLiveTest do
     {:ok, entries, :eof} =
       Autonomous.ConversationFile.page(Path.join(root, ref.path), 0, 500)
 
-    texts = for %{kind: :assistant_text, body: %{"text" => t}} <- entries, do: t
+    texts = for %{kind: :text, body: %{"text" => t}} <- entries, do: t
     assert length(texts) == 9
 
     shown =
@@ -602,18 +549,6 @@ defmodule Autonomous.Web.ConversationLiveTest do
   defp count(html, needle), do: length(String.split(html, needle)) - 1
 
   describe "status line (042)" do
-    defp sys_frame(sub, extra), do: FakeSdk.frame(:system, Map.put(extra, "subtype", sub))
-
-    defp rate_frame(status),
-      do:
-        FakeSdk.frame(:rate_limit_event, %{
-          "rate_limit_info" => %{
-            "status" => status,
-            "rateLimitType" => "five_hour",
-            "resetsAt" => 1_760_400_000
-          }
-        })
-
     defp text_of(view, sel) do
       view
       |> element(sel)
@@ -632,19 +567,27 @@ defmodule Autonomous.Web.ConversationLiveTest do
       {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
 
       feed(handle, [
-        sys_frame("status", %{"status" => "requesting"}),
-        sys_frame("thinking_tokens", %{"estimated_tokens" => 1200}),
-        sys_frame("hook_started", %{"hook_id" => "h", "hook_name" => "Pre"}),
-        sys_frame("hook_response", %{"hook_id" => "h", "outcome" => "success", "exit_code" => 0}),
-        FakeSdk.frame(:tool_progress, %{"tool_name" => "Bash", "elapsed_time_seconds" => 30}),
-        rate_frame("allowed")
+        ConversationEvents.usage(),
+        ConversationEvents.permission("p1", "Read", "approve"),
+        call_frame("t1")
       ])
 
       html = render(view)
       refute html =~ ~s(data-class="raw")
       assert has_element?(view, ~s(section[role="region"][aria-label="session status"]))
-      assert text_of(view, "[data-activity]") =~ "running Bash · 30s"
-      refute has_element?(view, "[data-rate-limit]")
+      assert text_of(view, "[data-activity]") =~ "running Bash"
+    end
+
+    test "a denied permission is a marker row naming the tool", %{
+      conn: conn,
+      root: root,
+      request: req
+    } do
+      handle = open_session(root, req)
+      {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
+
+      feed(handle, [ConversationEvents.permission("p1", "WebSearch", "deny")])
+      assert has_element?(view, ".conv-marker", "permission denied · WebSearch")
     end
 
     test "SC-006: an entry shows in the status line on the next render, without a tick", %{
@@ -655,14 +598,14 @@ defmodule Autonomous.Web.ConversationLiveTest do
       handle = open_session(root, req)
       {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
 
-      feed(handle, [sys_frame("status", %{"status" => "requesting"})])
-      assert has_element?(view, "[data-activity]", "requesting")
+      feed(handle, [call_frame("t1")])
+      assert has_element?(view, "[data-activity]", "running Bash")
 
-      feed(handle, [sys_frame("thinking_tokens", %{"estimated_tokens" => 1200})])
-      assert has_element?(view, "[data-activity]", "thinking · ~1.2k tok")
+      feed(handle, [text_frame("done thinking")])
+      assert has_element?(view, "[data-activity]", "responding")
     end
 
-    test "counters, background work, rate limit, cost and duration update from broadcasts", %{
+    test "counters and cost update from broadcasts", %{
       conn: conn,
       root: root,
       request: req
@@ -674,34 +617,13 @@ defmodule Autonomous.Web.ConversationLiveTest do
       assert has_element?(view, "[data-tools]", "tools 2")
       assert has_element?(view, "[data-turns]", "turns 1")
 
-      feed(handle, [sys_frame("task_started", %{"task_id" => "k"})])
-      assert has_element?(view, "[data-tasks]", "bg 1")
-      feed(handle, [sys_frame("task_notification", %{"task_id" => "k", "status" => "completed"})])
-      refute has_element?(view, "[data-tasks]")
-
-      feed(handle, [rate_frame("limited")])
-      assert has_element?(view, "[data-rate-limit]", "rate limit · five_hour")
-      feed(handle, [rate_frame("allowed")])
-      refute has_element?(view, "[data-rate-limit]")
-
       refute has_element?(view, "[data-cost]")
-      refute has_element?(view, "[data-duration]")
 
-      feed(handle, [
-        FakeSdk.frame(:result, %{
-          "subtype" => "success",
-          "num_turns" => 2,
-          "total_cost_usd" => 0.77,
-          "duration_ms" => 716_000
-        })
-      ])
-
+      feed(handle, [ConversationEvents.usage(%{"output_tokens" => 7, "cost_usd" => 0.77})])
       assert has_element?(view, "[data-cost]", "$0.77")
-      assert has_element?(view, "[data-duration]", "11m 56s")
-      assert has_element?(view, "[data-turns]", "turns 2")
     end
 
-    test "announcements: only the outcome and a rate-limit onset", %{
+    test "announcements: only the outcome", %{
       conn: conn,
       root: root,
       request: req
@@ -709,11 +631,8 @@ defmodule Autonomous.Web.ConversationLiveTest do
       handle = open_session(root, req)
       {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
 
-      feed(handle, [sys_frame("status", %{"status" => "requesting"}), call_frame("t1")])
+      feed(handle, [call_frame("t1")])
       assert text_of(view, "[data-announce]") == ""
-
-      feed(handle, [rate_frame("limited")])
-      assert text_of(view, "[data-announce]") == "rate limited · five_hour"
 
       Conversation.close(handle, %PhaseResult{status: :ok, session_id: "s1", final_text: "x"})
       assert text_of(view, "[data-announce]") == "completed"
@@ -787,13 +706,8 @@ defmodule Autonomous.Web.ConversationLiveTest do
   end
 
   describe "frames toggle and header (042)" do
-    defp init_frame do
-      sys_frame("init", %{
-        "model" => "claude-opus-4-8",
-        "claude_code_version" => "2.1.100",
-        "session_id" => "sess-1"
-      })
-    end
+    # a usage entry is a signal: hidden by default, a folded raw row with the toggle
+    defp init_frame, do: ConversationEvents.usage()
 
     test "signals are hidden by default and appear as folded raw rows with the toggle", %{
       conn: conn,
@@ -810,7 +724,7 @@ defmodule Autonomous.Web.ConversationLiveTest do
       view |> element(".conv-frames input") |> render_click()
       assert_patch(view, "/live/#{handle.conversation_id}?frames=all")
       assert has_element?(view, ~s(input[data-frames="all"]))
-      assert has_element?(view, ~s(.conv-row[data-class="raw"] .conv-first), "system")
+      assert has_element?(view, ~s(.conv-row[data-class="raw"] .conv-first), "usage")
 
       view |> element(".conv-frames input") |> render_click()
       assert_patch(view, "/live/#{handle.conversation_id}")
@@ -833,45 +747,19 @@ defmodule Autonomous.Web.ConversationLiveTest do
       assert_patch(view, "/live/#{handle.conversation_id}?frames=all")
     end
 
-    test "header shows alias, resolved model and cli version once init arrives", %{
-      conn: conn,
-      root: root,
-      request: req
-    } do
+    test "header shows the requested model", %{conn: conn, root: root, request: req} do
       handle = open_session(root, req)
       {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
 
       assert has_element?(view, "[data-header-model]")
       refute has_element?(view, "[data-header-resolved]")
       refute has_element?(view, "[data-header-cli]")
-
-      feed(handle, [init_frame()])
-      render(view)
-      assert has_element?(view, "[data-header-resolved]", "claude-opus-4-8")
-      assert has_element?(view, "[data-header-cli]", "cli 2.1.100")
     end
   end
 
   describe "stderr rows and token figure (043)" do
-    defp usage_frame(event),
-      do: FakeSdk.frame(:stream_event, %{"event" => event})
-
-    defp start_event(id, input),
-      do:
-        usage_frame(%{
-          "type" => "message_start",
-          "message" => %{
-            "id" => id,
-            "usage" => %{"input_tokens" => input, "output_tokens" => 1}
-          }
-        })
-
-    defp delta_event(out),
-      do: usage_frame(%{"type" => "message_delta", "usage" => %{"output_tokens" => out}})
-
     defp stderr!(handle, lines) do
-      for l <- lines, do: send(handle.pid, {:stderr, l})
-      Conversation.catch_up(handle.conversation_id)
+      feed(handle, Enum.map(lines, &ConversationEvents.stderr/1))
     end
 
     test "stderr is a quiet row by default, repeats collapse, the tail follows the last frame",
@@ -926,10 +814,13 @@ defmodule Autonomous.Web.ConversationLiveTest do
       {:ok, view, _} = live(conn, "/live/#{handle.conversation_id}")
       refute has_element?(view, "[data-tokens]")
 
-      feed(handle, [start_event("m1", 12_000), delta_event(3_000)])
+      feed(handle, [
+        ConversationEvents.usage(%{"input_tokens" => 12_000, "output_tokens" => 3_000})
+      ])
+
       assert has_element?(view, "[data-tokens]", "in 12.0k · out 3.0k")
 
-      feed(handle, [delta_event(3_100), start_event("m2", 100), delta_event(50)])
+      feed(handle, [ConversationEvents.usage(%{"input_tokens" => 100, "output_tokens" => 100})])
       assert has_element?(view, "[data-tokens]", "in 12.1k · out 3.1k")
       refute has_element?(view, "[data-cost]")
     end

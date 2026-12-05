@@ -2,7 +2,7 @@ defmodule Autonomous.Web.ContainerEngineView do
   @moduledoc """
   Pure view state for the Configuration page's "container engine" row (feature 046,
   data-model.md / contracts/configuration-surface.md). `:hidden` renders nothing, so
-  an instance started without `--docker` keeps a byte-identical page. The row never
+  an instance started without the engine sidecar keeps a byte-identical page. The row never
   shows `available` without a probe from the current render cycle. Never calls
   `inspect/1`.
   """
@@ -13,7 +13,7 @@ defmodule Autonomous.Web.ContainerEngineView do
           | {:available, version :: String.t()}
           | {:unreachable, cause :: String.t()}
 
-  @doc "`requested?` is `ContainerEngine.requested?/0`: the instance was started with `--docker`."
+  @doc "`requested?` is `ContainerEngine.requested?/0`: the instance was started with the engine sidecar (`image.capabilities.docker`)."
   @spec state(boolean()) :: :hidden | :checking
   def state(false), do: :hidden
   def state(true), do: :checking

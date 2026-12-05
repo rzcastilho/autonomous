@@ -126,6 +126,42 @@ defmodule Autonomous.ContainerEngineGuardTest do
     end
   end
 
+  describe "published engine identity prelude (feature 050)" do
+    test "no agent service runs as root in any overlay" do
+      for file <- Path.wildcard(Path.join(@root, "compose*.yaml")),
+          {name, lines} <- file |> File.read!() |> services(),
+          name != "engine" do
+        refute Enum.any?(lines, &Regex.match?(~r/^\s{4}user:\s*["']?(0|0:0|root)["']?\s*$/, &1)),
+               "#{Path.basename(file)}: #{name} runs as root"
+      end
+    end
+
+    test "compose.published-engine.yaml elevates only engine, through the identity prelude" do
+      svcs = "compose.published-engine.yaml" |> read() |> services()
+      assert Map.keys(svcs) == ["engine"]
+      engine = svcs["engine"]
+
+      assert Enum.any?(engine, &Regex.match?(~r/^\s{4}user:\s*"0:0"/, &1))
+      assert Enum.any?(engine, &String.contains?(&1, "/usr/local/bin/engine-identity.sh"))
+
+      assert Enum.any?(
+               engine,
+               &String.contains?(&1, ~s(AUTONOMOUS_ENGINE_UID: "${AUTONOMOUS_UID}"))
+             )
+
+      assert Enum.any?(
+               engine,
+               &String.contains?(&1, ~s(AUTONOMOUS_ENGINE_GID: "${AUTONOMOUS_GID}"))
+             )
+    end
+
+    test "the engine stage installs su-exec and the prelude, and keeps a non-root default USER" do
+      docker = read("Dockerfile")
+      assert docker =~ "su-exec"
+      assert docker =~ "scripts/engine-identity.sh /usr/local/bin/engine-identity.sh"
+    end
+  end
+
   describe "engine endpoint and mounts" do
     test "2375 appears under no ports list" do
       for file <- Path.wildcard(Path.join(@root, "compose*.yaml")),

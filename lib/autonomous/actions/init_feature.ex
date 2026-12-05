@@ -20,7 +20,8 @@ defmodule Autonomous.Actions.InitFeature do
       # "expected string, got: nil". `{:or, [nil, :string]}` accepts both.
       resume_prompt: [type: {:or, [nil, :string]}, default: nil],
       remediation_prompt: [type: {:or, [nil, :string]}, default: nil],
-      remediation_model: [type: {:or, [nil, :string]}, default: nil]
+      remediation_model: [type: {:or, [nil, :string]}, default: nil],
+      run_context: [type: :any, default: nil]
     ]
 
   alias Autonomous.Pipeline
@@ -42,6 +43,7 @@ defmodule Autonomous.Actions.InitFeature do
        resume_prompt: params.resume_prompt,
        remediation_prompt: params.remediation_prompt,
        remediation_model: params.remediation_model,
+       run_context: Map.get(params, :run_context),
        status: :running,
        history: []
      }}

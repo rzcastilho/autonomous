@@ -3,7 +3,7 @@ defmodule Autonomous.ContainerEngine do
   Container engine sidecar (feature 046): an opt-in, container-only capability that
   gives agent sessions a real container engine — the `docker` CLI, `docker compose`,
   `docker buildx` — through the standard `DOCKER_HOST`, served by a rootless engine
-  in a sidecar (`compose.engine.yaml`, `scripts/autonomous --docker`).
+  in a sidecar (`compose.engine.yaml`, `image.capabilities.docker = true`).
 
   `advertised?/1` and `requested?/1` are this module's only environment reads:
 
@@ -46,7 +46,7 @@ defmodule Autonomous.ContainerEngine do
       Map.get(env, "AUTONOMOUS_CONTAINER_ENGINE") == "1"
   end
 
-  @doc "True iff the instance was started with the engine sidecar (`--docker`), probed or not."
+  @doc "True iff the instance was started with the engine sidecar (`image.capabilities.docker`), probed or not."
   @spec requested?(env()) :: boolean()
   def requested?(env \\ System.get_env()) do
     Map.get(env, "AUTONOMOUS_CONTAINER") == "1" and

@@ -17,6 +17,50 @@ import Config
 # never silently point at the wrong repo); elsewhere it is an optional override
 # of the compile-time default.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 048: publishing credentials never reach an agent session. The four variables
+# are captured into app env here and removed from the VM's OS environment —
+# this file is evaluated before any application starts, so the :erlexec port
+# program (the parent of every `claude` session) never sees them. The
+# orchestrator's own git/gh calls get them back explicitly through
+# Autonomous.PublishAuth.command_env/3. Outside the :test gate on purpose, so the
+# test VM boots without them too.
+# ---------------------------------------------------------------------------
+publish_env =
+  Map.new(~w(SSH_AUTH_SOCK GH_CONFIG_DIR GH_TOKEN GITHUB_TOKEN), fn name ->
+    value = System.get_env(name)
+    System.delete_env(name)
+    {name, if(value in [nil, ""], do: nil, else: value)}
+  end)
+
+config :autonomous, :publish_env, publish_env
+
+# ---------------------------------------------------------------------------
+# 054: the declared environment (JSON v1) the wrapper hands the container. Captured
+# once here and deleted from the OS env, like the publishing variables above, so no
+# session inherits it and the value is fixed for the life of the VM. Outside the
+# :test gate on purpose. Decoded by Autonomous.DeclaredEnvironment.
+# ---------------------------------------------------------------------------
+declared_environment = System.get_env("AUTONOMOUS_DECLARED_ENV")
+System.delete_env("AUTONOMOUS_DECLARED_ENV")
+
+config :autonomous,
+       :declared_environment,
+       if(declared_environment in [nil, ""], do: nil, else: declared_environment)
+
+# ---------------------------------------------------------------------------
+# 059: the target's run defaults (JSON v1 from the `[run]` table of .autonomous.toml). Captured
+# once here and deleted from the OS env, like the declared environment above, so no session
+# inherits it and the value is fixed for the life of the VM. Outside the :test gate on purpose.
+# Decoded and applied by Autonomous.RunDefaults.boot!/0.
+# ---------------------------------------------------------------------------
+run_defaults = System.get_env("AUTONOMOUS_RUN_DEFAULTS")
+System.delete_env("AUTONOMOUS_RUN_DEFAULTS")
+
+config :autonomous,
+       :run_defaults_raw,
+       if(run_defaults in [nil, ""], do: nil, else: run_defaults)
+
 if config_env() != :test do
   # 019: every run is a stacked sequential run — AUTONOMOUS_PR_WORKFLOW and
   # AUTONOMOUS_MAX_CONCURRENCY named a run-shape decision that no longer exists.
@@ -54,12 +98,23 @@ if config_env() != :test do
     """
   end
 
-  # 047: attachment limits for a single-spec run. A bad value raises at first
+  # 059: the plan stack moved to `run.plan_stack` in the target's .autonomous.toml.
+  # Refused at any value (empty included), like the other retired variables.
+  if System.get_env("AUTONOMOUS_PLAN_STACK") do
+    raise """
+    AUTONOMOUS_PLAN_STACK is retired (059): declare run.plan_stack in the target's .autonomous.toml.
+    Remove it from the environment.
+    """
+  end
+
+  # 047/051: attachment and issue limits for a single-spec run. A bad value raises at first
   # use (Config.positive!/2), it never falls back.
   for {env, key} <- [
         {"AUTONOMOUS_ATTACHMENT_MAX_FILES", :attachment_max_files},
         {"AUTONOMOUS_ATTACHMENT_MAX_FILE_BYTES", :attachment_max_file_bytes},
-        {"AUTONOMOUS_ATTACHMENT_MAX_TOTAL_BYTES", :attachment_max_total_bytes}
+        {"AUTONOMOUS_ATTACHMENT_MAX_TOTAL_BYTES", :attachment_max_total_bytes},
+        {"AUTONOMOUS_ISSUE_BODY_MAX_BYTES", :issue_body_max_bytes},
+        {"AUTONOMOUS_ISSUE_READ_TIMEOUT_MS", :issue_read_timeout_ms}
       ] do
     case System.get_env(env) do
       nil ->
@@ -95,19 +150,6 @@ if config_env() != :test do
     pr_base: System.get_env("AUTONOMOUS_PR_BASE") || "main",
     # Remote to push feature branches to and to preflight.
     pr_remote: System.get_env("AUTONOMOUS_PR_REMOTE") || "origin"
-
-  # Preferred stack handed to the plan phase. Unset/empty (the default) means
-  # plan derives the stack from the target's constitution and manifest, which is
-  # what you want for any target that already has one. Set it ONLY for a target
-  # whose spec deliberately leaves the stack open, e.g.:
-  #   AUTONOMOUS_PLAN_STACK="Python 3 (standard library only: argparse, unittest)"
-  # A value contradicting the target makes plan refuse and ask a question no one
-  # can answer headlessly — see the note in config/config.exs.
-  case System.get_env("AUTONOMOUS_PLAN_STACK") do
-    nil -> :ok
-    "" -> :ok
-    stack -> config :autonomous, plan_stack: [stack]
-  end
 
   # 031: container instance wiring. The wrapper/entrypoint export these from
   # the derivation in Autonomous.Instance (never recomputed in shell). Unset on
@@ -169,7 +211,7 @@ if config_env() != :test do
     config :autonomous, Autonomous.Web.Endpoint, secret_key_base: secret
   end
 
-  # Model pin: the ClaudeAgentSDK catalog accepts aliases (opus/sonnet); pin the
+  # Model pin: the session model takes aliases (opus/sonnet); pin the
   # alias -> full-model mapping via these env vars for reproducibility (see
   # docs/harness-contract.md). Set them in the run environment, e.g.:
   #   ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-8

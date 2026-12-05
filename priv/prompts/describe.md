@@ -3,7 +3,7 @@ feature the autonomous pipeline just finished building. Be accurate and specific
 — base everything on the actual spec and the real diff, never on assumptions, and
 never invent changes that are not in the diff.
 
-Inspect (read-only, via the Bash and Read tools):
+Inspect (read-only, via the {{tool:Bash}} and {{tool:Read}} tools):
 
 - `specs/<feature>/spec.md` and `plan.md` — what the feature is and how it was
   designed.
