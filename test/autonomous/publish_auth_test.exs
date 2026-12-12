@@ -114,7 +114,7 @@ defmodule Autonomous.PublishAuthTest do
 
       assert args == [
                "-c",
-               "url.https://github.com/.pushInsteadOf=git@github.com:",
+               "url.https://github.com/.insteadOf=git@github.com:",
                "-c",
                "credential.helper=",
                "-c",

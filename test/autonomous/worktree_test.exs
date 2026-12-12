@@ -875,7 +875,7 @@ defmodule Autonomous.WorktreeTest do
         Worktree.network_invocation("/repo", ["fetch", "origin"], publish, :https_token)
 
       assert Enum.take(argv, 2) == ["-C", "/repo"]
-      assert "url.https://github.com/.pushInsteadOf=git@github.com:" in argv
+      assert "url.https://github.com/.insteadOf=git@github.com:" in argv
       assert Enum.take(argv, -2) == ["fetch", "origin"]
     end
 
@@ -889,7 +889,7 @@ defmodule Autonomous.WorktreeTest do
                "-C",
                "/repo",
                "-c",
-               "url.https://github.com/.pushInsteadOf=git@github.com:",
+               "url.https://github.com/.insteadOf=git@github.com:",
                "-c",
                "credential.helper=",
                "-c",

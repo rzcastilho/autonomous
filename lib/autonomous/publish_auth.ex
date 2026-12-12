@@ -93,7 +93,7 @@ defmodule Autonomous.PublishAuth do
   def command_env(publish, :git, :https_token) do
     args = [
       "-c",
-      "url.https://github.com/.pushInsteadOf=git@github.com:",
+      "url.https://github.com/.insteadOf=git@github.com:",
       "-c",
       "credential.helper=",
       "-c",
