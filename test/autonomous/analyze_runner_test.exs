@@ -51,6 +51,21 @@ defmodule Autonomous.AnalyzeRunnerTest do
   defp remediation_session(:error),
     do: %{steps: [], prompt_error: "Refused: the finding needs a product decision."}
 
+  defp remediation_session(:missing_capability) do
+    %{
+      steps: [
+        %{
+          write_file: %{
+            path: "specs/017-auto-remediation/spec.md",
+            content: "## NEEDS HUMAN\n\n- `playwright` — e2e\n"
+          }
+        },
+        %{text: "Fixed."},
+        %{usage: %{cost: 0.10}}
+      ]
+    }
+  end
+
   # 063: the corrective session cannot proceed in the fixed environment and says so in this
   # feature's spec.md.
   defp remediation_session(:missing_dependency) do
@@ -324,6 +339,25 @@ defmodule Autonomous.AnalyzeRunnerTest do
              threshold: "high",
              enabled: true
            }
+  end
+
+  test "a remediation session that names a declared capability carries the annotation (067)" do
+    Autonomous.DeclaredEnvFixture.declare(web: "1.65.2")
+    script("persistent-high", :missing_capability)
+    dir = tmp_dir()
+    File.mkdir_p!(dir)
+    worktree = %{path: dir}
+    pid = start_agent!(nil, worktree)
+
+    result = run(pid: pid, worktree: worktree, settings: settings(attempt_limit: 4))
+
+    assert result.state.terminal_reason ==
+             {:escalated,
+              {:needs_human,
+               {:missing_dependencies, ["playwright"],
+                [declared_capabilities: [{"playwright", :web}]]}}}
+
+    assert length(calls(:remediation)) == 1
   end
 
   test "a remediation session that names a missing dependency escalates and analyze is not re-run (063)" do

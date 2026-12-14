@@ -938,4 +938,62 @@ defmodule Autonomous.Web.EscalationsLiveTest do
     assert html =~ ~s(name="answers[*]")
     refute html =~ ~s(data-question="Q1")
   end
+
+  # ---- 067: the declared-capability annotation ------------------------------
+
+  @annotated {:needs_human,
+              {:missing_dependencies, ["playwright"],
+               [declared_capabilities: [{"playwright", :web}]]}}
+
+  defp escalations_html(conn, id, reason) do
+    seed_store_run([{feat(id, "slug-#{id}"), :implement, :escalated, reason: reason}])
+    pid = start_coordinator([feat(id, "slug-#{id}")], %{id => {:escalated, reason}})
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    live(conn, "/escalations")
+  end
+
+  defp text(view, selector), do: view |> element(selector) |> render()
+
+  test "067: an annotated reason reads as names only, with the capability on its own line", %{
+    conn: conn
+  } do
+    {:ok, view, html} = escalations_html(conn, "e67", @annotated)
+
+    reason = text(view, "[data-divert-reason]")
+    assert reason =~ "needs human — missing dependencies: playwright"
+    refute reason =~ "declared"
+
+    line = text(view, "[data-declared-capabilities]")
+    assert line =~ "playwright → image.capabilities.web"
+    assert line =~ "declared in this image"
+
+    refute html =~ "declared_capabilities"
+    refute html =~ "{:needs_human"
+    assert length(String.split(html, "image.capabilities.")) == 2
+  end
+
+  test "067: the saved annotation is not recomputed from the declared environment", %{conn: conn} do
+    {:ok, view, _} = escalations_html(conn, "e68", @annotated)
+    before = text(view, "[data-declared-capabilities]")
+
+    Autonomous.DeclaredEnvFixture.declare([])
+    {:ok, view, _} = live(conn, "/escalations")
+
+    assert text(view, "[data-declared-capabilities]") == before
+  end
+
+  test "067: an unannotated missing-dependency reason renders as before", %{conn: conn} do
+    reason = {:needs_human, {:missing_dependencies, ["libpq-dev"]}}
+    {:ok, view, html} = escalations_html(conn, "e69", reason)
+
+    refute has_element?(view, "[data-declared-capabilities]")
+
+    expected =
+      reason
+      |> Autonomous.Web.RunSettingsView.format_value()
+      |> Phoenix.HTML.html_escape()
+      |> Phoenix.HTML.safe_to_string()
+
+    assert html =~ "reason: " <> expected
+  end
 end

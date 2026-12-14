@@ -580,6 +580,21 @@ defmodule Autonomous.PipelineTest do
                {:escalated, {:needs_human, {:missing_dependencies, []}}}
     end
 
+    test "067: declared capabilities ride the reason" do
+      signals = %{
+        missing_dependencies: ["playwright"],
+        declared_capabilities: [{"playwright", :web}]
+      }
+
+      for phase <- [:implement, :converge] do
+        assert Pipeline.next(phase, :ok, signals) ==
+                 {:escalated,
+                  {:needs_human,
+                   {:missing_dependencies, ["playwright"],
+                    [declared_capabilities: [{"playwright", :web}]]}}}
+      end
+    end
+
     test "the signal is ignored for every other phase" do
       for phase <- [:specify, :clarify, :plan, :tasks, :analyze] do
         refute match?(

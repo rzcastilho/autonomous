@@ -58,6 +58,7 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     AnalyzeResult,
     ArtifactSubstance,
     BranchGuard,
+    Capability,
     Config,
     ConversationSite,
     Cost,
@@ -255,9 +256,9 @@ defmodule Autonomous.Actions.RunFeaturePhase do
   # environment; the session's own outcome is passed through untouched.
   defp classify_after_drift(phase, %PhaseResult{} = r, state, scope)
        when phase in [:implement, :converge] do
-    case NeedsHuman.Scan.missing_dependencies(state.worktree, state.feature) do
+    case NeedsHuman.Scan.classify(state.worktree, state.feature, Capability.declared()) do
       nil -> classify_after_scan(phase, r, state, scope)
-      names -> {outcome_of(r), %{missing_dependencies: names}}
+      signals -> {outcome_of(r), signals}
     end
   end
 

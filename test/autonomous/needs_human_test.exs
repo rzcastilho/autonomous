@@ -218,4 +218,26 @@ defmodule Autonomous.NeedsHumanTest do
       assert is_list(NeedsHuman.dependency_names("* `\n- `unclosed"))
     end
   end
+
+  describe "missing_dependencies_reason/1 (067)" do
+    test "without declared capabilities it is 063's 2-tuple" do
+      assert NeedsHuman.missing_dependencies_reason(%{missing_dependencies: ["libpq-dev"]}) ==
+               {:needs_human, {:missing_dependencies, ["libpq-dev"]}}
+
+      assert NeedsHuman.missing_dependencies_reason(%{missing_dependencies: []}) ==
+               {:needs_human, {:missing_dependencies, []}}
+    end
+
+    test "with declared capabilities it carries the annotation" do
+      signals = %{
+        missing_dependencies: ["playwright", "ffmpeg"],
+        declared_capabilities: [{"playwright", :web}]
+      }
+
+      assert NeedsHuman.missing_dependencies_reason(signals) ==
+               {:needs_human,
+                {:missing_dependencies, ["playwright", "ffmpeg"],
+                 [declared_capabilities: [{"playwright", :web}]]}}
+    end
+  end
 end

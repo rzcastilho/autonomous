@@ -393,8 +393,8 @@ defmodule Autonomous.FeatureRunner do
   # feature (the target phase never runs); any other failure stays `:failed`.
   defp remediation_terminal(agent) do
     case agent.state.last_signals do
-      %{missing_dependencies: names} ->
-        {:escalated, {:needs_human, {:missing_dependencies, names}}, agent}
+      %{missing_dependencies: _} = signals ->
+        {:escalated, NeedsHuman.missing_dependencies_reason(signals), agent}
 
       _ ->
         {:failed, remediation_failure_reason(agent), agent}

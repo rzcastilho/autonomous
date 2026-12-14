@@ -110,6 +110,19 @@ defmodule Autonomous.Actions.RunRemediationTest do
       assert update.last_signals == %{missing_dependencies: ["protoc"]}
     end
 
+    test "067: a declared capability is annotated" do
+      Autonomous.DeclaredEnvFixture.declare(web: "1.65.2")
+      with_sdk(:capturing)
+      wt = worktree_with_marker("## NEEDS HUMAN\n\n- `playwright`\n")
+
+      assert {:ok, update} = RunRemediation.run(%{}, context(%{worktree: wt}))
+
+      assert update.last_signals == %{
+               missing_dependencies: ["playwright"],
+               declared_capabilities: [{"playwright", :web}]
+             }
+    end
+
     test "a hit wins over a stranded background command" do
       with_sdk(:backgrounding)
       wt = worktree_with_marker("## NEEDS HUMAN\n\n- `protoc`\n")

@@ -14,7 +14,7 @@ stacked sequential run over one feature at a time, and informational cost
 accounting (no budget — feature 039).
 
 Scope and history live in the numbered features under `specs/NNN-*/` (latest
-066); each section below summarizes one. The pipeline was validated end to end
+067); each section below summarizes one. The pipeline was validated end to end
 on the LedgerLite greenfield backlog (sibling target `../ledgerlite`, Python 3
 stdlib): features built with tests, the seeded clarify trap escalated with
 `## NEEDS HUMAN`, and `analyze` halted on a constitution Critical. Runs are
@@ -810,6 +810,21 @@ exit 93. Store schema **v12**: `speckit_phase_attempt.harness` (`nil` reads as `
 report (`harnesses:` line) and PR body (`## Harnesses`, `HarnessNote`) only when a non-`claude` attempt exists, so a Claude-only run
 is byte-identical to 065. Constitution 18.1.0. Smoke: `scripts/container-smoke.sh harness-routing`. See `docs/runbook.md`,
 `docs/harness-contract.md`, `specs/066-harness-routing-per-phase/`.
+
+## Fixed-environment misclassification (feature 067)
+
+063's note made sessions report project packages and declared capabilities as missing. Now
+`priv/prompts/fixed_environment.md` defines the environment as system packages, toolchains and declared
+capabilities (project dependencies install from the committed manifest/lockfile into the worktree).
+When the declared environment (054/055) has a capability on, `:implement`, `:converge` and remediation
+prompts add `CapabilityNote.render/2` (`priv/prompts/capabilities.md` + bullets; `PhaseRequest`
+`:capabilities`). `Autonomous.Capability` mirrors `scripts/capabilities.py` `REGISTRY`
+(`capability_registry_parity_test`, `capabilities.py registry`) and holds the alias lists.
+`NeedsHuman.Scan.classify/3` annotates listed names that alias a capability that is on; the reason
+becomes `{:needs_human, {:missing_dependencies, names, [declared_capabilities: pairs]}}` (no match:
+063's 2-tuple), built only by `NeedsHuman.missing_dependencies_reason/1`, never recomputed, escalation
+behaviour unchanged. `Report`, Run Detail and Escalations (`Web.DeclaredCapabilityView`) render it. No
+store change. Constitution 18.2.0. See `docs/runbook.md`, `specs/067-fixed-environment-misclassification/`.
 
 ## Test fixtures
 

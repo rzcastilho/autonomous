@@ -10,6 +10,11 @@ Print the capabilities in use for a declaration given as JSON on argv (used by t
 build the volume context):
 
   capabilities.py variables --declaration '<json of the effective declaration>'
+
+Print the whole registry's image variables and `PATH` suffix (feature 067; the parity test
+of `Autonomous.Capability` reads it, no recipe script is read):
+
+  capabilities.py registry
 """
 import argparse
 import hashlib
@@ -143,6 +148,14 @@ def step_label(name, params=None):
     return f"capability: {name}"
 
 
+def registry():
+    """`{name: {"variables": [[VAR, value], ...], "path_suffix": str|None}}` for every recipe."""
+    return {
+        r.name: {"variables": [[k, v] for k, v in r.variables], "path_suffix": r.path_suffix}
+        for r in REGISTRY
+    }
+
+
 def print_line(decl):
     """The `--print-capabilities` line: `web=<v|0> desktop=<0|1> android=<0|1> docker=<0|1>`."""
     eff = effective(decl)
@@ -156,6 +169,7 @@ def build_parser():
     sub = p.add_subparsers(dest="command", required=True)
     sp = sub.add_parser("variables", help="print {VAR: capability} as JSON for a declaration")
     sp.add_argument("--declaration", default="{}", help="the [image.capabilities] table as JSON")
+    sub.add_parser("registry", help="print every capability's variables and PATH suffix as JSON")
     return p
 
 
@@ -163,6 +177,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == "variables":
         print(json.dumps(variables_in_use(json.loads(args.declaration)), sort_keys=True))
+    elif args.command == "registry":
+        print(json.dumps(registry(), sort_keys=True))
     return 0
 
 

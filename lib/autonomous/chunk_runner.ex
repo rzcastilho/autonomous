@@ -258,7 +258,7 @@ defmodule Autonomous.ChunkRunner do
         |> maybe_put_drift(drift)
         |> maybe_put_backgrounded(agent1.state.last_signals[:backgrounded])
         |> maybe_put_session_died(agent1.state.last_signals[:session_died])
-        |> maybe_put_missing_dependencies(agent1.state.last_signals[:missing_dependencies])
+        |> maybe_put_missing_dependencies(agent1.state.last_signals)
 
       stop_meta =
         Map.merge(meta, %{
@@ -326,8 +326,9 @@ defmodule Autonomous.ChunkRunner do
   defp maybe_put_session_died(signals, nil), do: signals
   defp maybe_put_session_died(signals, died), do: Map.put(signals, :session_died, died)
 
-  defp maybe_put_missing_dependencies(signals, names) when is_list(names),
-    do: Map.put(signals, :missing_dependencies, names)
+  defp maybe_put_missing_dependencies(signals, %{missing_dependencies: names} = last)
+       when is_list(names),
+       do: Map.merge(signals, Map.take(last, [:missing_dependencies, :declared_capabilities]))
 
   defp maybe_put_missing_dependencies(signals, _none), do: signals
 

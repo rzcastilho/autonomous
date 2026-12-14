@@ -151,6 +151,24 @@ defmodule Autonomous.ReportTest do
                "needs human — see ## NEEDS HUMAN in spec.md"
     end
 
+    test "names each declared capability (067)" do
+      assert Report.format_reason(
+               {:needs_human,
+                {:missing_dependencies, ["playwright", "ffmpeg"],
+                 [declared_capabilities: [{"playwright", :web}]]}}
+             ) ==
+               "needs human — missing dependencies: playwright, ffmpeg " <>
+                 "(declared capability: playwright → web)"
+
+      assert Report.format_reason(
+               {:needs_human,
+                {:missing_dependencies, ["playwright", "docker"],
+                 [declared_capabilities: [{"playwright", :web}, {"docker", :docker}]]}}
+             ) ==
+               "needs human — missing dependencies: playwright, docker " <>
+                 "(declared capability: playwright → web, docker → docker)"
+    end
+
     test "an unrelated reason still falls through to inspect/1" do
       assert Report.format_reason({:empty_checkpoint, :plan}) == "plan committed no change"
       assert Report.format_reason(:some_other_reason) == inspect(:some_other_reason)

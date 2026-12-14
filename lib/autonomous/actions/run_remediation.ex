@@ -26,6 +26,7 @@ defmodule Autonomous.Actions.RunRemediation do
 
   alias Autonomous.{
     BranchGuard,
+    Capability,
     Config,
     ConversationSite,
     Cost,
@@ -119,9 +120,9 @@ defmodule Autonomous.Actions.RunRemediation do
   # feature's `spec.md` means the session could not proceed in the fixed
   # environment; its own outcome is passed through.
   defp classify_died(worktree, feature, result) do
-    case NeedsHuman.Scan.missing_dependencies(worktree, feature) do
+    case NeedsHuman.Scan.classify(worktree, feature, Capability.declared()) do
       nil -> classify_background(result)
-      names -> {outcome_of(result), %{missing_dependencies: names}}
+      signals -> {outcome_of(result), signals}
     end
   end
 

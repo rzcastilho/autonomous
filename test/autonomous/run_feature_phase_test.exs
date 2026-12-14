@@ -729,6 +729,19 @@ defmodule Autonomous.Actions.RunFeaturePhaseTest do
       assert update.last_signals == %{missing_dependencies: ["libpq-dev"]}
     end
 
+    test "067: a declared capability is annotated" do
+      Autonomous.DeclaredEnvFixture.declare(web: "1.65.2")
+      use_capturing_sdk()
+      ctx = context(%{worktree: md_worktree("## NEEDS HUMAN\n\n- `playwright`\n")})
+
+      assert {:ok, update} = RunFeaturePhase.run(%{phase: :converge}, ctx)
+
+      assert update.last_signals == %{
+               missing_dependencies: ["playwright"],
+               declared_capabilities: [{"playwright", :web}]
+             }
+    end
+
     test "converge signals it" do
       use_capturing_sdk()
       ctx = context(%{worktree: md_worktree(@md_body)})

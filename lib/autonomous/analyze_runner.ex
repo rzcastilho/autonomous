@@ -27,6 +27,7 @@ defmodule Autonomous.AnalyzeRunner do
     AnalyzeResult,
     Cost,
     HarnessRoute,
+    NeedsHuman,
     PhaseResult,
     PhaseSession,
     PhaseStep,
@@ -129,8 +130,8 @@ defmodule Autonomous.AnalyzeRunner do
     # 063: a remediation session that named a missing dependency in `spec.md`
     # escalates the feature, whatever its own outcome. Analyze is not re-run.
     case agent.state.last_signals do
-      %{missing_dependencies: names} ->
-        escalate(ctx, state, agent, {:needs_human, {:missing_dependencies, names}})
+      %{missing_dependencies: _} = signals ->
+        escalate(ctx, state, agent, NeedsHuman.missing_dependencies_reason(signals))
 
       _ ->
         continue_after_remediation(ctx, state, agent, outcome)

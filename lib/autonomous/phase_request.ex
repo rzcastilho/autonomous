@@ -17,6 +17,8 @@ defmodule Autonomous.PhaseRequest do
   """
 
   alias Autonomous.{
+    Capability,
+    CapabilityNote,
     Config,
     ContainerEngine,
     Feature,
@@ -65,6 +67,10 @@ defmodule Autonomous.PhaseRequest do
       prompts, right after the fixed-environment note (before resume/clarify/background-
       retry). `false` leaves the request byte-identical to pre-046. The launch env
       never changes: sessions inherit `DOCKER_HOST` from the container.
+    * `:capabilities` — (067) `%DeclaredEnvironment.Capabilities{}` or `nil`, default
+      `Capability.declared/0`. With a capability on, `:implement`, `:converge` and remediation
+      prompts carry the capability note right after the fixed-environment note; `nil` or
+      all-off adds nothing.
     * `:harness` — (066) the catalog name of the harness the session runs on (default: the
       built-in default). The skill invocation, the tool words of every prompt pack and the
       default model come from its description; the request carries it as `harness`.
@@ -81,6 +87,7 @@ defmodule Autonomous.PhaseRequest do
         |> prompt(phase, layout, harness)
         |> apply_scope(phase, Keyword.get(opts, :scope), harness)
         |> append_fixed_environment(phase)
+        |> append_capabilities(phase, capabilities(opts), container_engine)
         |> append_container_engine(phase, container_engine)
         |> append_attachments(feature, phase, harness)
         |> append_issue(feature, phase)
@@ -121,6 +128,7 @@ defmodule Autonomous.PhaseRequest do
       prompt:
         remediation_prompt(feature, layout, Keyword.get(opts, :prompt))
         |> append_fixed_environment(:remediation)
+        |> append_capabilities(:remediation, capabilities(opts), false)
         |> append_attachments(feature, :remediation, harness)
         |> append_issue(feature, :remediation),
       cwd: Keyword.get(opts, :cwd, Config.repo()),
@@ -353,6 +361,17 @@ defmodule Autonomous.PhaseRequest do
        do: prompt <> "\n\n" <> String.trim_trailing(Prompts.load("fixed_environment"))
 
   defp append_fixed_environment(prompt, _phase), do: prompt
+
+  # 067 — same scope as the fixed-environment note. `engine_note?` is true only when the
+  # container-engine note follows, so docker usage rules are stated once.
+  defp append_capabilities(prompt, phase, capabilities, engine_note?)
+       when phase in [:implement, :converge, :remediation],
+       do: prompt <> CapabilityNote.render(capabilities, engine_note?: engine_note?)
+
+  defp append_capabilities(prompt, _phase, _capabilities, _engine_note?), do: prompt
+
+  defp capabilities(opts),
+    do: Keyword.get_lazy(opts, :capabilities, &Capability.declared/0)
 
   # 046 — same scope as the fixed-environment note: only the phases that build and run the target's
   # tests learn about the engine; every other prompt stays byte-identical.

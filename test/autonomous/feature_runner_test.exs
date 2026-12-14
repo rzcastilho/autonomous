@@ -237,6 +237,47 @@ defmodule Autonomous.FeatureRunnerTest do
     refute File.exists?(Path.join(wt.path, ".speckit_logs/07-converge.md"))
   end
 
+  @capability_spec "# Spec\n\n## NEEDS HUMAN\n\n- `playwright` — e2e\n"
+  @capability_reason {:needs_human,
+                      {:missing_dependencies, ["playwright"],
+                       [declared_capabilities: [{"playwright", :web}]]}}
+
+  defp with_capability_hook(match) do
+    steps = turn("done", [%{write_file: %{path: @spec_rel, content: @capability_spec}}])
+    configure_acp(rules: [%{match: match, steps: steps}])
+  end
+
+  test "missing dependency (067): a declared capability escalates with the annotation, not retried" do
+    Autonomous.DeclaredEnvFixture.declare(web: "1.65.2")
+    with_capability_hook("/speckit-implement")
+    wt = scaffolded_worktree()
+
+    result = FeatureRunner.run(feature(), worktree: wt, notify: self())
+
+    assert result.status == :escalated
+    assert result.reason == @capability_reason
+    reason = @capability_reason
+    assert_received {:feature_finished, "001", :escalated, ^reason}
+    assert Enum.count(FakeAcp.prompts(), &String.contains?(&1, "/speckit-implement")) == 1
+    assert File.read!(spec_path(wt)) == @capability_spec
+  end
+
+  test "missing dependency (067): a pre-phase remediation carries the annotation too" do
+    Autonomous.DeclaredEnvFixture.declare(web: "1.65.2")
+    with_capability_hook("Remediation for feature")
+    wt = scaffolded_worktree()
+
+    result =
+      FeatureRunner.run(feature(),
+        worktree: wt,
+        notify: self(),
+        remediation_prompt: "Fix the money-type Critical."
+      )
+
+    assert result.status == :escalated
+    assert result.reason == @capability_reason
+  end
+
   # ---- 063 US2: fix once and continue through the existing resume path ------
 
   @fixed_env_marker "The environment of this session is fixed"
