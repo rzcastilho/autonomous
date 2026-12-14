@@ -551,4 +551,64 @@ defmodule Autonomous.PhaseStepTest do
       assert length(agent.state.history) == 1
     end
   end
+
+  describe "missing dependency naming a declared capability (067)" do
+    test "an implement session that named a capability is never retried either" do
+      Autonomous.DeclaredEnvFixture.declare(web: "1.65.2")
+      tmp = Path.join(System.tmp_dir!(), "phase_step_cap_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(Path.join(tmp, "specs/042-phase-step"))
+
+      File.write!(
+        Path.join(tmp, "specs/042-phase-step/spec.md"),
+        "# spec\n\n## NEEDS HUMAN\n\n- `playwright` — e2e\n"
+      )
+
+      System.cmd("git", ["init", "-b", "feature/042-phase-step"], cd: tmp)
+      File.write!(Path.join(tmp, "README.md"), "seed\n")
+      System.cmd("git", ["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], cd: tmp)
+
+      System.cmd("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "seed"],
+        cd: tmp
+      )
+
+      on_exit(fn -> File.rm_rf(tmp) end)
+
+      worktree = %Autonomous.Worktree{
+        path: tmp,
+        branch: "feature/042-phase-step",
+        repo: tmp,
+        feature_id: "042"
+      }
+
+      # A transient API error would normally be retried; the signal wins.
+      use_scenario(:transient_always)
+
+      {:ok, pid} =
+        AgentServer.start_link(
+          agent: FeatureAgent,
+          id: "phase-step-cap-#{System.unique_integer([:positive])}",
+          register_global: false
+        )
+
+      {:ok, _} =
+        AgentServer.call(
+          pid,
+          Signal.new!(
+            "feature.init",
+            %{feature: feature(), phase: :implement, worktree: worktree},
+            source: "/test"
+          ),
+          5_000
+        )
+
+      agent = PhaseStep.run(pid, feature(), :implement, step: 6, timeout: 5_000, retries: 2)
+
+      assert agent.state.last_signals == %{
+               missing_dependencies: ["playwright"],
+               declared_capabilities: [{"playwright", :web}]
+             }
+
+      assert length(agent.state.history) == 1
+    end
+  end
 end

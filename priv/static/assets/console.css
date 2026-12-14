@@ -1306,6 +1306,16 @@ fieldset {
   white-space: pre-wrap;
 }
 
+.declared-capabilities {
+  align-items: center;
+  margin-bottom: var(--sp-14);
+}
+
+.declared-capability-note {
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+}
+
 .clarify-block {
   background: var(--bg);
   border: 1px solid var(--border);

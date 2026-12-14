@@ -809,6 +809,18 @@ defmodule Autonomous.ChunkingTest do
       assert state2.sessions_used == state1.sessions_used
     end
 
+    test "067: declared capabilities ride the reason" do
+      assert {:escalated,
+              {:needs_human,
+               {:missing_dependencies, ["playwright"],
+                [declared_capabilities: [{"playwright", :web}]]}}, _} =
+               Chunking.next(dispatched_first_m(), %{
+                 outcome: :ok,
+                 missing_dependencies: ["playwright"],
+                 declared_capabilities: [{"playwright", :web}]
+               })
+    end
+
     test "wins over the background-wait and outcome rows" do
       state1 = dispatched_first_m()
 

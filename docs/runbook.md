@@ -1614,6 +1614,42 @@ A pull request that changes `.autonomous.toml` or a declared manager file carrie
 "Environment change" note: the change takes effect only after merge and a container restart.
 See `docs/container.md` (System packages) and `docs/enforcement.md`.
 
+## Missing dependency that names a declared capability (067)
+
+**Symptom.** A feature is escalated with
+`needs human — missing dependencies: playwright (declared capability: playwright → web)`, and
+Escalations shows a `playwright → image.capabilities.web` line under the reason. The session named,
+as missing, something the image was built with. The annotation is decided when the session stops
+and saved with the reason; a later restart does not change it. The escalation itself behaves like
+any 063 one (not retried, a backlog run parks, `spec.md` is not edited).
+
+**Read it.** Check the image before changing anything: in `scripts/autonomous shell --target <repo>`,
+look where the capability lives (`printenv PLAYWRIGHT_BROWSERS_PATH`, `printenv ANDROID_HOME`,
+`command -v adb xvfb-run docker`). Read the bullet text in `spec.md` too.
+
+- **The tool is there** (the usual case): resume, no file change.
+  `Autonomous.resume("<id>", prompt: "<where the tool is>")`, or `continue_run/1` for a parked run.
+  The session checks the advertised location, deletes the section and continues.
+- **It is a real gap** (for example the project pins a Playwright version other than the declared
+  one): pin the project's package to the declared version, or edit `.autonomous.toml`, restart the
+  instance, then `continue_run/1`.
+
+An escalation with no annotation names nothing the image declares: treat it as in the section above.
+
+**Alias list.** A listed name is annotated only when it equals one of these (case ignored, one
+trailing `@<version>` ignored; for `web` that version must equal the declared one) and the
+capability is on:
+
+| capability | names |
+|------------|-------|
+| `web` | `playwright`, `@playwright/test`, `playwright-core`, `playwright browsers`, `ms-playwright`, `chromium`, `chrome`, `google-chrome`, `firefox`, `webkit`, `browsers`, `playwright_browsers_path` |
+| `desktop` | `xvfb`, `xvfb-run`, `x11`, `x server`, `virtual display`, `display`, `novnc`, `x11vnc`, `vnc`, `xdotool` |
+| `android` | `android`, `android sdk`, `android-sdk`, `android_home`, `android_sdk_root`, `adb`, `emulator`, `android emulator`, `sdkmanager`, `avdmanager`, `platform-tools`, `cmdline-tools` |
+| `docker` | `docker`, `docker compose`, `docker-compose`, `compose`, `docker buildx`, `buildx`, `docker engine`, `container engine`, `dockerd`, `docker_host` |
+
+Project packages (`node_modules`, `deps`, a virtualenv) are never a missing dependency: sessions
+install them into the worktree from the committed manifest and lockfile.
+
 ## Console shows "live status delayed" (038)
 
 Mission Control shows `live status delayed — Coordinator.status/1 not answering;

@@ -55,6 +55,7 @@ defmodule Autonomous.Pipeline do
   passed in; this module stays pure and side-effect free.
   """
 
+  alias Autonomous.NeedsHuman
   alias Autonomous.Severity
 
   @ordered [:specify, :clarify, :plan, :tasks, :analyze, :implement, :converge]
@@ -82,7 +83,9 @@ defmodule Autonomous.Pipeline do
           optional(:session_died) => %{kind: :start_failed | :ended_early, excerpt: String.t()},
           # 063 — dependency names from an unresolved `## NEEDS HUMAN` section left
           # in this feature's `spec.md` by an implement/converge session.
-          optional(:missing_dependencies) => [String.t()]
+          optional(:missing_dependencies) => [String.t()],
+          # 067 — listed names that are aliases of a capability the image declares.
+          optional(:declared_capabilities) => [{String.t(), atom()}, ...]
         }
 
   @typedoc "Result of a transition."
@@ -141,9 +144,9 @@ defmodule Autonomous.Pipeline do
   # the session's own outcome was, the feature escalates naming the dependencies;
   # the action classifier only sets this signal after the drift and session-death
   # gates, so it never coexists with them.
-  def next(phase, _outcome, %{missing_dependencies: names})
+  def next(phase, _outcome, %{missing_dependencies: names} = signals)
       when phase in [:implement, :converge] and is_list(names) do
-    {:escalated, {:needs_human, {:missing_dependencies, names}}}
+    {:escalated, NeedsHuman.missing_dependencies_reason(signals)}
   end
 
   # Branch-drift gate (027, US2) — ahead of the incomplete-session clause and

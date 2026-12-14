@@ -197,6 +197,30 @@ defmodule Autonomous.Web.RunDetailLiveTest do
     refute html =~ "missing_dependencies"
   end
 
+  test "renders an annotated missing-dependency escalation through Report (067)", %{
+    conn: conn,
+    repo_id: repo_id
+  } do
+    run_id = open(repo_id, ["001"])
+
+    :ok =
+      Writer.record_feature_terminal(
+        {repo_id, run_id},
+        "001",
+        :escalated,
+        {:needs_human,
+         {:missing_dependencies, ["playwright"], [declared_capabilities: [{"playwright", :web}]]}}
+      )
+
+    {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+
+    assert html =~
+             "reason: needs human — missing dependencies: playwright " <>
+               "(declared capability: playwright → web)"
+
+    refute html =~ "declared_capabilities"
+  end
+
   test "the phase-row transcript toggle is a text button, not a secondary button (033)", %{
     conn: conn,
     repo_id: repo_id

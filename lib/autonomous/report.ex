@@ -152,6 +152,16 @@ defmodule Autonomous.Report do
   def format_reason({:needs_human, {:missing_dependencies, []}}),
     do: "needs human — see ## NEEDS HUMAN in spec.md"
 
+  # 067: names that are aliases of a capability the image was built with.
+  def format_reason(
+        {:needs_human, {:missing_dependencies, names, [declared_capabilities: pairs]}}
+      ) do
+    declared = Enum.map_join(pairs, ", ", fn {name, cap} -> "#{name} → #{cap}" end)
+
+    format_reason({:needs_human, {:missing_dependencies, names}}) <>
+      " (declared capability: #{declared})"
+  end
+
   def format_reason({:empty_checkpoint, phase}), do: "#{phase} committed no change"
 
   # 032: a session that ended waiting on a command the CLI moved to the background.

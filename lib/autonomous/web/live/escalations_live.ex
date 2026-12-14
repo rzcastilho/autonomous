@@ -46,6 +46,7 @@ defmodule Autonomous.Web.EscalationsLive do
   }
 
   alias Autonomous.TaskPlan.TaskPhase
+  alias Autonomous.Web.DeclaredCapabilityView
 
   @diverted_statuses [:escalated, :halted, :failed]
 
@@ -652,11 +653,28 @@ defmodule Autonomous.Web.EscalationsLive do
           </span>
           <.status_pill status={e.feature.status} />
           <span :if={e.divert_reason} class="escalation-reason" data-divert-reason>
-            reason: {format_value(e.divert_reason)}
+            reason: {reason_text(e.divert_reason)}
           </span>
         </div>
 
         <div class="escalation-card-body">
+          <div
+            :if={DeclaredCapabilityView.items(e.divert_reason) != []}
+            class="run-context declared-capabilities"
+            data-declared-capabilities
+          >
+            <span
+              :for={item <- DeclaredCapabilityView.items(e.divert_reason)}
+              class="run-context-chip"
+            >
+              {item.name} → {item.key}
+            </span>
+            <span class="declared-capability-note">
+              declared in this image — check where the image puts it before changing
+              <code>.autonomous.toml</code>
+            </span>
+          </div>
+
           <div :if={e.checkpoint} class="checkpoint-box" data-checkpoint="ok">
             <div class="checkpoint-box-label">
               <span class="checkpoint-dot"></span> CHECKPOINT
@@ -669,7 +687,7 @@ defmodule Autonomous.Web.EscalationsLive do
               <dt>session_id</dt>
               <dd>{e.checkpoint.session_id || "—"}</dd>
               <dt>reason</dt>
-              <dd>{format_value(e.checkpoint.reason)}</dd>
+              <dd>{reason_text(e.checkpoint.reason)}</dd>
             </dl>
 
             <div class="run-context-label" data-resume-scope-note>
@@ -817,6 +835,11 @@ defmodule Autonomous.Web.EscalationsLive do
     </div>
     """
   end
+
+  # 067: an annotated missing-dependency reason reads as names only (the annotation has its
+  # own line); every other reason renders as before.
+  defp reason_text(reason),
+    do: DeclaredCapabilityView.reason_line(reason) || format_value(reason)
 
   # What the loop already tried, read from the checkpoint's optional
   # `analyze_remediation` key (017, SC-005) — so a reviewer sees the attempt

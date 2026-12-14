@@ -68,6 +68,20 @@ defmodule Autonomous.ChunkRunnerTest do
     %{sessions: [%{steps: steps}]}
   end
 
+  defp scenario(:missing_capability) do
+    steps = [
+      %{
+        append_file: %{
+          path: "specs/001-fake/spec.md",
+          content: "# 001\n\n## NEEDS HUMAN\n\n- `playwright` — e2e\n"
+        }
+      }
+      | @success_tail
+    ]
+
+    %{sessions: [%{steps: steps}]}
+  end
+
   # 032: strands on a backgrounded Bash command until the prompt carries the corrective note.
   defp scenario(:background_once),
     do: %{sessions: [@background], rules: [Map.put(@ok, :match, "Retry note")]}
@@ -293,6 +307,22 @@ defmodule Autonomous.ChunkRunnerTest do
     # Exactly one session ran — never re-dispatched, never a second chunk.
     assert [prompt] = captured_prompts()
     assert prompt =~ "Phase 1: Setup"
+  end
+
+  test "missing dependency (067): a declared capability is annotated on the terminal reason",
+       %{feature: feature, worktree: worktree, pid: pid} do
+    Autonomous.DeclaredEnvFixture.declare(web: "1.65.2")
+    use_scenario(:missing_capability)
+
+    agent = ChunkRunner.run(ctx(%{pid: pid, feature: feature, worktree: worktree}))
+
+    assert agent.state.terminal_reason ==
+             {:escalated,
+              {:needs_human,
+               {:missing_dependencies, ["playwright"],
+                [declared_capabilities: [{"playwright", :web}]]}}}
+
+    assert [_one_session] = captured_prompts()
   end
 
   test "background (032, US1): a stranded session is re-dispatched once with the corrective note, then proceeds",

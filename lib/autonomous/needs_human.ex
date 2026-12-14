@@ -77,6 +77,22 @@ defmodule Autonomous.NeedsHuman do
     end
   end
 
+  @doc """
+  The escalation reason for a missing-dependency signal (063; 067). With no
+  `:declared_capabilities` it is 063's 2-tuple; with them it carries the annotation,
+  decided once at classification and only read afterwards (FR-009a).
+  """
+  @spec missing_dependencies_reason(%{
+          required(:missing_dependencies) => [String.t()],
+          optional(:declared_capabilities) => [{String.t(), atom()}, ...],
+          optional(atom()) => term()
+        }) :: {:needs_human, tuple()}
+  def missing_dependencies_reason(%{missing_dependencies: names, declared_capabilities: pairs}),
+    do: {:needs_human, {:missing_dependencies, names, [declared_capabilities: pairs]}}
+
+  def missing_dependencies_reason(%{missing_dependencies: names}),
+    do: {:needs_human, {:missing_dependencies, names}}
+
   @max_dependency_names 20
   @max_dependency_name_length 100
 

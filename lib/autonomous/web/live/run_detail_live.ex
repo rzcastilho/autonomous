@@ -641,6 +641,9 @@ defmodule Autonomous.Web.RunDetailLive do
   defp format_legacy_reason({:needs_human, {:missing_dependencies, _}} = reason),
     do: Autonomous.Report.format_reason(reason)
 
+  defp format_legacy_reason({:needs_human, {:missing_dependencies, _, _}} = reason),
+    do: Autonomous.Report.format_reason(reason)
+
   defp format_legacy_reason({:backgrounded_command, _, _} = reason),
     do: Autonomous.Report.format_reason(reason)
 

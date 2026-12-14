@@ -86,6 +86,13 @@ so, and to report a missing dependency as `## NEEDS HUMAN` in the feature's `spe
 (Principle V): the feature is escalated with the names, never retried, and the orchestrator never
 edits or clears the section. The container remains the boundary.
 
+Feature 067 narrows what "the environment" means: system packages, toolchains and declared
+capabilities. The project's own dependencies are not part of it — sessions install them into the
+worktree from the committed manifest and lockfile, and a new one is allowed only when recorded
+there. When the image declares capabilities, the same three session kinds also get a capability
+note saying where each one lives. A missing-dependency escalation that names a declared capability
+carries an annotation; it is informational only and changes nothing about the escalation.
+
 ### Container engine sidecar (feature 046)
 
 Constitution 7.3.0 amends Principle III: an **opt-in** container-engine sidecar MAY hold

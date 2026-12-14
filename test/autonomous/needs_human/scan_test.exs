@@ -1,6 +1,7 @@
 defmodule Autonomous.NeedsHuman.ScanTest do
   use ExUnit.Case, async: true
 
+  alias Autonomous.DeclaredEnvironment.Capabilities
   alias Autonomous.NeedsHuman.Scan
 
   @feature %{id: "003", slug: "billing"}
@@ -52,5 +53,45 @@ defmodule Autonomous.NeedsHuman.ScanTest do
     write_spec(path, "002-other", "## NEEDS HUMAN\n\n- `protoc`\n")
     write_spec(path, "003-billing", "# spec\n\nclean\n")
     assert Scan.missing_dependencies(%{path: path}, @feature) == nil
+  end
+
+  describe "classify/3 (067)" do
+    @caps %Capabilities{web: "1.65.2", docker: true}
+
+    test "nil without a marker", %{path: path} do
+      write_spec(path, "003-billing", "# spec\n")
+      assert Scan.classify(%{path: path}, @feature, @caps) == nil
+      assert Scan.classify(nil, @feature, @caps) == nil
+    end
+
+    test "no annotation key when nothing matches a capability that is on", %{path: path} do
+      write_spec(path, "003-billing", "## NEEDS HUMAN\n\n- `playwright`\n")
+      expected = %{missing_dependencies: ["playwright"]}
+
+      assert Scan.classify(%{path: path}, @feature, nil) == expected
+      assert Scan.classify(%{path: path}, @feature, %Capabilities{}) == expected
+      assert Scan.classify(%{path: path}, @feature, %Capabilities{docker: true}) == expected
+    end
+
+    test "annotates only the matching names, in names order", %{path: path} do
+      write_spec(
+        path,
+        "003-billing",
+        "## NEEDS HUMAN\n\n- `docker`\n- `ffmpeg`\n- `playwright`\n"
+      )
+
+      assert Scan.classify(%{path: path}, @feature, @caps) == %{
+               missing_dependencies: ["docker", "ffmpeg", "playwright"],
+               declared_capabilities: [{"docker", :docker}, {"playwright", :web}]
+             }
+    end
+
+    test "a different playwright version is not annotated", %{path: path} do
+      write_spec(path, "003-billing", "## NEEDS HUMAN\n\n- `playwright@1.66.0`\n")
+
+      assert Scan.classify(%{path: path}, @feature, @caps) == %{
+               missing_dependencies: ["playwright@1.66.0"]
+             }
+    end
   end
 end

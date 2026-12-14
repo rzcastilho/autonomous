@@ -502,6 +502,84 @@ defmodule Autonomous.PhaseRequestTest do
     end
   end
 
+  describe "capability note (067)" do
+    @caps %Autonomous.DeclaredEnvironment.Capabilities{web: "1.65.2", docker: true}
+
+    defp carrying(opts) do
+      [
+        PhaseRequest.build(feature(), :implement, opts).prompt,
+        PhaseRequest.build(feature(), :converge, opts).prompt,
+        PhaseRequest.build_remediation(feature(), "sonnet", opts).prompt
+      ]
+    end
+
+    test "implement, converge and remediation carry it after the fixed-environment note" do
+      for prompt <- carrying(capabilities: @caps) do
+        {env_at, _} = :binary.match(prompt, "The environment of this session is fixed")
+        {caps_at, _} = :binary.match(prompt, "## Capabilities")
+        assert env_at < caps_at
+        assert prompt =~ "PLAYWRIGHT_BROWSERS_PATH"
+      end
+    end
+
+    test "it sits before the container-engine note and the resume block" do
+      prompt =
+        PhaseRequest.build(feature(), :implement,
+          capabilities: @caps,
+          container_engine: true,
+          resume_prompt: "operator hint"
+        ).prompt
+
+      {caps_at, _} = :binary.match(prompt, "## Capabilities")
+      {engine_at, _} = :binary.match(prompt, "A container engine is available in this container")
+      {hint_at, _} = :binary.match(prompt, "operator hint")
+      assert caps_at < engine_at and engine_at < hint_at
+    end
+
+    test "no other phase gets it" do
+      for phase <- @all_phases -- [:implement, :converge] do
+        refute PhaseRequest.build(feature(), phase, capabilities: @caps).prompt =~
+                 "## Capabilities",
+               "#{phase}"
+      end
+    end
+
+    test "nil, all-off and a malformed declared environment give the same bytes" do
+      found = Application.fetch_env(:autonomous, :declared_environment)
+
+      on_exit(fn ->
+        case found do
+          {:ok, value} -> Application.put_env(:autonomous, :declared_environment, value)
+          :error -> Application.delete_env(:autonomous, :declared_environment)
+        end
+      end)
+
+      expected = carrying(capabilities: nil)
+      assert carrying(capabilities: %Autonomous.DeclaredEnvironment.Capabilities{}) == expected
+
+      Application.put_env(:autonomous, :declared_environment, "{not json")
+      assert carrying([]) == expected
+
+      for prompt <- expected, do: refute(prompt =~ "## Capabilities")
+    end
+
+    test "with the engine advertised the usage rules are stated once (FR-007)" do
+      prompt =
+        PhaseRequest.build(feature(), :implement, capabilities: @caps, container_engine: true).prompt
+
+      for text <- ["Bind-mount", "reserved", "DOCKER_HOST"] do
+        assert length(String.split(prompt, text)) == 2, text
+      end
+
+      assert prompt =~ "container-engine note below"
+    end
+
+    test "a remediation prompt names DOCKER_HOST once" do
+      prompt = PhaseRequest.build_remediation(feature(), "sonnet", capabilities: @caps).prompt
+      assert length(String.split(prompt, "DOCKER_HOST")) == 2
+    end
+  end
+
   describe "fixed-environment note (063)" do
     @sweep {:sweep, [%Autonomous.TaskPlan.Task{id: "T001", text: "x", complete?: false, line: 1}]}
     @statements [
@@ -531,6 +609,37 @@ defmodule Autonomous.PhaseRequestTest do
         assert prompt =~ statement, "missing: #{statement}"
       end
     end
+
+    # 067: project dependencies are not the environment (contracts/session-prompt.md §4).
+    @statements_067 [
+      "system packages, toolchains and declared capabilities",
+      "The project's own dependencies are not the environment",
+      "install them into the worktree from the project's committed manifest and lockfile",
+      "never a missing dependency",
+      "do not install a project package that is not recorded there",
+      "the missing dependency is that system library or toolchain: name it, not the project package",
+      "look where the image puts it",
+      "at the location the image advertises for it"
+    ]
+
+    test "every carrying prompt states that project dependencies are not the environment" do
+      for prompt <- fixed_note_prompts(), statement <- @statements_067 do
+        assert unwrapped(prompt) =~ statement, "missing: #{statement}"
+      end
+    end
+
+    test "other phases' prompts carry none of the 067 statements" do
+      others =
+        for phase <- @all_phases -- [:implement, :converge] do
+          PhaseRequest.build(feature(), phase).prompt
+        end ++ [PhaseRequest.build_init(cwd: "/wt/init").prompt]
+
+      for prompt <- others, statement <- @statements_067 do
+        refute unwrapped(prompt) =~ statement, "leaked: #{statement}"
+      end
+    end
+
+    defp unwrapped(prompt), do: String.replace(prompt, ~r/\s+/, " ")
 
     test "the note is unconditional and identical in every carrying prompt" do
       note = Autonomous.Prompts.load("fixed_environment") |> String.trim_trailing()
