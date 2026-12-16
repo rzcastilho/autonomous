@@ -23,7 +23,7 @@ defmodule Autonomous.SessionRequest do
           prompt: String.t(),
           cwd: Path.t(),
           model: String.t(),
-          env: %{String.t() => String.t()},
+          env: %{String.t() => String.t() | false},
           deadline_ms: pos_integer(),
           phase: atom(),
           harness: String.t()

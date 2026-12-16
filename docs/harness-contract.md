@@ -135,6 +135,8 @@ any more: per-message `usage` tokens by class, the `result` frame's `total_cost_
   after boot does not reach it (observed with the fake agent). The container's compose env is
   set before the VM starts, so declared variables reach every session. The request `env`
   overlay is read per session.
+- A `false` value in `SessionRequest.env` unsets that variable in the agent process under
+  `env_mode: :overlay` (feature 068, `SessionEnv`); a string value sets it.
 - The launch `PATH` the agent receives equals the request's, minus the VM's own `erts-*/bin`
   directory.
 

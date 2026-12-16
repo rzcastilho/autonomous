@@ -115,7 +115,7 @@ defmodule Autonomous.VolumesPyTest do
             "HOME",
             "SHELL",
             "USER",
-            "MIX_ENV",
+            "PHX_SERVER",
             "GH_TOKEN",
             "GITHUB_TOKEN",
             "GH_CONFIG_DIR",
@@ -128,6 +128,10 @@ defmodule Autonomous.VolumesPyTest do
 
         assert reason =~ "#{var} is reserved"
       end
+    end
+
+    test "MIX_ENV is declarable (feature 068)", ctx do
+      assert [] = problems([entry("a", %{"env" => %{"MIX_ENV" => "test"}})], ctx)
     end
 
     test "invalid variable names and values", ctx do

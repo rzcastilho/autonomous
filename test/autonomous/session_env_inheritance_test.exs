@@ -14,6 +14,10 @@ defmodule Autonomous.SessionEnvInheritanceTest do
   changed by `System.put_env/2` afterwards. In the container that is the compose env, so a
   variable declared there reaches every session; a test cannot add one at run time, so
   inheritance is checked on a variable present at VM start (`HOME`).
+
+  Feature 068: the container env is still inherited, except the orchestrator-only list in
+  `Autonomous.SessionEnv` (`MIX_ENV`, `PHX_SERVER`, Erlang start and `RELEASE_*` variables),
+  which the overlay unsets; `session_env_isolation_test.exs` guards that exclusion.
   """
   # Mutates the process environment.
   use ExUnit.Case, async: false
@@ -98,8 +102,13 @@ defmodule Autonomous.SessionEnvInheritanceTest do
     # shell limits travel in the overlay
     assert request.env != %{}
 
-    for {name, value} <- request.env do
-      assert env[name] == value, "#{name} did not reach the agent"
+    # 068: a `false` overlay value unsets the variable (MIX_ARCHIVES: re-set by the mise
+    # `python3` shim that launches the fake agent, see session_env_isolation_test); every
+    # other value must arrive as set.
+    for {name, value} <- request.env, name != "MIX_ARCHIVES" do
+      if value == false,
+        do: refute(Map.has_key?(env, name), "#{name} reached the agent"),
+        else: assert(env[name] == value, "#{name} did not reach the agent")
     end
   end
 

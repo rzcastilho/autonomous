@@ -716,3 +716,14 @@ build time under `/opt/android` and is writable by any uid.
 
 Attachments need no image, mount or environment change: they are files committed into the worktree
 and read with `Read`.
+
+## Session environment isolation (068)
+
+Sessions inherit the container environment except the orchestrator's own runtime variables:
+`MIX_ENV`, `MIX_ARCHIVES`, `PHX_SERVER`, `ROOTDIR`, `BINDIR`, `EMU`, `PROGNAME` and every `RELEASE_*` variable. They configure the orchestrator VM (release scripts, Erlang start, Phoenix) and corrupted a
+target's own build when inherited (a `MIX_ENV=prod` agent resolved the wrong config). `SessionEnv`
+unsets them through the request `env` overlay (`false` value); the orchestrator VM is untouched, and
+`MIX_HOME`, `HEX_HOME`, `MISE_*`, `AUTONOMOUS_*`, toolchain defaults and `PATH` handling are unchanged.
+A target that needs one of them declares it in `.autonomous.toml` (manager `env` or `[[volume]]` `env`);
+the declared value then reaches every session. `MIX_ENV` is declarable since 068; `RELEASE_*` and
+`PHX_SERVER` stay reserved. Guard: `session_env_isolation_test`. See `specs/068-session-env-isolation/`.

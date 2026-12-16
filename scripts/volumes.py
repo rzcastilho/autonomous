@@ -25,7 +25,6 @@ RESERVED_VARIABLES = (
     "HOME",
     "SHELL",
     "USER",
-    "MIX_ENV",
     "PHX_SERVER",
     "COMPOSE_PROJECT_NAME",
     "DISPLAY",
@@ -53,6 +52,9 @@ ALLOWED_IMAGE_OVERRIDES = (
     "MIX_HOME",
     "HEX_HOME",
     "PLAYWRIGHT_BROWSERS_PATH",
+    # Feature 068: the orchestrator's own MIX_ENV is no longer passed to sessions,
+    # so a target may declare its own.
+    "MIX_ENV",
 )
 
 # --- protected paths (data-model.md "Protected paths") ------------------------

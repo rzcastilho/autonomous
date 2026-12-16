@@ -3,7 +3,7 @@ defmodule Autonomous.Golden065Test do
   Feature 066, FR-012 / T004: bytes recorded at 065 that every later 066 change must keep.
   Run with `UPDATE_GOLDEN=1` only to re-record deliberately (never as part of a 066 change).
 
-  Covers every built session request (prompt, model, phase, deadline, env without `PATH`),
+  Covers every built session request (prompt, model, phase, deadline, env without `PATH` and without the 068 orchestrator-only overlay),
   the raw `priv/prompts/*.md` files, the `run-defaults` JSON and the target image tag.
   """
   use Autonomous.TargetFileCase, async: false
@@ -123,7 +123,11 @@ defmodule Autonomous.Golden065Test do
          "model" => req.model,
          "phase" => Atom.to_string(req.phase),
          "deadline_ms" => req.deadline_ms,
-         "env" => Map.delete(req.env, "PATH")
+         "env" =>
+           req.env
+           |> Map.delete("PATH")
+           # 068 overlay entries (host-dependent `RELEASE_*` names); guarded by session_env_isolation_test.
+           |> Map.reject(fn {name, _} -> Autonomous.SessionEnv.orchestrator_only?(name) end)
        }}
     end)
   end

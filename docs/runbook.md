@@ -2076,3 +2076,11 @@ delete them. It never touches `feature/NNN-slug` branches or anything inside the
 | `registries` | `[[registry]]` tokens (060) |
 | `init`, `init-pr` | `init` without and with the pull request (061, 062; `init-pr` needs `SMOKE_AGENT=1` and `AUTONOMOUS_INIT_PR_SMOKE_REPO`) |
 | `all` (default) | `us1`–`us6`, `secrets`, `trust`, `sysdeps`, `conversation`, `volumes`, `engine`, `publish-auth`, `retired-flags` |
+
+## Session environment isolation (068)
+
+If a target's build behaves differently inside an agent session than in its own shell (wrong Mix
+environment, release-script variables), check the session's launch environment: since 068 it omits
+`MIX_ENV`, `MIX_ARCHIVES`, `PHX_SERVER`, `ROOTDIR`, `BINDIR`, `EMU`, `PROGNAME` and every `RELEASE_*` variable. To give a session one of them, declare it in `.autonomous.toml` (manager `env` or `[[volume]]`
+`env`; `RELEASE_*` and `PHX_SERVER` remain reserved and are refused by `target_file.py check`). Follow-up
+not covered: `AUTONOMOUS_*` and toolchain-default variables. See `docs/container.md`.
