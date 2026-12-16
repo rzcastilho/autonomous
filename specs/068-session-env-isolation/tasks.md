@@ -104,7 +104,7 @@ description: "Task list for feature 068: session environment isolation"
 - [X] T021 Amend `.specify/memory/constitution.md` to 18.3.0 (MINOR): Principle III fixed-environment bullet names the exclusion of orchestrator runtime variables; update the Sync Impact Report
 - [X] T022 [P] Note in `docs/harness-contract.md` that a `false` value in `SessionRequest.env` unsets the variable under `env_mode: :overlay` (research R1)
 - [X] T023 Run the full suite `mise exec -- mix compile --warnings-as-errors` then `mise exec -- mix test` and `mise exec -- mix format --check-formatted`; all green (SC-004)
-- [ ] T024 Run the quickstart live checks if a container is available (§3 dev console, §4 release incl. `rpc`, §5 declared value); otherwise state in the final report that they were not run
+- [X] T024 Run the quickstart live checks if a container is available (§3 dev console, §4 release incl. `rpc`, §5 declared value); otherwise state in the final report that they were not run (Ran §4 release and §5 declared value on a fixture via a stub agent that dumps its environ; §3 dev console not run.)
 
 ---
 
