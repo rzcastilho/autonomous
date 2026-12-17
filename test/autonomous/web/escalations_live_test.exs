@@ -93,7 +93,8 @@ defmodule Autonomous.Web.EscalationsLiveTest do
           path: feature.path,
           number: feature.number,
           group: feature.group,
-          created_at: feature.created_at
+          created_at: feature.created_at,
+          workflow: feature.workflow
         }
       end)
 
@@ -995,5 +996,71 @@ defmodule Autonomous.Web.EscalationsLiveTest do
       |> Phoenix.HTML.safe_to_string()
 
     assert html =~ "reason: " <> expected
+  end
+
+  # ---- 070: bug fixes ------------------------------------------------------
+
+  defp bug(id), do: %{feat(id, "slug-#{id}") | workflow: :bugfix, group: :ad_hoc}
+
+  defp bugfix_card(conn, id, phase, status, reason) do
+    seed_store_run([{bug(id), phase, status, reason: reason}])
+    pid = start_coordinator([bug(id)], %{id => {status, reason}})
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    live(conn, "/escalations")
+  end
+
+  defp resume_options(view, id) do
+    html = view |> element(~s(#resume-form-#{id} select[name="from"])) |> render()
+
+    for [_, value] <- Regex.scan(~r/<option value="([a-z_]+)"/, html), do: value
+  end
+
+  for {name, id, phase, status, reason, words} <- [
+        {"an invalid report", "b01", :assess, :escalated,
+         {:bugfix_invalid, "documented\nbehaviour"},
+         "bug report assessed invalid: documented behaviour"},
+        {"open questions", "b02", :assess, :escalated,
+         {:needs_human, {:bugfix_questions, ["which provider?", "tokens too?"]}},
+         "needs human — open questions in the assessment: which provider?; tokens too?"},
+        {"a partial fix", "b03", :fix, :escalated, {:bugfix_fix_status, :partial},
+         "fix reported partial"},
+        {"exhausted attempts", "b04", :test, :escalated,
+         {:bugfix_exhausted, 2, {:test, :failed, ["Reproduction (post-fix)"]}},
+         "no fix held after 2 attempts; last: test result failed " <>
+           "(unconfirmed: Reproduction (post-fix))"},
+        {"a scope breach", "b05", :review, :failed, {:bugfix_scope, :review, ["lib/a.ex"]},
+         "review changed files outside the bug report: lib/a.ex"},
+        {"a refused revert", "b06", :test, :failed,
+         {:bugfix_revert_failed, "git commit exited 1"},
+         "could not revert the failed attempt: git commit exited 1"}
+      ] do
+    @tag :us2
+    test "070: #{name} reads in plain words", %{conn: conn} do
+      {id, reason} = {unquote(id), unquote(Macro.escape(reason))}
+      {:ok, view, html} = bugfix_card(conn, id, unquote(phase), unquote(status), reason)
+
+      assert text(view, "[data-divert-reason]") =~ unquote(words)
+      refute html =~ "{:bugfix"
+      refute html =~ "bugfix_"
+    end
+  end
+
+  @tag :us2
+  test "070: a bug fix resumes from its own phases, defaulting to the checkpoint", %{conn: conn} do
+    {:ok, view, _} = bugfix_card(conn, "b10", :fix, :escalated, {:bugfix_fix_status, :partial})
+
+    assert resume_options(view, "b10") == ~w(assess review fix test)
+
+    assert view
+           |> element(~s(#resume-form-b10 option[selected]))
+           |> render() =~ ~s(value="fix")
+  end
+
+  @tag :us2
+  test "070: a spec-driven feature keeps the spec-driven phases", %{conn: conn} do
+    {:ok, view, _} = escalations_html(conn, "s10", "test fixture")
+
+    assert resume_options(view, "s10") ==
+             ~w(specify clarify plan tasks analyze implement converge)
   end
 end

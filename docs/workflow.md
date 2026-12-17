@@ -186,6 +186,30 @@ flowchart TB
   `:never_started` — and releases nothing further. Absent a decision, both
   `resolve/2` refuses to guess (`{:error, :decision_required}`).
 
+## Bugfix workflow (070)
+
+`run_spec(..., workflow: :bugfix)` walks four phases instead of the seven above. Publishing,
+stacking and parking are unchanged.
+
+```mermaid
+flowchart TD
+    A[assess] -->|valid| R[review]
+    A -->|invalid / open questions| E((escalated))
+    R -->|approve| F[fix]
+    R -->|reject| N{attempts left?}
+    F -->|applied| T[test]
+    F -->|asks to reassess| N
+    F -->|partial / not applied| E
+    T -->|verified and confirmed| D((done))
+    T -->|anything else| N
+    N -->|yes: revert failed source, keep reports| A
+    N -->|no| E
+```
+
+The shared session gates (missing dependencies, branch drift, session death, backgrounded
+command, outstanding work, session error, missing report) apply to every bugfix phase. See
+`docs/runbook.md` → "Bug fix from a report or an issue (070)".
+
 ## Retired settings are refused, not ignored
 
 There is no `pr_workflow` toggle and no `max_concurrency` setting — this

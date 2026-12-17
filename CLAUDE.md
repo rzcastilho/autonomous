@@ -14,11 +14,11 @@ stacked sequential run over one feature at a time, and informational cost
 accounting (no budget — feature 039).
 
 Scope and history live in the numbered features under `specs/NNN-*/` (latest
-067); each section below summarizes one. The pipeline was validated end to end
+070); each section below summarizes one. The pipeline was validated end to end
 on the LedgerLite greenfield backlog (sibling target `../ledgerlite`, Python 3
 stdlib): features built with tests, the seeded clarify trap escalated with
 `## NEEDS HUMAN`, and `analyze` halted on a constitution Critical. Runs are
-strictly one feature at a time (feature 019). Current store schema: **v12**
+strictly one feature at a time (feature 019). Current store schema: **v13**
 (`Store.Migrations`). Ops guide: `docs/runbook.md`; workflow diagram:
 `docs/workflow.md`; container: `docs/container.md`.
 
@@ -850,6 +850,24 @@ consumed). `PhaseStep` returns `{:halted, :superseded}` for a due retry under a 
 pre-phase remediation transient retry and ends before the target phase (no checkpoint written, so
 resume restarts at the target phase). No store change. See `docs/runbook.md`,
 `specs/069-drain-on-retry/`.
+
+## Bugfix workflow (feature 070)
+
+`run_spec(desc, workflow: :bugfix)` (also with `issue:`; console "Kind of work") drives the Spec Kit `bug` extension
+as `assess → review → fix → test`. `Feature.workflow` (`:sdd` default) selects the path; an sdd feature is unchanged.
+Pure: `Bugfix.next/3` (table in `specs/070-bugfix-workflow/contracts/bugfix-transitions.md`; row 0 is
+`Pipeline.session_gate/3`), `BugReport` (only module that knows the report wording), `BugDir` (`.specify/bugs/<id>-<slug>[-n]/`),
+`BugfixOutcome`, `BugfixNote` (PR `## Bug fix` section). Done needs `verified` with reproduction, new tests and regression
+all `pass`. A reject, a fix asking to reassess or an unconfirmed test starts the next attempt
+(`run.bugfix.max_attempts` / `bugfix_max_attempts`, 1–5, default 2); failed source is reverted by
+`Worktree.revert_attempt/4`, reports kept; at the limit `{:escalated, {:bugfix_exhausted, n, cause}}`. Assess and review
+may change nothing outside `.specify/bugs/`; `RunFeaturePhase` clears this and later reports before each session.
+Preflight needs the `speckit-bug-{assess,fix,test}` skills (`specify extension add bug`; never installed by the
+orchestrator). `review` is our prompt (`priv/prompts/bug_review.md`). Phases `assess|review|fix|test` are routable
+in `run.models` and `run.harness`. Recovery, resume and drain are per phase and attempt. Report directories count as
+taken spec numbers. Store schema **v13**: `speckit_feature_run.workflow`, `speckit_phase_attempt.bugfix_attempt`,
+`speckit_checkpoint.bugfix_attempt`. Constitution 18.4.0. Opt-in real run:
+`test/integration/bugfix_contract_test.exs`. See `docs/runbook.md`, `docs/workflow.md`, `specs/070-bugfix-workflow/`.
 
 ## Test fixtures
 

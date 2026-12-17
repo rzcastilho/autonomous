@@ -80,6 +80,11 @@ of this feature) and against Spec Kit `main` (1.5.2.dev0, `extensions/bug`, `wor
   `{:failed, {:bugfix_revert_failed, detail}}` with that command's stderr. Tests provoke it with a
   path that cannot be restored (e.g. a directory replaced by a file under a read-only parent) or
   through an injected git runner.
+- **Correction (implementation)**: the fork point is *older* than the bug report file and the
+  attachments, both committed on the feature branch. Reverting to it with only `.specify/bugs/`
+  kept would delete the report the next attempt reads, so `keep_prefix` is a list: the reports
+  directory, the seed file the prompts name (`PhaseRequest.report_ref/2`) and
+  `Attachment.directory/1`.
 - **Rationale**: Matches the clarified FR-014 (one revert commit, reports kept). On `:done` the
   existing squash collapses everything, so the pull request carries only the verified change
   (SC-008) with no extra code.

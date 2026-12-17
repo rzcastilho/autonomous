@@ -608,4 +608,113 @@ defmodule Autonomous.PipelineTest do
       assert Pipeline.next(:clarify, :ok, %{needs_human?: true}) == {:escalated, :needs_human}
     end
   end
+
+  describe "next/3 parity with the table before session_gate/3 was extracted (070)" do
+    test "every phase × outcome × signal combination returns the captured transition" do
+      mismatches =
+        for {{phase, outcome, signals} = input, expected} <- Autonomous.PipelineParity.expected(),
+            actual = Pipeline.next(phase, outcome, signals),
+            actual != expected,
+            do: {input, expected, actual}
+
+      assert Enum.take(mismatches, 5) == []
+    end
+  end
+
+  describe "session_gate/3 (070)" do
+    @drift %{expected: "feature/001-a", actual: "main"}
+    @death %{kind: :ended_early, excerpt: "boom"}
+    @everything %{
+      missing_dependencies: ["libfoo"],
+      branch_drift: @drift,
+      session_died: @death,
+      backgrounded: ["npm test"],
+      outstanding_work?: true,
+      missing_artifact: "fix.md"
+    }
+
+    test "nil when no session gate applies, leaving the phase's own gates to decide" do
+      for phase <- [:specify, :clarify, :analyze, :converge, :assess, :review, :fix, :test] do
+        assert Pipeline.session_gate(phase, :ok, %{}) == nil
+        assert Pipeline.session_gate(phase, :ok, %{needs_human?: true, not_ready?: true}) == nil
+      end
+    end
+
+    test "gates apply in the existing order" do
+      assert Pipeline.session_gate(:fix, :error, @everything) ==
+               {:escalated, {:needs_human, {:missing_dependencies, ["libfoo"]}}}
+
+      signals = Map.delete(@everything, :missing_dependencies)
+
+      assert Pipeline.session_gate(:fix, :error, signals) ==
+               {:failed, {:branch_drift, :fix, @drift}}
+
+      signals = Map.delete(signals, :branch_drift)
+
+      assert Pipeline.session_gate(:fix, :error, signals) ==
+               {:failed, {:session_died, :fix, @death}}
+
+      signals = Map.delete(signals, :session_died)
+
+      assert Pipeline.session_gate(:fix, :error, signals) ==
+               {:failed, {:backgrounded_command, :fix, ["npm test"]}}
+
+      signals = Map.delete(signals, :backgrounded)
+
+      assert Pipeline.session_gate(:fix, :error, signals) ==
+               {:failed, {:incomplete_session, :fix}}
+
+      signals = Map.delete(signals, :outstanding_work?)
+
+      assert Pipeline.session_gate(:fix, :error, signals) == {:failed, {:fix, :error}}
+
+      assert Pipeline.session_gate(:fix, :ok, signals) ==
+               {:failed, {:missing_artifact, :fix, "fix.md"}}
+    end
+
+    test "missing dependencies are read only from phases that scan for them" do
+      signals = %{missing_dependencies: ["libfoo"]}
+
+      for phase <- [:implement, :converge, :assess, :review, :fix, :test] do
+        assert {:escalated, _} = Pipeline.session_gate(phase, :ok, signals)
+      end
+
+      for phase <- [:specify, :clarify, :plan, :tasks, :analyze] do
+        assert Pipeline.session_gate(phase, :ok, signals) == nil
+      end
+    end
+  end
+
+  describe "workflow-aware accessors (070)" do
+    test "phases/1 lists each workflow; the old forms stay spec-driven" do
+      assert Pipeline.phases(:sdd) == Pipeline.phases()
+      assert Pipeline.phases(:bugfix) == [:assess, :review, :fix, :test]
+      assert Pipeline.first(:sdd) == :specify
+      assert Pipeline.first(:bugfix) == :assess
+    end
+
+    test "phase?/2 and parse/2 answer for the given workflow only" do
+      assert Pipeline.phase?(:review, :bugfix)
+      refute Pipeline.phase?(:plan, :bugfix)
+      refute Pipeline.phase?(:review, :sdd)
+      refute Pipeline.phase?(:review)
+
+      assert Pipeline.parse("fix", :bugfix) == {:ok, :fix}
+      assert Pipeline.parse("plan", :bugfix) == :error
+      assert Pipeline.parse("fix", :sdd) == :error
+      assert Pipeline.parse("fix") == :error
+      assert Pipeline.parse(nil, :bugfix) == :error
+    end
+
+    test "step_of/2 numbers within the workflow" do
+      assert Pipeline.step_of(:assess, :bugfix) == 1
+      assert Pipeline.step_of(:test, :bugfix) == 4
+      assert Pipeline.step_of(:plan, :sdd) == Pipeline.step_of(:plan)
+    end
+
+    test "next/3 knows only the spec-driven phases" do
+      phase = String.to_existing_atom("assess")
+      assert_raise FunctionClauseError, fn -> Pipeline.next(phase, :ok, %{}) end
+    end
+  end
 end

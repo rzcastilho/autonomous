@@ -4,7 +4,7 @@ defmodule Autonomous.Recovery.EvidenceTest do
   # signal.
   use Autonomous.StoreCase, async: false
 
-  alias Autonomous.{Feature, Recovery.Evidence, Recovery.Reconcile}
+  alias Autonomous.{BugDir, Feature, Recovery.Evidence, Recovery.Reconcile}
 
   @repo_id "o:evidence-test"
 
@@ -431,6 +431,55 @@ defmodule Autonomous.Recovery.EvidenceTest do
 
       assert evidence.branch_committed? == true
       assert evidence.last_boundary_phase == :tasks
+    end
+  end
+
+  describe "bugfix workflow (070)" do
+    @bug_fixtures Path.expand("../../fixtures/bug_reports", __DIR__)
+
+    defp bugfix_feature, do: %{feature() | workflow: :bugfix}
+
+    defp bug_branch do
+      repo = base_repo()
+      Application.put_env(:autonomous, :repo, repo)
+      git!(repo, ["checkout", "-q", "-b", "feature/001-core-ledger"])
+      repo
+    end
+
+    defp report!(repo, attempt, kind, fixture) do
+      file = Path.join(repo, BugDir.file(bugfix_feature(), attempt, kind))
+      File.mkdir_p!(Path.dirname(file))
+      File.cp!(Path.join(@bug_fixtures, fixture), file)
+      git!(repo, ["add", "-A"])
+      git!(repo, ["commit", "-q", "-m", "report #{attempt} #{kind}"])
+    end
+
+    test "parses the bugfix phases' boundary commits for a bug fix only" do
+      repo = bug_branch()
+      commit(repo, "speckit: 001 checkpoint after review")
+
+      assert Evidence.collect(bugfix_feature(), nil, []).last_boundary_phase == :review
+      assert Evidence.collect(feature(), nil, []).last_boundary_phase == nil
+    end
+
+    test "the done marker is the latest attempt's verified, confirmed test report" do
+      repo = bug_branch()
+      report!(repo, 1, :assessment, "assessment_valid.md")
+      report!(repo, 1, :test, "test_verified.md")
+
+      evidence = Evidence.collect(bugfix_feature(), nil, [])
+      assert evidence.workflow == :bugfix
+      assert evidence.final_marker?
+      assert Reconcile.status(:done, evidence, :ad_hoc) == :done
+
+      # a second attempt under way: the first one's report no longer decides
+      report!(repo, 2, :assessment, "assessment_valid.md")
+      refute Evidence.collect(bugfix_feature(), nil, []).final_marker?
+
+      for fixture <- ["test_failed.md", "test_verified_skipped_regression.md"] do
+        report!(repo, 2, :test, fixture)
+        refute Evidence.collect(bugfix_feature(), nil, []).final_marker?, fixture
+      end
     end
   end
 end

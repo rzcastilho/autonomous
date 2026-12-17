@@ -68,6 +68,8 @@ defmodule Autonomous.Web.TriggerLive do
        active_run_id: active_run_id(),
        confirm: %{backlog: :idle, single_spec: :idle},
        description: "",
+       # 070: the kind of work a single-spec start runs.
+       workflow: :sdd,
        preview: nil,
        issue_form: IssueForm.init(),
        field_error: nil,
@@ -221,6 +223,8 @@ defmodule Autonomous.Web.TriggerLive do
   # ---- single-spec live preview ---------------------------------------------
 
   def handle_event("update_description", params, socket) do
+    socket = workflow_changed(socket, params)
+
     socket =
       case params do
         %{"description" => description} -> description_changed(socket, description)
@@ -257,7 +261,7 @@ defmodule Autonomous.Web.TriggerLive do
   end
 
   def handle_event("start_single_spec", %{"description" => description} = params, socket) do
-    socket = assign(socket, description: description)
+    socket = socket |> workflow_changed(params) |> assign(description: description)
     issue = Map.get(params, "issue", socket.assigns.issue_form.input)
 
     case IssueForm.validate(issue) do
@@ -271,6 +275,10 @@ defmodule Autonomous.Web.TriggerLive do
         {:noreply, assign(socket, issue_form: issue_error(socket, issue, message))}
     end
   end
+
+  defp workflow_changed(socket, %{"workflow" => "bugfix"}), do: assign(socket, workflow: :bugfix)
+  defp workflow_changed(socket, %{"workflow" => "sdd"}), do: assign(socket, workflow: :sdd)
+  defp workflow_changed(socket, _params), do: socket
 
   defp start_single_spec_text(socket, description) do
     cond do
@@ -347,6 +355,12 @@ defmodule Autonomous.Web.TriggerLive do
         # 051: `:issue` is added only when the field is set, so a start without
         # an issue passes exactly the options it always did.
         opts = if issue, do: Keyword.merge(opts, [issue: issue] ++ issue_seam_opts()), else: opts
+
+        # 070: passed only when chosen, so a spec-driven start is unchanged.
+        opts =
+          if socket.assigns.workflow == :bugfix,
+            do: Keyword.put(opts, :workflow, :bugfix),
+            else: opts
 
         wait = if issue, do: @issue_run_wait_ms
 
@@ -821,6 +835,19 @@ defmodule Autonomous.Web.TriggerLive do
           phx-change="update_description"
           phx-submit="start_single_spec"
         >
+          <fieldset class="option-group" data-option-group="workflow">
+            <legend class="sr-only">workflow</legend>
+            <div class="config-toggle-title">Kind of work</div>
+            <label class="option-row">
+              <input type="radio" name="workflow" value="sdd" checked={@workflow == :sdd} />
+              <span class="option-name">Feature (spec-driven)</span>
+            </label>
+            <label class="option-row">
+              <input type="radio" name="workflow" value="bugfix" checked={@workflow == :bugfix} />
+              <span class="option-name">Bug fix</span>
+            </label>
+          </fieldset>
+
           <label class="field-label" data-field="issue">
             issue
             <input

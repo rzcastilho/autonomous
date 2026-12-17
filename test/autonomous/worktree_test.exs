@@ -337,6 +337,25 @@ defmodule Autonomous.WorktreeTest do
       refute Enum.any?(entries, &String.contains?(&1, "specs/"))
       refute Enum.any?(entries, &String.ends_with?(&1, "/"))
     end
+
+    test "bugfix report directories on the base are taken spec numbers (070, FR-006a)" do
+      repo = base_repo()
+
+      for dir <- [".specify/bugs/071-login-timeout", ".specify/bugs/071-login-timeout-2"] do
+        File.mkdir_p!(Path.join(repo, dir))
+        File.write!(Path.join([repo, dir, "assessment.md"]), "x\n")
+      end
+
+      File.mkdir_p!(Path.join(repo, "specs/002-b"))
+      File.write!(Path.join(repo, "specs/002-b/spec.md"), "x\n")
+      git!(repo, ["add", "-A"])
+      git!(repo, ["commit", "-q", "-m", "a merged bugfix"])
+
+      assert {:ok, entries} = Worktree.spec_dirs(repo, "main")
+
+      assert Enum.sort(entries) == ["002-b", "071-login-timeout", "071-login-timeout-2"]
+      assert Autonomous.SpecNumber.allocate(entries, "next") == {:ok, 72}
+    end
   end
 
   describe "locate/2 naming" do

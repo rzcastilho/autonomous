@@ -109,4 +109,9 @@ defmodule Autonomous.SingleSpecTest do
       assert feature.path == "custom/dir/001-add-a-health-check-endpoint.md"
     end
   end
+
+  test "build/3 carries the workflow kind, spec-driven by default (070)" do
+    assert {:ok, %{workflow: :sdd}} = SingleSpec.build("fix the login", [])
+    assert {:ok, %{workflow: :bugfix}} = SingleSpec.build("fix the login", [], workflow: :bugfix)
+  end
 end

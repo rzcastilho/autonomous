@@ -1,6 +1,6 @@
 defmodule Autonomous.RunContext do
   @moduledoc """
-  The thirteen run-shaping settings captured at `run/1` time and reapplied on
+  The fourteen run-shaping settings captured at `run/1` time and reapplied on
   `resume/2`. Pure value object — no IO beyond reading `Config` in
   `capture/1`. Excludes secrets/credentials by construction (FR-011): only
   bool/number/string/list-of-string fields exist.
@@ -17,6 +17,10 @@ defmodule Autonomous.RunContext do
   harness each session runs on. Both stay `nil` when nothing routes (a pre-066 record decodes to
   that, i.e. the built-in default harness: `Autonomous.HarnessRoute`). Unlike models, routes are
   checkpointed: a resumed feature keeps its harness unless a run option overrides the key.
+
+  070: `bugfix_max_attempts` (`run.bugfix.max_attempts`) stays `nil` unless something sets it —
+  the facade records the default only for a run holding a bugfix feature, so a spec-driven
+  record is unchanged.
   """
 
   alias Autonomous.Config
@@ -33,7 +37,8 @@ defmodule Autonomous.RunContext do
             clarify_answer_timeout_s: nil,
             clarify_max_rounds: nil,
             harness_default: nil,
-            harness_routes: nil
+            harness_routes: nil,
+            bugfix_max_attempts: nil
 
   @type t :: %__MODULE__{
           plan_stack: [String.t()] | nil,
@@ -48,7 +53,8 @@ defmodule Autonomous.RunContext do
           clarify_answer_timeout_s: pos_integer() | nil,
           clarify_max_rounds: pos_integer() | nil,
           harness_default: String.t() | nil,
-          harness_routes: %{String.t() => String.t()} | nil
+          harness_routes: %{String.t() => String.t()} | nil,
+          bugfix_max_attempts: pos_integer() | nil
         }
 
   @keys [
@@ -64,7 +70,8 @@ defmodule Autonomous.RunContext do
     :clarify_answer_timeout_s,
     :clarify_max_rounds,
     :harness_default,
-    :harness_routes
+    :harness_routes,
+    :bugfix_max_attempts
   ]
 
   @doc "The recorded setting keys, in capture order — the console's allowlist (033)."
@@ -103,7 +110,8 @@ defmodule Autonomous.RunContext do
         Keyword.get(opts, :clarify_answer_timeout_s, Config.clarify_answer_timeout_s()),
       clarify_max_rounds: Keyword.get(opts, :clarify_max_rounds, Config.clarify_max_rounds()),
       harness_default: Keyword.get(opts, :harness_default, Config.harness_default()),
-      harness_routes: capture_routes(opts)
+      harness_routes: capture_routes(opts),
+      bugfix_max_attempts: Keyword.get(opts, :bugfix_max_attempts, Config.bugfix_max_attempts())
     }
   end
 
@@ -132,8 +140,8 @@ defmodule Autonomous.RunContext do
 
   @doc """
   JSON-ready, string-keyed map of exactly the recorded settings, for the checkpoint. The two
-  harness keys (066) are written only once something is routed, so a run that routes nothing
-  records the same eleven keys it always did.
+  harness keys (066) and the bugfix attempt limit (070) are written only once set, so a run that
+  routes nothing and fixes no bug records the same eleven keys it always did.
   """
   @spec to_map(t()) :: %{String.t() => term()}
   def to_map(%__MODULE__{} = ctx) do
@@ -153,7 +161,8 @@ defmodule Autonomous.RunContext do
 
     for {key, value} <- [
           {"harness_default", ctx.harness_default},
-          {"harness_routes", ctx.harness_routes}
+          {"harness_routes", ctx.harness_routes},
+          {"bugfix_max_attempts", ctx.bugfix_max_attempts}
         ],
         value != nil,
         into: base,
@@ -182,7 +191,8 @@ defmodule Autonomous.RunContext do
       clarify_answer_timeout_s: Map.get(map, "clarify_answer_timeout_s"),
       clarify_max_rounds: Map.get(map, "clarify_max_rounds"),
       harness_default: Map.get(map, "harness_default"),
-      harness_routes: Map.get(map, "harness_routes")
+      harness_routes: Map.get(map, "harness_routes"),
+      bugfix_max_attempts: Map.get(map, "bugfix_max_attempts")
     }
   end
 

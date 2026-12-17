@@ -244,6 +244,7 @@ defmodule Autonomous.Issue do
     extra =
       case phase do
         :specify -> "\n" <> Prompts.load("issue_specify")
+        bug when bug in [:assess, :review, :fix, :test] -> "\n" <> Prompts.load("issue_bugfix")
         _ -> ""
       end
 

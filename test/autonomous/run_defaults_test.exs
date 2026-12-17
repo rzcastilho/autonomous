@@ -147,6 +147,39 @@ defmodule Autonomous.RunDefaultsTest do
     end
   end
 
+  describe "run.bugfix (070)" do
+    test "max_attempts becomes the app env the Config accessor reads" do
+      {:ok, t} =
+        RunDefaults.decode(
+          Jason.encode!(%{"version" => 1, "run" => %{"bugfix" => %{"max_attempts" => 3}}})
+        )
+
+      assert RunDefaults.app_env(t) == [bugfix_max_attempts: 3]
+      assert RunDefaults.set?(t, "run.bugfix.max_attempts")
+    end
+
+    test "out of range and unknown keys are refused by name" do
+      doc = %{"version" => 1, "run" => %{"bugfix" => %{"max_attempts" => 6, "nope" => 1}}}
+
+      assert {:error, violations} = RunDefaults.decode(Jason.encode!(doc))
+
+      assert violations == [
+               {"run.bugfix.max_attempts", 6, "is not an integer from 1 to 5"},
+               {"run.bugfix.nope", 1, :unknown_key}
+             ]
+    end
+
+    test "a model declared for a bugfix phase is checked against its routed harness" do
+      doc = %{
+        "version" => 1,
+        "run" => %{"models" => %{"review" => "gpt-5"}}
+      }
+
+      assert {:error, [{"run.models.review", "gpt-5", _}]} =
+               RunDefaults.decode(Jason.encode!(doc))
+    end
+  end
+
   describe "app_env/2" do
     test "maps every key to the accessor's app-env key (minutes become ms)" do
       {:ok, t} = RunDefaults.decode(doc(@full))

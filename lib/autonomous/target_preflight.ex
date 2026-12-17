@@ -16,9 +16,11 @@ defmodule Autonomous.TargetPreflight do
   remote.
   """
 
-  alias Autonomous.{HarnessCatalog, HarnessRoute}
+  alias Autonomous.{HarnessCatalog, HarnessDescription, HarnessRoute}
 
   @template_marker "AUTONOMOUS_TEMPLATE"
+  # The Spec Kit `bug` extension's commands, by the bugfix phase that runs each (feature 070).
+  @bug_commands [assess: "bug-assess", fix: "bug-fix", test: "bug-test"]
 
   @doc """
   Preflight a target `repo`. Returns `:ok` or `{:error, problems}`.
@@ -29,16 +31,35 @@ defmodule Autonomous.TargetPreflight do
   `check_git: false` — that the constitution is committed (git-tracked).
   `check_remote:` additionally requires a push remote. Nothing under `.claude/`
   other than the skills directory is read, and a harness no route names is not required.
+
+  `workflow: :bugfix` (070) also requires the three bug skills in the skills directory of the
+  harness routed to each of assess, fix and test (`:bugfix_harnesses`, `%{phase => name}`;
+  default: every harness in `:harnesses`). Missing ones give one
+  `{:bugfix_skills_missing, harness, dir, names}` per harness.
   """
   @spec verify(Path.t(), keyword()) :: :ok | {:error, [term()]}
   def verify(repo, opts \\ []) do
     # 039: `:profile` is gone — passing it is a programmer error (raises).
-    opts = Keyword.validate!(opts, check_git: true, check_remote: false, harnesses: nil)
+    opts =
+      Keyword.validate!(opts,
+        check_git: true,
+        check_remote: false,
+        harnesses: nil,
+        workflow: :sdd,
+        bugfix_harnesses: nil
+      )
+
     harnesses = Keyword.get(opts, :harnesses) || [HarnessCatalog.default_name()]
 
     problems =
       []
       |> require_integration(repo, harnesses)
+      |> require_bug_skills(
+        repo,
+        harnesses,
+        Keyword.fetch!(opts, :workflow),
+        opts[:bugfix_harnesses]
+      )
       |> check_constitution(repo)
       |> check_committed(repo, Keyword.fetch!(opts, :check_git))
       |> check_remote(repo, Keyword.fetch!(opts, :check_remote))
@@ -60,6 +81,33 @@ defmodule Autonomous.TargetPreflight do
         else: [{:harness_integration_missing, harness, dir, hint} | acc]
     end)
   end
+
+  defp require_bug_skills(problems, repo, harnesses, :bugfix, routes) do
+    wanted =
+      for {phase, command} <- @bug_commands,
+          harness <- if(routes, do: [Map.fetch!(routes, phase)], else: harnesses),
+          do: {harness, command}
+
+    wanted
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.sort()
+    |> Enum.reduce(problems, fn {harness, commands}, acc ->
+      description = HarnessCatalog.fetch!(harness)
+      dir = description.integration.dir
+
+      missing =
+        for command <- commands,
+            skill = HarnessDescription.skill_dir(description, command),
+            not File.dir?(Path.join([repo, dir, skill])),
+            do: skill
+
+      if missing == [],
+        do: acc,
+        else: [{:bugfix_skills_missing, harness, dir, missing} | acc]
+    end)
+  end
+
+  defp require_bug_skills(problems, _repo, _harnesses, _workflow, _routes), do: problems
 
   defp check_constitution(problems, repo) do
     path = Path.join(repo, ".specify/memory/constitution.md")

@@ -45,6 +45,8 @@ defmodule Autonomous.ConsoleHydration do
   @type row :: map()
 
   @diverted [:escalated, :halted, :failed]
+  # 070: what a bug fix's row carries on top of a spec-driven one.
+  @bugfix_keys [:workflow, :bugfix_attempt, :bugfix_max_attempts]
 
   @default_row %{
     status: :pending,
@@ -99,10 +101,25 @@ defmodule Autonomous.ConsoleHydration do
       remediation: nil,
       pr_url: Map.get(recorded_feature, :pr_url)
     }
+    |> Map.merge(bugfix_keys(recorded_feature, checkpoint, phase_attempts))
   end
 
+  # 070: present only for a bug fix, so a spec-driven row is unchanged.
+  defp bugfix_keys(%{workflow: :bugfix} = feature, checkpoint, phase_attempts) do
+    attempts = for %{bugfix_attempt: n} <- phase_attempts, is_integer(n), do: n
+
+    attempt =
+      (is_map(checkpoint) && Map.get(checkpoint, :bugfix_attempt)) ||
+        Enum.max(attempts, fn -> 1 end)
+
+    %{workflow: :bugfix, bugfix_attempt: attempt}
+    |> Map.merge(Map.take(feature, [:bugfix_max_attempts]))
+  end
+
+  defp bugfix_keys(_feature, _checkpoint, _attempts), do: %{}
+
   defp last_attempt_per_phase(phase_attempts) do
-    ordered = MapSet.new(Pipeline.phases())
+    ordered = MapSet.new(Pipeline.phases(:sdd) ++ Pipeline.phases(:bugfix))
 
     Enum.reduce(phase_attempts, %{}, fn attempt, acc ->
       phase = Map.get(attempt, :phase)
@@ -210,6 +227,8 @@ defmodule Autonomous.ConsoleHydration do
       chunk: not_nil_or(Map.get(live, :chunk), Map.get(recorded, :chunk)),
       remediation: Map.get(live, :remediation)
     }
+    |> Map.merge(Map.take(recorded, @bugfix_keys))
+    |> Map.merge(Map.take(live, @bugfix_keys))
   end
 
   # ---- 4. apply_update/2 -----------------------------------------------------
@@ -248,6 +267,7 @@ defmodule Autonomous.ConsoleHydration do
       chunk: pick_present(update, :chunk, row),
       remediation: pick_present(update, :remediation, row)
     })
+    |> Map.merge(Map.take(update, @bugfix_keys))
   end
 
   # ---- shared helpers ---------------------------------------------------
@@ -275,7 +295,7 @@ defmodule Autonomous.ConsoleHydration do
   end
 
   defp later_phases(phase) do
-    ordered = Pipeline.phases()
+    ordered = Pipeline.phases(Pipeline.workflow_of(phase))
 
     case Enum.find_index(ordered, &(&1 == phase)) do
       nil -> []

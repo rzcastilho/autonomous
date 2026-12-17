@@ -214,7 +214,12 @@ config :autonomous,
     auto_remediation: 1.26,
     # NEW (feature 017) — closes a pre-existing 0.0 hole: 013's operator
     # pre-phase remediation step had no estimate at all (research R6).
-    remediation: 0.95
+    remediation: 0.95,
+    # 070 — PROVISIONAL, mirroring the phase of the same model and shape (no live run yet).
+    assess: 1.26,
+    review: 1.26,
+    fix: 1.89,
+    test: 0.95
   },
   # Pinned Spec Kit CLI tag (drift diagnosis).
   speckit_version: "v1.4.2"

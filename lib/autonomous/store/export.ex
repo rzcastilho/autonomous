@@ -143,8 +143,15 @@ defmodule Autonomous.Store.Export do
         _ -> base
       end
 
-    case Map.get(f, :issue) do
-      %{} = issue -> Map.put(base, "issue", issue_document(issue))
+    base =
+      case Map.get(f, :issue) do
+        %{} = issue -> Map.put(base, "issue", issue_document(issue))
+        _ -> base
+      end
+
+    # 070: present only for a bugfix feature, so a spec-driven export is unchanged.
+    case Map.get(f, :workflow) do
+      :bugfix -> Map.put(base, "workflow", "bugfix")
       _ -> base
     end
   end
@@ -193,14 +200,17 @@ defmodule Autonomous.Store.Export do
   defp checkpoint_document(nil), do: nil
 
   defp checkpoint_document(%Records.Checkpoint{} = c) do
-    %{
-      "phase" => to_string(c.phase),
-      "last_completed_phase" => to_string(c.last_completed_phase),
-      "status" => to_string(c.status),
-      "reason" => safe_term(c.reason),
-      "implement_chunk" => safe_term(c.implement_chunk),
-      "analyze_remediation" => safe_term(c.analyze_remediation)
-    }
+    put_bugfix_attempt(
+      %{
+        "phase" => to_string(c.phase),
+        "last_completed_phase" => to_string(c.last_completed_phase),
+        "status" => to_string(c.status),
+        "reason" => safe_term(c.reason),
+        "implement_chunk" => safe_term(c.implement_chunk),
+        "analyze_remediation" => safe_term(c.analyze_remediation)
+      },
+      c.bugfix_attempt
+    )
   end
 
   defp escalation_document(%Records.Escalation{} = e) do
@@ -230,27 +240,34 @@ defmodule Autonomous.Store.Export do
     }
   end
 
+  # 070: present only on a bugfix feature's rows.
+  defp put_bugfix_attempt(document, nil), do: document
+  defp put_bugfix_attempt(document, attempt), do: Map.put(document, "bugfix_attempt", attempt)
+
   defp phase_attempt_document(%{attempt: a} = export) do
-    %{
-      "attempt" => attempt_ref(a.attempt_id),
-      "phase" => to_string(a.phase),
-      "ordinal" => a.ordinal,
-      "step" => a.step,
-      "label" => a.label,
-      "started_at" => iso8601(a.started_at),
-      "ended_at" => iso8601(a.ended_at),
-      "duration_ms" => a.duration_ms,
-      "outcome" => to_string(a.outcome),
-      "model" => a.model,
-      "harness" => Records.PhaseAttempt.harness(a),
-      "cost_usd" => a.cost_usd,
-      "cost_kind" => to_string(a.cost_kind),
-      "substep" => safe_term(a.substep),
-      "session_id" => a.session_id,
-      "error" => safe_term(a.error),
-      "conversations" => conversations_document(a.conversations),
-      "transcript" => transcript_document(export[:transcript])
-    }
+    put_bugfix_attempt(
+      %{
+        "attempt" => attempt_ref(a.attempt_id),
+        "phase" => to_string(a.phase),
+        "ordinal" => a.ordinal,
+        "step" => a.step,
+        "label" => a.label,
+        "started_at" => iso8601(a.started_at),
+        "ended_at" => iso8601(a.ended_at),
+        "duration_ms" => a.duration_ms,
+        "outcome" => to_string(a.outcome),
+        "model" => a.model,
+        "harness" => Records.PhaseAttempt.harness(a),
+        "cost_usd" => a.cost_usd,
+        "cost_kind" => to_string(a.cost_kind),
+        "substep" => safe_term(a.substep),
+        "session_id" => a.session_id,
+        "error" => safe_term(a.error),
+        "conversations" => conversations_document(a.conversations),
+        "transcript" => transcript_document(export[:transcript])
+      },
+      a.bugfix_attempt
+    )
   end
 
   # Feature 040: status/reason/size only — never a path, never content.

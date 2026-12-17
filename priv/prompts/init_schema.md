@@ -108,7 +108,8 @@ Per-target run defaults. Each sub-table is optional; omit it without evidence.
 
 - `plan_stack` — list of non-blank strings naming the stack the plan phase prefers.
 - `models.<phase>` — `"opus"` or `"sonnet"`, for these routed phases only: `specify`, `clarify`,
-  `plan`, `tasks`, `analyze`, `implement`, `converge`, `describe`.
+  `plan`, `tasks`, `analyze`, `implement`, `converge`, `describe`, `assess`, `review`, `fix`,
+  `test`.
 - `analyze.auto_remediation` — boolean.
 - `analyze.auto_remediation_threshold` — one of `low`, `medium`, `high`, `critical`, `blocker`.
 - `analyze.auto_remediation_attempt_limit` — integer 1 to 5.
@@ -119,6 +120,7 @@ Per-target run defaults. Each sub-table is optional; omit it without evidence.
 - `clarify.max_rounds` — integer 1 to 5.
 - `limits.phase_timeout_min` — integer >= 1.
 - `limits.implement_chunk_timeout_per_task_min` — integer >= 1.
+- `bugfix.max_attempts` — integer 1 to 5: how many attempts one bug fix gets.
 
 ```toml
 [run]

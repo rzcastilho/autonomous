@@ -17,7 +17,7 @@ defmodule Autonomous.HarnessRoute do
   alias Autonomous.{Config, HarnessCatalog, HarnessDescription}
 
   @routable ~w(specify clarify plan tasks analyze implement converge describe remediation
-               auto_remediation)a
+               auto_remediation assess review fix test)a
 
   @type ctx :: %{optional(atom()) => term()} | struct() | nil
 

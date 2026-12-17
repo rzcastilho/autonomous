@@ -72,6 +72,35 @@ defmodule Autonomous.SettingSourceTest do
     end
   end
 
+  describe "bugfix attempt limit (070)" do
+    test "carries a source only when an option, the record or the file set it" do
+      key = "bugfix_max_attempts"
+      filed = snapshot(%{"bugfix" => %{"max_attempts" => 3}})
+
+      refute Map.has_key?(SettingSource.capture_sources([], nil, []), key)
+      assert SettingSource.capture_sources([], filed, [])[key] == "file"
+
+      opts = [bugfix_max_attempts: 4]
+      assert SettingSource.capture_sources(opts, filed, [])[key] == "run_option"
+
+      assert SettingSource.capture_sources(opts, filed, [:bugfix_max_attempts])[key] ==
+               "recorded"
+
+      assert :bugfix_max_attempts in SettingSource.recorded_keys()
+    end
+
+    test "a resume that fell through writes a source only when the file declares it" do
+      filed = snapshot(%{"bugfix" => %{"max_attempts" => 3}})
+      fell = [:bugfix_max_attempts]
+
+      assert SettingSource.resume_updates([], fell, nil) == %{}
+      assert SettingSource.resume_updates([], fell, filed) == %{"bugfix_max_attempts" => "file"}
+
+      assert SettingSource.resume_updates(fell, [], nil) ==
+               %{"bugfix_max_attempts" => "recorded"}
+    end
+  end
+
   describe "label/1 and normalize/1" do
     test "labels render with spaces, nil reads as recorded" do
       assert SettingSource.label("run_option") == "run option"

@@ -271,7 +271,7 @@ defmodule Autonomous.RunContextTest do
       assert Keyword.get(merged, :auto_remediation_threshold) == "high"
       assert Keyword.get(merged, :clarify_max_rounds) == 1
       # eleven recorded keys + the two harness keys (066), minus the two the record supplied
-      assert length(fell_back) == 11
+      assert length(fell_back) == 12
       assert :harness_routes in fell_back
     end
 
@@ -356,7 +356,7 @@ defmodule Autonomous.RunContextTest do
 
       assert Keyword.fetch(merged, :pr_base) == :error
       assert :pr_base in fell_back
-      assert length(fell_back) == 13
+      assert length(fell_back) == 14
     end
 
     test "explicit opt > recorded > absent precedence holds for the auto-remediation fields too" do
@@ -413,5 +413,50 @@ defmodule Autonomous.RunContextTest do
       {merged, _fell_back} = RunContext.merge([], %RunContext{pr_base: nil})
       refute Keyword.has_key?(merged, :pr_base)
     end
+  end
+end
+
+defmodule Autonomous.RunContextBugfixTest do
+  # Feature 070 (T047): the bugfix attempt limit as a run setting. async: false — app env.
+  use ExUnit.Case, async: false
+
+  alias Autonomous.{Config, RunContext}
+
+  setup do
+    prior = Application.fetch_env(:autonomous, :bugfix_max_attempts)
+    Application.delete_env(:autonomous, :bugfix_max_attempts)
+
+    on_exit(fn ->
+      case prior do
+        {:ok, v} -> Application.put_env(:autonomous, :bugfix_max_attempts, v)
+        :error -> Application.delete_env(:autonomous, :bugfix_max_attempts)
+      end
+    end)
+  end
+
+  test "not declared: nothing is recorded, so a spec-driven record is unchanged" do
+    ctx = RunContext.capture([])
+    assert ctx.bugfix_max_attempts == nil
+    refute Map.has_key?(RunContext.to_map(ctx), "bugfix_max_attempts")
+  end
+
+  test "run option > recorded > file" do
+    Application.put_env(:autonomous, :bugfix_max_attempts, 3)
+    assert Config.bugfix_max_attempts() == 3
+    assert RunContext.capture([]).bugfix_max_attempts == 3
+
+    recorded = RunContext.from_map(%{"bugfix_max_attempts" => 4})
+
+    {merged, _} = RunContext.merge([], recorded)
+    assert RunContext.capture(merged).bugfix_max_attempts == 4
+
+    {merged, _} = RunContext.merge([bugfix_max_attempts: 5], recorded)
+    assert RunContext.capture(merged).bugfix_max_attempts == 5
+  end
+
+  test "round-trips through the recorded map" do
+    ctx = RunContext.capture(bugfix_max_attempts: 1)
+    assert RunContext.to_map(ctx)["bugfix_max_attempts"] == 1
+    assert RunContext.from_map(RunContext.to_map(ctx)).bugfix_max_attempts == 1
   end
 end

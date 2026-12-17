@@ -1021,4 +1021,119 @@ defmodule Autonomous.Web.RunDetailLiveTest do
     assert html =~ "session=0"
     assert html =~ "session=1"
   end
+
+  # ---- bugfix (feature 070, T036) -----------------------------------------
+
+  test "a bug fix shows its chip and the attempt on each row", %{conn: conn, repo_id: repo_id} do
+    {:ok, run_id} =
+      Writer.open_run(repo_id, %{
+        features: [
+          %{
+            feature_id: "014",
+            slug: "login-timeout",
+            path: "specs/014",
+            number: 14,
+            group: :ad_hoc,
+            created_at: DateTime.utc_now(),
+            workflow: :bugfix
+          }
+        ],
+        settings: %{},
+        scope: :ad_hoc,
+        layout: %{}
+      })
+
+    now = DateTime.utc_now()
+
+    :ok =
+      Writer.record_phase_attempt({repo_id, run_id}, %{
+        attempt: %{
+          feature_id: "014",
+          phase: :assess,
+          ordinal: 1,
+          step: 1,
+          label: "assess",
+          started_at: now,
+          ended_at: now,
+          duration_ms: 1,
+          outcome: :ok,
+          model: "opus",
+          cost_usd: 0.1,
+          cost_kind: :actual,
+          bugfix_attempt: 1
+        },
+        cost: %{amount_usd: 0.1, kind: :actual},
+        checkpoint: nil,
+        transcript: nil
+      })
+
+    {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+
+    assert html =~ "bug fix · attempt 1"
+    assert html =~ "assess #01 · attempt 1"
+  end
+
+  test "070: a bug fix's terminal reason reads in plain words, rows in attempt order", %{
+    conn: conn,
+    repo_id: repo_id
+  } do
+    {:ok, run_id} =
+      Writer.open_run(repo_id, %{
+        features: [
+          %{
+            feature_id: "014",
+            slug: "login-timeout",
+            path: "specs/014",
+            number: 14,
+            group: :ad_hoc,
+            created_at: DateTime.utc_now(),
+            workflow: :bugfix
+          }
+        ],
+        settings: %{},
+        scope: :ad_hoc,
+        layout: %{}
+      })
+
+    run_key = {repo_id, run_id}
+    now = DateTime.utc_now()
+
+    for {phase, step, attempt} <- [{:test, 4, 1}, {:assess, 1, 2}] do
+      :ok =
+        Writer.record_phase_attempt(run_key, %{
+          attempt: %{
+            feature_id: "014",
+            phase: phase,
+            ordinal: attempt,
+            step: step,
+            label: Atom.to_string(phase),
+            started_at: now,
+            ended_at: now,
+            duration_ms: 1,
+            outcome: :ok,
+            model: "opus",
+            cost_usd: 0.1,
+            cost_kind: :actual,
+            bugfix_attempt: attempt
+          },
+          cost: %{amount_usd: 0.1, kind: :actual},
+          checkpoint: nil,
+          transcript: nil
+        })
+    end
+
+    reason = {:bugfix_exhausted, 2, {:rejected, "wrong root cause"}}
+    :ok = Writer.record_feature_terminal(run_key, "014", :escalated, reason, [])
+
+    {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+
+    assert html =~
+             "no fix held after 2 attempts; last: review rejected the assessment: wrong root cause"
+
+    [first, second] =
+      for label <- ["test #01 · attempt 1", "assess #02 · attempt 2"],
+          do: html |> :binary.match(label) |> elem(0)
+
+    assert first < second
+  end
 end

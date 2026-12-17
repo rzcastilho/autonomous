@@ -441,6 +441,91 @@ for the interface contract.
 
 ---
 
+## Bug fix from a report or an issue (070)
+
+A second workflow, `assess → review → fix → test`, for one bug. It uses the Spec Kit `bug`
+extension, which the target must have committed (autonomous never installs it):
+
+```bash
+specify extension add bug   # in the target checkout, then commit .claude/skills and .specify
+```
+
+### Start
+
+```elixir
+Autonomous.run_spec("add(2, 3) returns -1", workflow: :bugfix)
+Autonomous.run_spec(nil, issue: 42, workflow: :bugfix)          # the issue is the report
+Autonomous.run_spec("…", workflow: :bugfix, bugfix_max_attempts: 3)
+```
+
+Console: Trigger → single spec → *Kind of work* → *Bug fix*. `run/1` (backlog), `resume/2`,
+`resume_run/1` and `continue_run/1` refuse `:workflow`. A missing bug skill is a preflight
+refusal that names it; nothing is created.
+
+Defaults in `.autonomous.toml` (all optional):
+
+```toml
+[run.models]
+assess = "opus"
+review = "opus"
+fix = "sonnet"
+test = "sonnet"
+
+[run.bugfix]
+max_attempts = 2        # 1 to 5; default 2
+
+[run.harness]
+review = "claude"
+```
+
+### The four reports
+
+Each attempt writes to `.specify/bugs/<id>-<slug>/` (attempt 2 and later add `-<n>`); all of
+them stay on the branch.
+
+| File | Written by | Read for |
+|---|---|---|
+| `assessment.md` | assess | verdict, severity, open questions |
+| `review.md` | review (Opus, standing in for you) | approve or reject, reasons |
+| `fix.md` | fix | applied / partial / not applied, deviations |
+| `test.md` | test | result, and a pass for reproduction, new tests and regression suite |
+
+`assess` and `review` may change nothing outside `.specify/bugs/`. A feature is done only when
+`test.md` says `verified` **and** all three checks are recorded as `pass`; the pull request body
+then has a `## Bug fix` section linking the four reports.
+
+### Reassessment
+
+A rejected review, a fix that asks for a new assessment, or a test that does not confirm starts
+the next attempt at `assess`, with the earlier reports as evidence. After a failed fix or test the
+attempt's source changes are reverted in one commit
+(`speckit: <id> revert bugfix attempt <n>`); reports are kept. A rejection changed no source, so
+nothing is reverted.
+
+### Why it stopped
+
+| Reason shown | Status | What to do |
+|---|---|---|
+| bug report assessed invalid | escalated | correct the report, or close the bug |
+| needs human — open questions in the assessment | escalated | resume at `assess` with the answers as `prompt:` |
+| fix reported partial / not applied | escalated | read `fix.md`; resume at `fix` with guidance |
+| no fix held after n attempts; last: … | escalated | read the last reports; resume, or raise the limit and start again |
+| needs human — missing dependencies | escalated | declare them in `.autonomous.toml` (list in the attempt's `needs-human.md`), restart, resume |
+| could not revert the failed attempt | failed | repair the kept worktree before resuming |
+| assess/review changed files outside the bug report | failed | inspect the kept worktree |
+
+### Resume
+
+```elixir
+Autonomous.resume("003")                                   # checkpointed phase and attempt
+Autonomous.resume("003", from: :review, prompt: "look at the parser")
+```
+
+`:from` takes `:assess | :review | :fix | :test` and applies to the checkpointed attempt; a
+spec-driven phase is refused naming the bugfix phases. A drain ends the run at the next session
+boundary; after a drain at a reassessment boundary, resume starts attempt n+1 without reverting
+again.
+
 ## Stacked sequential PR workflow (always on)
 
 Every run (019) builds features **one at a time** and opens a **pull request

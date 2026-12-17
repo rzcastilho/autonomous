@@ -132,7 +132,8 @@ defmodule Autonomous.Store.Records do
       :advanced_with_findings,
       :spec_number,
       :attachments,
-      :issue
+      :issue,
+      :workflow
     ]
 
     @type t :: %__MODULE__{
@@ -163,7 +164,8 @@ defmodule Autonomous.Store.Records do
             advanced_with_findings: map() | nil,
             spec_number: pos_integer() | nil,
             attachments: [map()] | nil,
-            issue: map() | nil
+            issue: map() | nil,
+            workflow: :sdd | :bugfix | nil
           }
   end
 
@@ -215,7 +217,8 @@ defmodule Autonomous.Store.Records do
       :session_id,
       :error,
       :conversations,
-      :harness
+      :harness,
+      :bugfix_attempt
     ]
 
     @type t :: %__MODULE__{
@@ -237,7 +240,8 @@ defmodule Autonomous.Store.Records do
             session_id: binary() | nil,
             error: term() | nil,
             conversations: nil | [Autonomous.Store.Records.ConversationRef.t()],
-            harness: nil | binary()
+            harness: nil | binary(),
+            bugfix_attempt: nil | pos_integer()
           }
 
     @doc """
@@ -261,7 +265,8 @@ defmodule Autonomous.Store.Records do
       :session_id,
       :implement_chunk,
       :analyze_remediation,
-      :updated_at
+      :updated_at,
+      :bugfix_attempt
     ]
 
     @type t :: %__MODULE__{
@@ -274,7 +279,8 @@ defmodule Autonomous.Store.Records do
             session_id: binary() | nil,
             implement_chunk: map() | nil,
             analyze_remediation: map() | nil,
-            updated_at: DateTime.t()
+            updated_at: DateTime.t(),
+            bugfix_attempt: nil | pos_integer()
           }
   end
 

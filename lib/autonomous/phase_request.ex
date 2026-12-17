@@ -20,6 +20,7 @@ defmodule Autonomous.PhaseRequest do
   """
 
   alias Autonomous.{
+    BugDir,
     Capability,
     CapabilityNote,
     Config,
@@ -37,6 +38,10 @@ defmodule Autonomous.PhaseRequest do
   }
 
   alias Autonomous.TaskPlan.TaskPhase
+
+  @bugfix_phases Autonomous.Pipeline.phases(:bugfix)
+  # The bugfix phases that build and run the target (review only reads).
+  @bugfix_run_phases @bugfix_phases -- [:review]
 
   @doc """
   Build the RunRequest for `feature` at `phase`.
@@ -78,19 +83,25 @@ defmodule Autonomous.PhaseRequest do
     * `:harness` — (066) the catalog name of the harness the session runs on (default: the
       built-in default). The skill invocation, the tool words of every prompt pack and the
       default model come from its description; the request carries it as `harness`.
+    * `:bugfix_attempt` — (070) the attempt of a bugfix phase (default 1): it names the report
+      directory and the slug the command is given.
+    * `:evidence` — (070) earlier attempts' report paths, listed for `:assess`; `[]` (default)
+      adds nothing.
   """
   @spec build(Feature.t(), atom(), keyword()) :: SessionRequest.t()
   def build(%Feature{} = feature, phase, opts \\ []) when is_atom(phase) do
     layout = Keyword.get(opts, :layout)
     container_engine = Keyword.get_lazy(opts, :container_engine, &ContainerEngine.advertised?/0)
     harness = harness(opts)
+    attempt = Keyword.get(opts, :bugfix_attempt) || 1
 
     SessionRequest.new!(
       prompt:
         feature
-        |> prompt(phase, layout, harness)
+        |> phase_prompt(phase, layout, harness, attempt, Keyword.get(opts, :evidence, []))
         |> apply_scope(phase, Keyword.get(opts, :scope), harness)
         |> append_fixed_environment(phase)
+        |> append_bugfix_environment(feature, phase, attempt)
         |> append_capabilities(phase, capabilities(opts), container_engine)
         |> append_container_engine(phase, container_engine)
         |> append_attachments(feature, phase, harness)
@@ -258,6 +269,43 @@ defmodule Autonomous.PhaseRequest do
 
   # ---- prompt assembly ----------------------------------------------------
 
+  defp phase_prompt(feature, phase, layout, harness, attempt, evidence)
+       when phase in @bugfix_phases,
+       do: bug_prompt(feature, phase, layout, harness, attempt, evidence)
+
+  defp phase_prompt(feature, phase, layout, harness, _attempt, _evidence),
+    do: prompt(feature, phase, layout, harness)
+
+  # 070: the upstream bug commands are given the slug, so both sides agree on the report
+  # directory; `review` has no upstream command and runs from its own pack.
+  defp bug_prompt(feature, phase, layout, harness, attempt, evidence) do
+    slug = BugDir.slug(feature, attempt)
+
+    pack =
+      "bug_#{phase}"
+      |> Prompts.render(harness)
+      |> String.replace("{{REPORT_DIR}}", BugDir.path(feature, attempt))
+      |> String.replace("{{REPORT}}", breakdown_ref(feature, layout))
+      |> String.replace("{{SLUG}}", slug)
+      |> String.trim_trailing()
+
+    head =
+      if phase == :review,
+        do: "",
+        else: "#{invoke(harness, "bug-#{phase}")} slug=#{slug}\n\n"
+
+    head <> pack <> evidence_block(phase, evidence) <> headless_rule(harness)
+  end
+
+  defp evidence_block(:assess, [_ | _] = paths) do
+    list = Enum.map_join(paths, "\n", &"- `#{&1}`")
+
+    "\n\n" <>
+      String.trim_trailing(String.replace(Prompts.load("bug_evidence"), "{{LIST}}", list))
+  end
+
+  defp evidence_block(_phase, _paths), do: ""
+
   # Pins SPECIFY_FEATURE_DIRECTORY to specs/<id>-<slug> — the exact slug the
   # worktree's branch (feature/<id>-<slug>) already carries — so specify's own
   # short-name generation can never pick a *different* spec-dir slug than the
@@ -375,10 +423,23 @@ defmodule Autonomous.PhaseRequest do
 
   defp append_fixed_environment(prompt, _phase), do: prompt
 
+  # 070: a bug fix has no spec, so its `## NEEDS HUMAN` section lives beside the reports.
+  defp append_bugfix_environment(prompt, feature, phase, attempt)
+       when phase in @bugfix_run_phases do
+    note =
+      "fixed_environment_bugfix"
+      |> Prompts.load()
+      |> String.replace("{{NEEDS_HUMAN_FILE}}", BugDir.file(feature, attempt, :needs_human))
+
+    prompt <> "\n\n" <> String.trim_trailing(note)
+  end
+
+  defp append_bugfix_environment(prompt, _feature, _phase, _attempt), do: prompt
+
   # 067 — same scope as the fixed-environment note. `engine_note?` is true only when the
   # container-engine note follows, so docker usage rules are stated once.
   defp append_capabilities(prompt, phase, capabilities, engine_note?)
-       when phase in [:implement, :converge, :remediation],
+       when phase in [:implement, :converge, :remediation | @bugfix_run_phases],
        do: prompt <> CapabilityNote.render(capabilities, engine_note?: engine_note?)
 
   defp append_capabilities(prompt, _phase, _capabilities, _engine_note?), do: prompt
@@ -388,8 +449,9 @@ defmodule Autonomous.PhaseRequest do
 
   # 046 — same scope as the fixed-environment note: only the phases that build and run the target's
   # tests learn about the engine; every other prompt stays byte-identical.
-  defp append_container_engine(prompt, phase, true) when phase in [:implement, :converge],
-    do: prompt <> ContainerEngine.prompt_note(true)
+  defp append_container_engine(prompt, phase, true)
+       when phase in [:implement, :converge | @bugfix_run_phases],
+       do: prompt <> ContainerEngine.prompt_note(true)
 
   defp append_container_engine(prompt, _phase, _container_engine), do: prompt
 
@@ -444,6 +506,13 @@ defmodule Autonomous.PhaseRequest do
   # `cwd = <worktree>`, so this is joined onto the worktree by the CLI, never
   # an absolute base-repo path. `nil` layout (tests, non-012 callers) falls
   # back to the pre-012 flat `Config.breakdown_dir/0`.
+  @doc """
+  The worktree-relative path the prompts name for `feature`'s seed file — for a bug fix,
+  its bug report.
+  """
+  @spec report_ref(Feature.t(), Autonomous.Layout.t() | nil) :: String.t()
+  def report_ref(feature, layout), do: breakdown_ref(feature, layout)
+
   defp breakdown_ref(%Feature{path: path}, nil) do
     Path.join(Config.breakdown_dir(), Path.basename(path))
   end

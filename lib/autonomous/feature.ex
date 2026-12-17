@@ -18,6 +18,9 @@ defmodule Autonomous.Feature do
     artifact resolution — nothing else (see `spec_id/1`, `spec_label/1`).
   * `issue` — `Autonomous.Issue.Link` of the GitHub issue a single-spec run
     was started from (feature 051); `nil` otherwise.
+  * `workflow` — `:sdd` (the spec-driven loop) or `:bugfix` (feature 070,
+    data-model.md `Feature.workflow`). Fixed at creation; backlog features are
+    always `:sdd`.
   """
 
   @enforce_keys [:id, :number, :slug, :path]
@@ -30,7 +33,8 @@ defmodule Autonomous.Feature do
             status: :pending,
             spec_number: nil,
             attachments: [],
-            issue: nil
+            issue: nil,
+            workflow: :sdd
 
   @type status ::
           :pending
@@ -51,7 +55,8 @@ defmodule Autonomous.Feature do
           status: status(),
           spec_number: pos_integer() | nil,
           attachments: [Autonomous.Attachment.t()],
-          issue: Autonomous.Issue.Link.t() | nil
+          issue: Autonomous.Issue.Link.t() | nil,
+          workflow: Autonomous.Pipeline.workflow()
         }
 
   @terminal_statuses [:done, :escalated, :halted, :failed]

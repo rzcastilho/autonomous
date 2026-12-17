@@ -84,7 +84,9 @@ is what `.autonomous.toml` declares, built into the image. `--agent-root` is ref
 prompt note `priv/prompts/fixed_environment.md` tells `implement`, `converge` and remediation sessions
 so, and to report a missing dependency as `## NEEDS HUMAN` in the feature's `spec.md`
 (Principle V): the feature is escalated with the names, never retried, and the orchestrator never
-edits or clears the section. The container remains the boundary.
+edits or clears the section. The container remains the boundary. A bug fix (070) has no
+`spec.md`: its `assess`, `fix` and `test` sessions get `priv/prompts/fixed_environment_bugfix.md`
+and report in the attempt's `needs-human.md`.
 
 Feature 067 narrows what "the environment" means: system packages, toolchains and declared
 capabilities. The project's own dependencies are not part of it — sessions install them into the

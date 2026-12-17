@@ -102,7 +102,8 @@ defmodule Autonomous.Store.Schema do
           :advanced_with_findings,
           :spec_number,
           :attachments,
-          :issue
+          :issue,
+          :workflow
         ],
         type: :set,
         storage: :disc_copies,
@@ -129,7 +130,8 @@ defmodule Autonomous.Store.Schema do
           :session_id,
           :error,
           :conversations,
-          :harness
+          :harness,
+          :bugfix_attempt
         ],
         type: :set,
         storage: :disc_copies,
@@ -147,7 +149,8 @@ defmodule Autonomous.Store.Schema do
           :session_id,
           :implement_chunk,
           :analyze_remediation,
-          :updated_at
+          :updated_at,
+          :bugfix_attempt
         ],
         type: :set,
         storage: :disc_copies,

@@ -37,7 +37,9 @@ Remove from the working tree the attempt's report of this phase and of every lat
 
 1. Boundary commit `speckit: <id> checkpoint after <phase>` (as for `:cont`).
 2. `attempt == limit` ⇒ terminal `{:escalated, {:bugfix_exhausted, attempt, cause}}`.
-3. `cause` is `{:reassess, _}` or `{:test, _, _}` ⇒ `Worktree.revert_attempt/4`; a failing git
+3. `cause` is `{:reassess, _}` or `{:test, _, _}` ⇒ `Worktree.revert_attempt/4`, keeping what the
+   orchestrator put on the branch (`.specify/bugs/`, the feature's bug report file, its
+   attachments directory); a failing git
    command ⇒ `{:failed, {:bugfix_revert_failed, detail}}`. `{:rejected, _}` ⇒ no revert (no source changed).
 4. Record checkpoint `%{phase: :assess, bugfix_attempt: attempt + 1, status: :in_progress}`.
 5. `Workers.drain_requested?/0` ⇒ `{:halted, :superseded}`.

@@ -117,13 +117,34 @@ defmodule Autonomous.ConsoleReadModel do
          measurements,
          %{feature_id: id, phase: phase} = meta
        ) do
-    feature = feature_slice(model, id)
+    previous = feature_slice(model, id)
+    feature = previous
 
     cell = %{state: :active, outcome: nil, cost: nil, model: meta[:model]}
     phases = Map.update(feature.phases, phase, cell, &%{&1 | state: :active, model: meta[:model]})
     windows = open_window(feature.windows, {:phase, phase}, measurements[:system_time])
 
     feature = %{feature | current_phase: phase, phases: phases, windows: windows}
+
+    # 070: a bugfix phase span carries its attempt.
+    feature =
+      case meta do
+        %{bugfix_attempt: n} when is_integer(n) ->
+          # A new attempt walks the workflow again: the last one's cells are not its own.
+          feature =
+            if n > (Map.get(previous, :bugfix_attempt) || n),
+              do: %{feature | phases: %{phase => cell}},
+              else: feature
+
+          Map.merge(feature, %{
+            workflow: :bugfix,
+            bugfix_attempt: n,
+            bugfix_max_attempts: Map.get(meta, :bugfix_max_attempts)
+          })
+
+        _ ->
+          feature
+      end
 
     model
     |> put_feature(id, feature)
@@ -491,6 +512,11 @@ defmodule Autonomous.ConsoleReadModel do
         overlay_observed(%{view | per_feature: per_feature}, now)
     end
   end
+
+  # 070: the attempt limit is a run setting; a recorded bug fix's row needs it for `k/n`.
+  defp run_detail_features(%{features: features, settings: %{"bugfix_max_attempts" => limit}})
+       when is_list(features),
+       do: Enum.map(features, &Map.put(&1, :bugfix_max_attempts, limit))
 
   defp run_detail_features(%{features: features}) when is_list(features), do: features
   defp run_detail_features(_run_detail), do: []

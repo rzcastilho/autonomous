@@ -4,8 +4,9 @@ defmodule Autonomous.SettingSource do
 
   Pure. Two questions, two functions:
 
-    * `capture_sources/3` — for the nine recorded run settings of a run record: the
-      source label stored with the run (`"run_option" | "recorded" | "file" | "default"`).
+    * `capture_sources/3` — for the nine recorded run settings of a run record (plus, 070, the
+      bugfix attempt limit once something sets it): the source label stored with the run
+      (`"run_option" | "recorded" | "file" | "default"`).
     * `config_source/2` — for the Configuration page, which shows what a run started now
       would use: `:live_edit | :file | :default` (an option or a recorded value never
       applies there).
@@ -27,8 +28,12 @@ defmodule Autonomous.SettingSource do
     auto_remediation_exhaustion_policy: "run.analyze.auto_remediation_exhaustion_policy",
     interactive_clarify: "run.clarify.interactive",
     clarify_answer_timeout_s: "run.clarify.answer_timeout_s",
-    clarify_max_rounds: "run.clarify.max_rounds"
+    clarify_max_rounds: "run.clarify.max_rounds",
+    bugfix_max_attempts: "run.bugfix.max_attempts"
   }
+
+  # 070: keys that carry a source only once set — a spec-driven run's sources are unchanged.
+  @optional_keys [:bugfix_max_attempts]
 
   @type stored :: String.t()
   @type shown :: :run_option | :recorded | :file | :default | :live_edit
@@ -49,6 +54,10 @@ defmodule Autonomous.SettingSource do
   @spec capture_sources(keyword(), RunDefaults.t() | nil, [atom()]) :: %{stored() => stored()}
   def capture_sources(opts, snapshot, recorded_keys) do
     @file_keys
+    |> Enum.filter(fn {key, dotted} ->
+      key not in @optional_keys or key in recorded_keys or Keyword.has_key?(opts, key) or
+        RunDefaults.set?(snapshot, dotted)
+    end)
     |> Map.new(fn {key, dotted} ->
       label =
         cond do
@@ -108,7 +117,10 @@ defmodule Autonomous.SettingSource do
           do: {Atom.to_string(key), "recorded"}
 
     fell =
-      for key <- fell_back, dotted = Map.get(@file_keys, key), into: %{} do
+      for key <- fell_back,
+          dotted = Map.get(@file_keys, key),
+          key not in @optional_keys or RunDefaults.set?(snapshot, dotted),
+          into: %{} do
         {Atom.to_string(key), if(RunDefaults.set?(snapshot, dotted), do: "file", else: "default")}
       end
 

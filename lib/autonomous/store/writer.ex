@@ -104,7 +104,8 @@ defmodule Autonomous.Store.Writer do
             ended_at: nil,
             spec_number: nil,
             attachments: attachment_records(f),
-            issue: issue_record(f)
+            issue: issue_record(f),
+            workflow: workflow_record(f)
           })
         )
       end)
@@ -156,7 +157,8 @@ defmodule Autonomous.Store.Writer do
                 ended_at: nil,
                 spec_number: nil,
                 attachments: attachment_records(f),
-                issue: issue_record(f)
+                issue: issue_record(f),
+                workflow: workflow_record(f)
               })
             )
 
@@ -174,6 +176,14 @@ defmodule Autonomous.Store.Writer do
     case Map.get(f, :issue) do
       %Autonomous.Issue.Link{} = l -> Autonomous.Issue.Link.to_record(l)
       %{} = m -> m
+      _ -> nil
+    end
+  end
+
+  # 070: only the bugfix kind is stored; `nil` reads as `:sdd`.
+  defp workflow_record(f) do
+    case Map.get(f, :workflow) do
+      :bugfix -> :bugfix
       _ -> nil
     end
   end
@@ -231,7 +241,8 @@ defmodule Autonomous.Store.Writer do
           session_id: Map.get(attempt, :session_id),
           error: Map.get(attempt, :error),
           conversations: Map.get(attempt, :conversations, []),
-          harness: Map.get(attempt, :harness)
+          harness: Map.get(attempt, :harness),
+          bugfix_attempt: Map.get(attempt, :bugfix_attempt)
         })
       )
 
@@ -1344,7 +1355,8 @@ defmodule Autonomous.Store.Writer do
         session_id: Map.get(checkpoint, :session_id),
         implement_chunk: Map.get(checkpoint, :implement_chunk),
         analyze_remediation: Map.get(checkpoint, :analyze_remediation),
-        updated_at: DateTime.utc_now()
+        updated_at: DateTime.utc_now(),
+        bugfix_attempt: Map.get(checkpoint, :bugfix_attempt)
       })
     )
   end

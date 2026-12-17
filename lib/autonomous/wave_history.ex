@@ -95,7 +95,7 @@ defmodule Autonomous.WaveHistory do
   def interrupt(row, :in_flight), do: row
 
   def interrupt(%{status: :running} = row, _run_state) do
-    case open_phase(Map.get(row, :current_phase)) do
+    case open_phase(Map.get(row, :current_phase), Map.get(row, :workflow) || :sdd) do
       nil ->
         %{row | status: :interrupted}
 
@@ -112,10 +112,10 @@ defmodule Autonomous.WaveHistory do
     Map.new(per_feature, fn {id, row} -> {id, interrupt(row, run_state)} end)
   end
 
-  defp open_phase(nil), do: List.first(Pipeline.phases())
+  defp open_phase(nil, workflow), do: Pipeline.first(workflow)
 
-  defp open_phase(current_phase) do
-    phases = Pipeline.phases()
+  defp open_phase(current_phase, workflow) do
+    phases = Pipeline.phases(workflow)
 
     case Enum.find_index(phases, &(&1 == current_phase)) do
       nil -> List.first(phases)

@@ -249,6 +249,33 @@ defmodule Autonomous.Web.ConfigLiveTest do
     refute html =~ "data-pack-source"
   end
 
+  # ---- 070 US4: the bugfix phases have their own model group ----------------
+
+  test "the bugfix phases are a model group of their own, with a source per phase",
+       %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/config")
+
+    for phase <- [:assess, :review, :fix, :test] do
+      assert has_element?(view, ~s([data-bugfix-models] [data-model-source="#{phase}"]))
+      assert has_element?(view, ~s([data-bugfix-models] input[name="model_#{phase}"]))
+      assert has_element?(view, ~s([data-bugfix-models] [data-harness-route="#{phase}"]))
+    end
+
+    refute has_element?(view, ~s([data-bugfix-models] input[name="model_plan"]))
+    # listed once: not repeated among the other sessions
+    assert render(view) |> String.split(~s(data-harness-route="assess")) |> length() == 2
+  end
+
+  test "editing a bugfix phase's model applies it as a live edit", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/config")
+
+    render_submit(view, "apply", submit_params(%{"model_fix" => "opus"}))
+
+    assert Config.model_for(:fix) == "opus"
+    assert has_element?(view, ~s([data-model-source="fix"][data-source="live_edit"]))
+    Application.delete_env(:autonomous, :models_live_edited)
+  end
+
   # ---- 033 US5: dirty tracking, sticky bar ---------------------------------
 
   test "form is clean on mount: data-dirty absent and no unsaved count", %{conn: conn} do

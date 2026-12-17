@@ -17,6 +17,8 @@ defmodule Autonomous.SingleSpec do
   Build a `Feature` for `description`, given the ids already taken by other
   features. Rejects a `nil`, empty, or whitespace-only description loudly
   rather than building an unidentified feature (constitution Principle II).
+
+  Options: `:breakdown_dir` and `:workflow` (`:sdd` default, feature 070).
   """
   @spec build(String.t() | nil, [String.t()], keyword()) ::
           {:ok, Feature.t()} | {:error, :empty_description}
@@ -43,7 +45,8 @@ defmodule Autonomous.SingleSpec do
            group: :ad_hoc,
            created_at: DateTime.utc_now(),
            status: :pending,
-           spec_number: nil
+           spec_number: nil,
+           workflow: Keyword.get(opts, :workflow, :sdd)
          }}
     end
   end

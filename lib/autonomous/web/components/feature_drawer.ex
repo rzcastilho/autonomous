@@ -78,11 +78,18 @@ defmodule Autonomous.Web.FeatureDrawerComponent do
           :if={@feature}
           phases={@feature[:phases] || %{}}
           status={@feature[:status] || :pending}
+          workflow={workflow(@feature)}
+          attempt={@feature[:bugfix_attempt]}
+          attempt_limit={@feature[:bugfix_max_attempts]}
         />
-        <.phase_position_label :if={@feature} phases={@feature[:phases] || %{}} />
+        <.phase_position_label
+          :if={@feature}
+          phases={@feature[:phases] || %{}}
+          workflow={workflow(@feature)}
+        />
         <ol class="drawer-phase-timeline">
           <li
-            :for={{phase, ordinal} <- Enum.with_index(Pipeline.phases(), 1)}
+            :for={{phase, ordinal} <- Enum.with_index(Pipeline.phases(workflow(@feature)), 1)}
             class="timeline-cell"
             data-phase={phase}
             data-phase-state={phase_state(@feature, phase)}
@@ -247,4 +254,6 @@ defmodule Autonomous.Web.FeatureDrawerComponent do
   defp awaiting_for(feature_id) do
     Enum.find(Autonomous.pending_questions(), &(&1.feature_id == feature_id))
   end
+
+  defp workflow(feature), do: (feature && feature[:workflow]) || :sdd
 end

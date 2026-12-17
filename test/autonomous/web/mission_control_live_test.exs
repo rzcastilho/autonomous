@@ -209,6 +209,36 @@ defmodule Autonomous.Web.MissionControlLiveTest do
     assert first_li =~ "MC-TEST-FEED-ENTRY"
   end
 
+  test "a bug fix's row walks the four bugfix phases with attempt k/n (070)", %{conn: conn} do
+    pid = start_coordinator([feat("mc070")])
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+    {:ok, view, _html} = live(conn, "/")
+
+    slice = %{
+      current_phase: :review,
+      phases: %{review: %{state: :active, outcome: nil, cost: nil, model: "opus"}},
+      spend: 0.0,
+      workflow: :bugfix,
+      bugfix_attempt: 2,
+      bugfix_max_attempts: 5
+    }
+
+    Phoenix.PubSub.broadcast(
+      Autonomous.PubSub,
+      ConsoleProjection.topic(),
+      {:console, :feature_updated, %{id: "mc070", feature: slice}}
+    )
+
+    row = Regex.run(~r/<tr[^>]*data-feature-row="mc070".*?<\/tr>/s, render(view)) |> hd()
+
+    assert Regex.scan(~r/data-phase="([a-z]+)"/, row, capture: :all_but_first) ==
+             [["assess"], ["review"], ["fix"], ["test"]]
+
+    assert row =~ "attempt 2/5"
+    assert row =~ "review · 2/4"
+  end
+
   test "a scope-narrowing-refused broadcast renders in the activity feed with no feature row affected",
        %{conn: conn} do
     pid = start_coordinator([feat("mc-scope")])

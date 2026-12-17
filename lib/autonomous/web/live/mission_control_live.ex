@@ -366,8 +366,11 @@ defmodule Autonomous.Web.MissionControlLive do
                       status={f.status}
                       chunk={f[:chunk]}
                       remediation={f[:remediation]}
+                      workflow={f[:workflow] || :sdd}
+                      attempt={f[:bugfix_attempt]}
+                      attempt_limit={f[:bugfix_max_attempts]}
                     />
-                    <.phase_position_label phases={f.phases} />
+                    <.phase_position_label phases={f.phases} workflow={f[:workflow] || :sdd} />
                   </td>
                   <td class="cell-secondary">{format_elapsed(f.elapsed_ms)}</td>
                   <td class="cell-spend">${format_money(f.spend)}</td>

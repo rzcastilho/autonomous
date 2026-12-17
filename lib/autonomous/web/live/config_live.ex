@@ -114,7 +114,7 @@ defmodule Autonomous.Web.ConfigLive do
       applied: applied,
       served_repo: Path.expand(Config.repo()),
       instance_node: Atom.to_string(node()),
-      model_sources: RunDefaultsView.model_sources(Pipeline.phases()),
+      model_sources: RunDefaultsView.model_sources(model_phases()),
       harness_routes: harness_routes(),
       harness_sources: RunDefaultsView.harness_sources(HarnessRoute.routable_keys())
     )
@@ -148,11 +148,14 @@ defmodule Autonomous.Web.ConfigLive do
     end)
   end
 
+  # Every phase with a model choice: the spec-driven loop, then the bugfix loop (070).
+  defp model_phases, do: Pipeline.phases() ++ Pipeline.phases(:bugfix)
+
   defp applied_fields do
     ctx = route_context()
 
     models =
-      Map.new(Pipeline.phases(), fn phase ->
+      Map.new(model_phases(), fn phase ->
         {"model_#{phase}", HarnessRoute.model_for(phase, ctx)}
       end)
 
@@ -205,7 +208,7 @@ defmodule Autonomous.Web.ConfigLive do
 
   defp build_change(edited) do
     %{
-      models: Map.new(Pipeline.phases(), fn phase -> {phase, edited["model_#{phase}"]} end),
+      models: Map.new(model_phases(), fn phase -> {phase, edited["model_#{phase}"]} end),
       pr_base: edited["pr_base"] || "",
       pr_remote: edited["pr_remote"] || ""
     }
@@ -259,22 +262,30 @@ defmodule Autonomous.Web.ConfigLive do
             <span>harness</span>
             <span>model</span>
           </div>
-          <div :for={{phase, idx} <- Enum.with_index(Pipeline.phases(), 1)} class="model-row">
-            <span class="model-row-index">{pad_ordinal(idx)}</span>
-            <span class="model-row-phase">{phase}</span>
-            <.harness_cell key={phase} harness={@harness_routes[phase]} source={@harness_sources[phase]} />
-            <div class="model-row-model">
-              <.model_choice phase={phase} harness={@harness_routes[phase]} edited={@edited} />
-              <span
-                class="run-context-chip"
-                data-model-source={phase}
-                data-source={Atom.to_string(@model_sources[phase])}
-              >{SettingSource.label(@model_sources[phase])}</span>
-            </div>
+          <.phase_row
+            :for={{phase, idx} <- Enum.with_index(Pipeline.phases(), 1)}
+            phase={phase}
+            index={idx}
+            harness={@harness_routes[phase]}
+            harness_source={@harness_sources[phase]}
+            model_source={@model_sources[phase]}
+            edited={@edited}
+          />
+          <div data-bugfix-models>
+            <div class="config-subsection-title">bugfix phases</div>
+            <.phase_row
+              :for={{phase, idx} <- Enum.with_index(Pipeline.phases(:bugfix), 1)}
+              phase={phase}
+              index={idx}
+              harness={@harness_routes[phase]}
+              harness_source={@harness_sources[phase]}
+              model_source={@model_sources[phase]}
+              edited={@edited}
+            />
           </div>
           <div class="config-subsection-title">other sessions</div>
           <div
-            :for={key <- HarnessRoute.routable_keys() -- Pipeline.phases()}
+            :for={key <- HarnessRoute.routable_keys() -- model_phases()}
             class="model-row"
           >
             <span class="model-row-index"></span>
@@ -368,6 +379,32 @@ defmodule Autonomous.Web.ConfigLive do
   end
 
   # ---- routing table cells ---------------------------------------------------
+
+  attr(:phase, :atom, required: true)
+  attr(:index, :integer, required: true)
+  attr(:harness, :any, required: true)
+  attr(:harness_source, :atom, required: true)
+  attr(:model_source, :atom, required: true)
+  attr(:edited, :map, required: true)
+
+  # One phase: its position in its workflow, the harness it routes to and its model choice.
+  defp phase_row(assigns) do
+    ~H"""
+    <div class="model-row">
+      <span class="model-row-index">{pad_ordinal(@index)}</span>
+      <span class="model-row-phase">{@phase}</span>
+      <.harness_cell key={@phase} harness={@harness} source={@harness_source} />
+      <div class="model-row-model">
+        <.model_choice phase={@phase} harness={@harness} edited={@edited} />
+        <span
+          class="run-context-chip"
+          data-model-source={@phase}
+          data-source={Atom.to_string(@model_source)}
+        >{SettingSource.label(@model_source)}</span>
+      </div>
+    </div>
+    """
+  end
 
   attr(:key, :atom, required: true)
   attr(:harness, :any, required: true)

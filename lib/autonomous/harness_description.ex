@@ -20,6 +20,7 @@ defmodule Autonomous.HarnessDescription do
     :label,
     :provider,
     :invocation,
+    :skill_dir,
     integration: %{dir: nil, install: nil},
     models: %{
       accepted: [],
@@ -42,6 +43,7 @@ defmodule Autonomous.HarnessDescription do
           label: String.t(),
           provider: String.t(),
           invocation: String.t(),
+          skill_dir: String.t(),
           integration: %{dir: String.t(), install: String.t()},
           models: %{
             accepted: [String.t()],
@@ -61,10 +63,10 @@ defmodule Autonomous.HarnessDescription do
 
   @version 1
   @name_re ~r/\A[a-z][a-z0-9_]*\z/
-  @top_keys ~w(version name label provider integration invocation models approval
+  @top_keys ~w(version name label provider integration invocation skill_dir models approval
                headless_disallowed credentials tools prompt_terms checks)
   @default_keys ~w(specify clarify plan tasks analyze implement converge describe
-                   auto_remediation init)
+                   auto_remediation init assess review fix test)
   @default_atoms %{
     "specify" => :specify,
     "clarify" => :clarify,
@@ -75,7 +77,11 @@ defmodule Autonomous.HarnessDescription do
     "converge" => :converge,
     "describe" => :describe,
     "auto_remediation" => :auto_remediation,
-    "init" => :init
+    "init" => :init,
+    "assess" => :assess,
+    "review" => :review,
+    "fix" => :fix,
+    "test" => :test
   }
   @approvals %{"permission_responder" => :permission_responder}
   @checks %{
@@ -108,6 +114,7 @@ defmodule Autonomous.HarnessDescription do
     {label, v} = take_string(map, "label", file, v)
     {provider, v} = take_provider(map, provider_names, file, v)
     {invocation, v} = take_invocation(map, file, v)
+    {skill_dir, v} = take_skill_dir(map, file, v)
     {integration, v} = take_integration(map, file, v)
     {models, v} = take_models(map, file, v)
     {approval, v} = take_approval(map, file, v)
@@ -124,6 +131,7 @@ defmodule Autonomous.HarnessDescription do
          label: label,
          provider: provider,
          invocation: invocation,
+         skill_dir: skill_dir,
          integration: integration,
          models: models,
          approval: approval,
@@ -164,6 +172,14 @@ defmodule Autonomous.HarnessDescription do
   @doc "Substitute `{command}` in the invocation template."
   @spec invocation(t(), String.t() | atom()) :: String.t()
   def invocation(%__MODULE__{invocation: template}, command),
+    do: String.replace(template, "{command}", to_string(command))
+
+  @doc """
+  The folder, under the integration directory, that holds `command`'s skill
+  (feature 070: the bugfix preflight looks for it).
+  """
+  @spec skill_dir(t(), String.t() | atom()) :: String.t()
+  def skill_dir(%__MODULE__{skill_dir: template}, command),
     do: String.replace(template, "{command}", to_string(command))
 
   @doc "`true` when `check` (e.g. `:workspace_trust`) applies to this harness."
@@ -232,6 +248,27 @@ defmodule Autonomous.HarnessDescription do
       if is_binary(template) and length(String.split(template, "{command}")) != 2,
         do: v ++ ["#{file}: invocation: must contain {command} exactly once"],
         else: v
+
+    {template, v}
+  end
+
+  defp take_skill_dir(map, file, v) do
+    {template, v} = take_string(map, "skill_dir", file, v)
+
+    v =
+      cond do
+        not is_binary(template) ->
+          v
+
+        length(String.split(template, "{command}")) != 2 ->
+          v ++ ["#{file}: skill_dir: must contain {command} exactly once"]
+
+        Path.type(template) != :relative or ".." in Path.split(template) ->
+          v ++ ["#{file}: skill_dir: must be a relative path inside the integration dir"]
+
+        true ->
+          v
+      end
 
     {template, v}
   end

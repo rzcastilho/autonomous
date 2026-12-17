@@ -8,7 +8,7 @@ defmodule Autonomous.Web.RunDefaultsView do
   and the boot snapshot.
   """
 
-  alias Autonomous.{Config, RunDefaults, SettingSource}
+  alias Autonomous.{Bugfix, Config, RunDefaults, SettingSource}
 
   @type row :: %{key: String.t(), value: String.t(), source: :file | :default}
 
@@ -65,6 +65,10 @@ defmodule Autonomous.Web.RunDefaultsView do
       row(
         "run.limits.implement_chunk_timeout_per_task_min",
         minutes(Config.implement_chunk_timeout_per_task())
+      ),
+      row(
+        "run.bugfix.max_attempts",
+        Config.bugfix_max_attempts() || Bugfix.default_max_attempts()
       )
     ]
   end

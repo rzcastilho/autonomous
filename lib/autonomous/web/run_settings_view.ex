@@ -29,8 +29,12 @@ defmodule Autonomous.Web.RunSettingsView do
   def rows(_other), do: []
 
   # 066: a run that routes nothing records no harness, and a Claude-only run's page is
-  # unchanged — the harness rows appear only once a route exists.
-  defp shown?(key, nil) when key in ~w(harness_default harness_routes), do: false
+  # unchanged — the harness rows appear only once a route exists. 070: the bugfix attempt
+  # limit likewise appears only on a record that holds it.
+  defp shown?(key, nil)
+       when key in ~w(harness_default harness_routes bugfix_max_attempts),
+       do: false
+
   defp shown?(_key, _value), do: true
 
   @doc """

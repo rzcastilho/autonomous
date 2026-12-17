@@ -16,7 +16,8 @@ defmodule Autonomous.Config do
   # The routed phases `models/0` reports (feature 065 routing; `init` is outside on purpose:
   # `models/0` feeds RunDefaults, LiveConfig and every recorded run setting, none of which may
   # gain an `init` entry). Defaults live in the harness descriptions (066), not here.
-  @routed_phases ~w(specify clarify plan tasks analyze implement converge describe)a
+  @routed_phases ~w(specify clarify plan tasks analyze implement converge describe
+                   assess review fix test)a
 
   @default_init_cost_estimate 0.60
 
@@ -288,6 +289,13 @@ defmodule Autonomous.Config do
   @spec auto_remediation_attempt_limit() :: pos_integer()
   def auto_remediation_attempt_limit, do: get(:auto_remediation_attempt_limit, 2)
 
+  @doc """
+  The bugfix attempt limit declared as `run.bugfix.max_attempts` (070); `nil` when the target
+  declares none (`Bugfix.default_max_attempts/0` then applies).
+  """
+  @spec bugfix_max_attempts() :: pos_integer() | nil
+  def bugfix_max_attempts, do: get(:bugfix_max_attempts, nil)
+
   @doc "The `run.harness.default` declared in the target file (`nil` = none; 066)."
   @spec harness_default() :: String.t() | nil
   def harness_default, do: get(:harness_default, nil)
@@ -313,7 +321,11 @@ defmodule Autonomous.Config do
     analyze: 0.40,
     implement: 2.50,
     converge: 0.30,
-    remediation: 0.30
+    remediation: 0.30,
+    assess: 0.40,
+    review: 0.40,
+    fix: 0.60,
+    test: 0.30
   }
 
   @price_classes [:input, :output, :cache_read, :cache_write]

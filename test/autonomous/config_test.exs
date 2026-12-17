@@ -220,4 +220,11 @@ defmodule Autonomous.ConfigTest do
     on_exit(fn -> Application.put_env(:autonomous, :plan_stack, original) end)
     assert Config.plan_stack() == []
   end
+
+  test "the bugfix phases are routed to their harness defaults (070)" do
+    for {phase, model} <- [assess: "opus", review: "opus", fix: "sonnet", test: "sonnet"] do
+      assert Config.default_model("claude", phase) == model
+      assert Config.models()[phase] == model
+    end
+  end
 end

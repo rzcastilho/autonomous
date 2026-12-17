@@ -273,6 +273,14 @@ defmodule Autonomous.RecoveryTest do
     assert [%Feature{id: "001", spec_number: 42}] = features
   end
 
+  test "to_feature/1 restores the workflow kind; a pre-070 record reads :sdd (070)" do
+    base = %{feature_id: "001", slug: "a", path: "specs/001-a.md"}
+
+    assert Recovery.to_feature(base).workflow == :sdd
+    assert Recovery.to_feature(Map.put(base, :workflow, nil)).workflow == :sdd
+    assert Recovery.to_feature(Map.put(base, :workflow, :bugfix)).workflow == :bugfix
+  end
+
   test "to_feature/1 restores the attachment manifest; absent or nil is []" do
     rec = %{
       original_name: "a.png",

@@ -14,6 +14,7 @@ defmodule Autonomous.RunDefaults do
   """
 
   alias Autonomous.{
+    Bugfix,
     Config,
     HarnessCatalog,
     HarnessDescription,
@@ -34,6 +35,7 @@ defmodule Autonomous.RunDefaults do
             analyze: %{},
             clarify: %{},
             limits: %{},
+            bugfix: %{},
             harness: %{default: nil, routes: %{}}
 
   @type violation :: {String.t(), term(), String.t() | :unknown_key | :malformed}
@@ -43,6 +45,7 @@ defmodule Autonomous.RunDefaults do
           analyze: %{atom() => term()},
           clarify: %{atom() => term()},
           limits: %{atom() => pos_integer()},
+          bugfix: %{atom() => pos_integer()},
           harness: %{default: String.t() | nil, routes: %{String.t() => String.t()}}
         }
 
@@ -50,6 +53,7 @@ defmodule Autonomous.RunDefaults do
               auto_remediation_model auto_remediation_exhaustion_policy)
   @clarify ~w(interactive answer_timeout_s max_rounds)
   @limits ~w(phase_timeout_min implement_chunk_timeout_per_task_min)
+  @bugfix ~w(max_attempts)
 
   # 065: a setting the session contract cannot honour is refused by name, not ignored.
   @retired_limits %{
@@ -60,10 +64,12 @@ defmodule Autonomous.RunDefaults do
   @groups [
     {"analyze", :analyze, @analyze},
     {"clarify", :clarify, @clarify},
-    {"limits", :limits, @limits}
+    {"limits", :limits, @limits},
+    {"bugfix", :bugfix, @bugfix}
   ]
 
-  @phases ~w(specify clarify plan tasks analyze implement converge describe)
+  @phases ~w(specify clarify plan tasks analyze implement converge describe
+             assess review fix test)
 
   # 066: the keys of `[run.harness]` (the routable keys of `HarnessRoute`); `init` is refused.
   @init_refusal "is not routable: init runs before this file exists; use scripts/autonomous init --harness"
@@ -111,13 +117,13 @@ defmodule Autonomous.RunDefaults do
         {"harness", %{} = table}, {acc, vs} ->
           Enum.reduce(table, {acc, vs}, &harness/2)
 
-        {group, %{} = table}, {acc, vs} when group in ~w(analyze clarify limits) ->
+        {group, %{} = table}, {acc, vs} when group in ~w(analyze clarify limits bugfix) ->
           {_g, field, names} = List.keyfind(@groups, group, 0)
           Enum.reduce(table, {acc, vs}, &group_entry(group, field, names, &1, &2))
 
         {key, value}, {acc, vs} ->
           reason =
-            if key in ~w(models analyze clarify limits harness),
+            if key in ~w(models analyze clarify limits bugfix harness),
               do: :malformed,
               else: :unknown_key
 
@@ -301,6 +307,12 @@ defmodule Autonomous.RunDefaults do
   defp check("limits", _name, v) when is_integer(v) and v >= 1, do: {:ok, v}
   defp check("limits", _name, _v), do: {:error, "is not an integer >= 1"}
 
+  defp check("bugfix", "max_attempts", v) do
+    if Bugfix.valid_max_attempts?(v),
+      do: {:ok, v},
+      else: {:error, "is not an integer from 1 to 5"}
+  end
+
   defp boolean(v) when is_boolean(v), do: {:ok, v}
   defp boolean(_), do: {:error, "is not a boolean"}
 
@@ -370,7 +382,8 @@ defmodule Autonomous.RunDefaults do
       harness_default: t.harness.default,
       harness_routes: if(t.harness.routes == %{}, do: nil, else: t.harness.routes),
       phase_timeout: minutes(t.limits[:phase_timeout_min]),
-      implement_chunk_timeout_per_task: minutes(t.limits[:implement_chunk_timeout_per_task_min])
+      implement_chunk_timeout_per_task: minutes(t.limits[:implement_chunk_timeout_per_task_min]),
+      bugfix_max_attempts: t.bugfix[:max_attempts]
     ]
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
   end

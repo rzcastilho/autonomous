@@ -42,7 +42,15 @@ defmodule Autonomous.HarnessCatalogParityTest do
       {"unknown check", &Map.put(&1, "checks", ["other"]), false},
       {"prompt term not a string", &put_in(&1, ["prompt_terms", "tool:Read"], 1), false},
       {"meta_key empty", &put_in(&1, ["tools", "meta_key"], ""), false},
-      {"label missing", &Map.delete(&1, "label"), false}
+      {"label missing", &Map.delete(&1, "label"), false},
+      {"skill_dir missing", &Map.delete(&1, "skill_dir"), false},
+      {"skill_dir without placeholder", &Map.put(&1, "skill_dir", "speckit"), false},
+      {"skill_dir twice", &Map.put(&1, "skill_dir", "{command}-{command}"), false},
+      {"skill_dir absolute", &Map.put(&1, "skill_dir", "/x/{command}"), false},
+      {"skill_dir parent", &Map.put(&1, "skill_dir", "../{command}"), false},
+      {"skill_dir not a string", &Map.put(&1, "skill_dir", 1), false},
+      {"missing bugfix default",
+       &update_in(&1, ["models", "defaults"], fn d -> Map.delete(d, "assess") end), false}
     ]
   end
 

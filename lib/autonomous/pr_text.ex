@@ -8,8 +8,9 @@ defmodule Autonomous.PrText do
   (zero-padded spec number, or `"not allocated"`), `:environment_note` (string from
   `EnvironmentChange.pr_note/2`, default `""`) and `:harness_note` (string from
   `HarnessNote.pr_note/1`, default `""`: empty unless an attempt ran on a harness other than
-  the default, feature 066). Notes are appended in the order `Remediation` · `Attachments` ·
-  environment · harnesses · `Issue`, so `Closes #N` stays last.
+  the default, feature 066) and `:bugfix_note` (`BugfixNote.pr_note/1`, default `""`, 070).
+  Notes are appended in the order `Remediation` · `Attachments` · environment · harnesses ·
+  bug fix · `Issue`, so `Closes #N` stays last.
   """
 
   alias Autonomous.{Attachments, Feature, Issue, Remediation}
@@ -19,6 +20,7 @@ defmodule Autonomous.PrText do
           optional(:description) => map() | nil,
           optional(:environment_note) => String.t(),
           optional(:harness_note) => String.t(),
+          optional(:bugfix_note) => String.t(),
           optional(:spec_label) => String.t()
         }
 
@@ -29,6 +31,7 @@ defmodule Autonomous.PrText do
         Attachments.pr_note(feature) <>
         Map.get(context, :environment_note, "") <>
         Map.get(context, :harness_note, "") <>
+        Map.get(context, :bugfix_note, "") <>
         Issue.pr_note(feature.issue, base)
 
     case Map.get(context, :description) do

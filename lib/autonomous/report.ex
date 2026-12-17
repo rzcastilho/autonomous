@@ -4,7 +4,7 @@ defmodule Autonomous.Report do
   surface. Pure — takes the snapshot map, returns a string.
   """
 
-  alias Autonomous.{Config, HarnessNote, PublishOutcome}
+  alias Autonomous.{BugfixNote, BugfixOutcome, Config, HarnessNote, Pipeline, PublishOutcome}
 
   @doc "Format a `Coordinator.status/0` snapshot as a table."
   @spec format_status(map()) :: String.t()
@@ -29,6 +29,7 @@ defmodule Autonomous.Report do
       "spend:  $#{fmt_spend(Map.get(snapshot, :spend, 0.0))}#{spend_suffix(snapshot)}",
       advanced_line(snapshot),
       harnesses_lines(snapshot),
+      bugfix_lines(snapshot),
       awaiting_line(snapshot),
       clarify_line(snapshot),
       stopped_line(snapshot),
@@ -98,6 +99,21 @@ defmodule Autonomous.Report do
         |> Enum.sort_by(fn {id, _} -> id end)
         |> Enum.map_join("\n", fn {id, attempts} ->
           "harnesses: " <> HarnessNote.report_line(id, attempts)
+        end)
+
+      _ ->
+        nil
+    end
+  end
+
+  # 070: one `bugfix:` line per bug fix; absent for a spec-driven run.
+  defp bugfix_lines(snapshot) do
+    case Map.get(snapshot, :report) do
+      %{bugfix: %{} = by_feature} when map_size(by_feature) > 0 ->
+        by_feature
+        |> Enum.sort_by(fn {id, _} -> id end)
+        |> Enum.map_join("\n", fn {id, %{attempts: n}} ->
+          "bugfix: " <> BugfixNote.report_line(id, [%{bugfix_attempt: n}])
         end)
 
       _ ->
@@ -323,6 +339,15 @@ defmodule Autonomous.Report do
   def format_reason({:preflight, problems}) when is_list(problems),
     do: "preflight failed: " <> Enum.map_join(problems, "; ", &format_reason/1)
 
+  # 070: the bugfix attempt limit is out of range.
+  def format_reason({:invalid_bugfix_max_attempts, value}),
+    do: "bugfix_max_attempts #{inspect(value)} is not an integer from 1 to 5"
+
+  # 070: a resume named a phase the feature's workflow does not have. The term carries only
+  # the phase, so the workflow it was refused for is the other one.
+  def format_reason({:unknown_phase, phase}),
+    do: "unknown phase #{inspect(phase)}" <> phase_hint(phase)
+
   # 048: publishing credentials. The term stays a 3-tuple; the text names the
   # `pr_remote` config key rather than embedding the remote URL.
   def format_reason({:publish_credential_missing, :push, :no_agent}),
@@ -471,7 +496,23 @@ defmodule Autonomous.Report do
   def format_reason({:session_died, kind}) when kind in [:start_failed, :ended_early],
     do: "session #{died_phrase(kind)}"
 
-  def format_reason(reason), do: PublishOutcome.describe(reason) || inspect(reason)
+  # 070: the only other refusal of the `workflow:` option.
+  def format_reason({:unsupported_option, :workflow}),
+    do: "option workflow is only accepted by run_spec (it is read from the run record after that)"
+
+  def format_reason(reason),
+    do: PublishOutcome.describe(reason) || BugfixOutcome.describe(reason) || inspect(reason)
+
+  defp phase_hint(phase) do
+    cond do
+      Pipeline.phase?(phase, :sdd) -> " for a bug fix" <> phase_list(:bugfix)
+      Pipeline.phase?(phase, :bugfix) -> " for a spec-driven feature" <> phase_list(:sdd)
+      true -> ""
+    end
+  end
+
+  defp phase_list(workflow),
+    do: " (its phases are #{Enum.join(Pipeline.phases(workflow), ", ")})"
 
   @doc "Render a recorded session's outcome term (`ConversationOutcome`)."
   @spec format_outcome(term()) :: String.t()

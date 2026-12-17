@@ -33,18 +33,18 @@ defmodule Autonomous.Store.MigrationV10Test do
     {repo, run_id}
   end
 
-  test "the v10 migration is registered and issue is the last attribute" do
+  test "the v10 migration is registered and issue precedes the 070 column" do
     assert Migrations.current_version() >= 10
     assert {10, description, fun} = List.keyfind(Migrations.all(), 10, 0)
     assert description =~ "speckit_feature_run.issue"
     assert is_function(fun, 0)
-    assert List.last(Schema.table(:speckit_feature_run).attributes) == :issue
+    assert [:issue, :workflow] = Enum.take(Schema.table(:speckit_feature_run).attributes, -2)
     assert %Records.FeatureRun{}.issue == nil
   end
 
   test "a v9 tuple plus a trailing nil decodes as a feature with no issue" do
     attrs = Schema.table(:speckit_feature_run).attributes
-    v9 = List.delete(attrs, :issue)
+    v9 = attrs -- [:issue, :workflow]
 
     tuple =
       List.to_tuple([
@@ -63,7 +63,8 @@ defmodule Autonomous.Store.MigrationV10Test do
           end)
       ])
 
-    migrated = Tuple.insert_at(tuple, tuple_size(tuple), nil)
+    # Migration 10's nil, then migration 13's.
+    migrated = Enum.reduce(1..2, tuple, fn _, t -> Tuple.insert_at(t, tuple_size(t), nil) end)
 
     assert {:ok, %Records.FeatureRun{issue: nil, feature_id: "001", attachments: []}} =
              Records.decode(:speckit_feature_run, migrated)

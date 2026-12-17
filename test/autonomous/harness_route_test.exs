@@ -116,4 +116,12 @@ defmodule Autonomous.HarnessRouteTest do
       assert HarnessRoute.model(:tasks, c, nil) == {:ok, "sonnet"}
     end
   end
+
+  test "the four bugfix phases are routable keys (070)" do
+    for key <- [:assess, :review, :fix, :test] do
+      assert key in HarnessRoute.routable_keys()
+      assert HarnessRoute.resolve(key, ctx(nil, %{Atom.to_string(key) => "stub"})) == "stub"
+      assert HarnessRoute.resolve(key, nil) == "claude"
+    end
+  end
 end

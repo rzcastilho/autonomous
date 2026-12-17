@@ -18,6 +18,7 @@ defmodule Autonomous.Web.RunDetailLive do
   use Autonomous.Web, :live_view
 
   alias Autonomous.{
+    BugfixOutcome,
     Config,
     ConsoleProjection,
     Cost,
@@ -289,6 +290,9 @@ defmodule Autonomous.Web.RunDetailLive do
               {f.feature_id} · {f.slug} · spec {spec_label(f.spec_number)}
             </span>
             <.status_pill status={f.status} />
+            <span :if={bugfix_attempt(f)} class="run-context-chip" data-workflow="bugfix">
+              bug fix · attempt {bugfix_attempt(f)}
+            </span>
             <a
               :if={Map.get(@live_sessions, f.feature_id)}
               href={"/live/" <> Map.get(@live_sessions, f.feature_id)}
@@ -321,7 +325,7 @@ defmodule Autonomous.Web.RunDetailLive do
               <tbody>
                 <%= for {a, attempt_index} <- Enum.with_index(f.phase_attempts) do %>
                   <tr data-attempt={attempt_ref(a)}>
-                    <td>{a.phase} #{pad_ordinal(a.ordinal)}</td>
+                    <td>{a.phase} #{pad_ordinal(a.ordinal)}{attempt_suffix(a)}</td>
                     <td>{a.outcome}</td>
                     <td data-model={a.model}>{a.model}</td>
                     <td data-harness={attempt_harness(a)}>{attempt_harness_label(a)}</td>
@@ -381,7 +385,7 @@ defmodule Autonomous.Web.RunDetailLive do
                 <dt>status</dt>
                 <dd>{f.checkpoint.status}</dd>
                 <dt>reason</dt>
-                <dd>{format_value(f.checkpoint.reason)}</dd>
+                <dd>{BugfixOutcome.describe(f.checkpoint.reason) || format_value(f.checkpoint.reason)}</dd>
               </dl>
               <a
                 :if={diverted?(f)}
@@ -634,7 +638,10 @@ defmodule Autonomous.Web.RunDetailLive do
   # the named artifact. A publish-failed/branch-drift reason (027) renders via
   # `PublishOutcome.describe/1`, tried first. Every other reason renders as
   # before (FR-013).
-  defp format_reason(reason), do: PublishOutcome.describe(reason) || format_legacy_reason(reason)
+  defp format_reason(reason),
+    do:
+      PublishOutcome.describe(reason) || BugfixOutcome.describe(reason) ||
+        format_legacy_reason(reason)
 
   defp format_legacy_reason({:empty_checkpoint, phase}), do: "#{phase} committed no change"
 
@@ -657,6 +664,17 @@ defmodule Autonomous.Web.RunDetailLive do
 
   # 065: a figure that is not a provider-reported one says how it was known. A reported
   # (`:actual`) or pre-065 record renders exactly as before.
+  # 070: the latest attempt of a bug fix (`nil` for a spec-driven feature).
+  defp bugfix_attempt(%{workflow: :bugfix} = feature) do
+    attempts = for %{bugfix_attempt: n} <- feature.phase_attempts, is_integer(n), do: n
+    Enum.max(attempts, fn -> 1 end)
+  end
+
+  defp bugfix_attempt(_feature), do: nil
+
+  defp attempt_suffix(%{bugfix_attempt: n}) when is_integer(n), do: " · attempt #{n}"
+  defp attempt_suffix(_attempt), do: ""
+
   # 066: the harness an attempt ran on. A row written before 066 (no key, or `nil`) ran on the
   # built-in default harness, the only one that existed.
   defp attempt_harness(attempt),

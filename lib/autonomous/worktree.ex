@@ -28,6 +28,8 @@ defmodule Autonomous.Worktree do
         }
 
   @scaffold_dirs [".specify"]
+  # The directories of the base whose entry names carry a spec number (070).
+  @numbered_roots ["specs/", ".specify/bugs/"]
 
   @doc """
   Create a worktree for `feature`.
@@ -229,6 +231,72 @@ defmodule Autonomous.Worktree do
     with {:ok, _} <- git(path, ["reset", "--hard", "HEAD"]),
          {:ok, _} <- git(path, ["clean", "-fd"]) do
       :ok
+    end
+  end
+
+  @doc """
+  Put every path not starting with one of `keep_prefixes` (a string or a list) back to what it was at `base`, as one
+  commit (feature 070, research R5): a failed bugfix attempt leaves the source
+  as it was before attempt 1 while its reports stay on the branch. Expects a
+  clean tree (call it right after the boundary commit).
+
+  `:noop` when nothing outside `keep_prefixes` differs; `{:error, detail}` naming
+  the git command and its output when any step fails.
+  """
+  @spec revert_attempt(t(), String.t(), String.t() | [String.t()], String.t()) ::
+          :ok | :noop | {:error, String.t()}
+  def revert_attempt(%__MODULE__{path: path}, base, keep_prefixes, message) do
+    with {:ok, out} <-
+           revert_git(path, ["diff", "--name-status", "--no-renames", "-z", base, "HEAD"]) do
+      {added, present_at_base} =
+        out
+        |> String.split(<<0>>, trim: true)
+        |> Enum.chunk_every(2)
+        |> Enum.map(fn [status, changed] -> {status, changed} end)
+        |> Enum.reject(fn {_status, changed} -> String.starts_with?(changed, keep_prefixes) end)
+        |> Enum.split_with(fn {status, _changed} -> status == "A" end)
+
+      # Additions go first: one may sit where a file of `base` has to come back.
+      with :ok <- each_path_batch(path, ["rm", "-q"], added),
+           :ok <- each_path_batch(path, ["checkout", base], present_at_base) do
+        commit_revert(path, message)
+      end
+    end
+  end
+
+  defp each_path_batch(path, command, changes) do
+    changes
+    |> Enum.map(fn {_status, changed} -> changed end)
+    |> Enum.chunk_every(200)
+    |> Enum.reduce_while(:ok, fn batch, :ok ->
+      case revert_git(path, ["--literal-pathspecs" | command] ++ ["--" | batch]) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp commit_revert(path, message) do
+    # `diff --cached --quiet` exits 0 when nothing is staged.
+    case git(path, ["diff", "--cached", "--quiet"]) do
+      {:ok, _} ->
+        :noop
+
+      {:error, _} ->
+        author = ["-c", "user.name=autonomous", "-c", "user.email=orchestrator@speckit.local"]
+
+        with {:ok, _} <- revert_git(path, author ++ ["commit", "-q", "-m", message]), do: :ok
+    end
+  end
+
+  defp revert_git(path, args) do
+    case git(path, args) do
+      {:ok, out} ->
+        {:ok, out}
+
+      {:error, {:git_failed, code, out}} ->
+        command = Enum.find(args, &(&1 in ["diff", "rm", "checkout", "commit"]))
+        {:error, "git #{command} exited #{code}: #{out}"}
     end
   end
 
@@ -474,25 +542,27 @@ defmodule Autonomous.Worktree do
   end
 
   @doc """
-  Bare `specs/` entry names present on `base` (a git ref — `"HEAD"`, `"main"`,
-  a branch, a sha), read via `git -C <repo> ls-tree --name-only <base> specs/`.
+  Bare entry names of `specs/` and `.specify/bugs/` present on `base` (a git ref
+  — `"HEAD"`, `"main"`, a branch, a sha), read via `git -C <repo> ls-tree`.
   Reads the **ref**, not the base repo's working tree (research R1) — correct
   for a stacked run whose base is the previous feature's branch, not whatever
-  the base repo happens to have checked out.
+  the base repo happens to have checked out. Bugfix report directories start
+  with a spec number, so a merged bugfix keeps its number taken (070, FR-006a).
 
-  `{:ok, []}` when `specs/` does not exist on the ref (git exits 0 with no
-  output). Only a git invocation failure returns `{:error, _}`.
+  `{:ok, []}` when neither exists on the ref (git exits 0 with no output). Only
+  a git invocation failure returns `{:error, _}`.
   """
   @spec spec_dirs(Path.t(), String.t()) :: {:ok, [String.t()]} | {:error, term()}
   def spec_dirs(repo, base) when is_binary(repo) and is_binary(base) do
-    case git(repo, ["ls-tree", "--name-only", base, "specs/"]) do
+    case git(repo, ["ls-tree", "--name-only", base] ++ @numbered_roots) do
       {:ok, out} ->
         entries =
           out
           |> String.split("\n", trim: true)
           |> Enum.map(fn line ->
             line
-            |> String.trim_leading("specs/")
+            |> String.replace_prefix("specs/", "")
+            |> String.replace_prefix(Autonomous.BugDir.keep_prefix(), "")
             |> String.trim_trailing("/")
           end)
           |> Enum.uniq()
@@ -571,6 +641,62 @@ defmodule Autonomous.Worktree do
   @spec fork_point(t(), String.t()) :: {:ok, String.t()} | {:error, term()}
   def fork_point(%__MODULE__{repo: repo, branch: branch}, base) when is_binary(base) do
     git(repo, ["merge-base", branch, base])
+  end
+
+  @typedoc "What a worktree holds beyond its `HEAD`: every changed or untracked path with its content hash."
+  @type snapshot :: %{head: String.t(), files: %{optional(String.t()) => binary() | :absent}}
+
+  @doc """
+  Record the worktree's `HEAD` and the content of every changed or untracked path (070,
+  research R6b), for `changed_since/2`. Ignored files are not listed.
+  """
+  @spec snapshot(t()) :: {:ok, snapshot()} | {:error, String.t()}
+  def snapshot(%__MODULE__{path: path}) do
+    with {:ok, head} <- git(path, ["rev-parse", "HEAD"]),
+         {:ok, dirty} <- dirty_paths(path) do
+      files = Map.new(dirty, &{&1, content_hash(Path.join(path, &1))})
+      {:ok, %{head: head, files: files}}
+    else
+      {:error, reason} -> {:error, inspect(reason)}
+    end
+  end
+
+  @doc """
+  The paths changed since `before`, sorted: committed after its `HEAD`, or whose working-tree
+  state differs from the recorded one. A file dirty before and untouched since is not listed.
+  """
+  @spec changed_since(t(), snapshot()) :: {:ok, [String.t()]} | {:error, String.t()}
+  def changed_since(%__MODULE__{path: path} = wt, %{head: head, files: before}) do
+    with {:ok, now} <- snapshot(wt),
+         {:ok, committed} <-
+           git(path, ["diff", "--name-only", "--no-renames", "-z", head, now.head]) do
+      moved =
+        for name <- Enum.uniq(Map.keys(before) ++ Map.keys(now.files)),
+            Map.get(before, name) != Map.get(now.files, name),
+            do: name
+
+      {:ok, Enum.sort(Enum.uniq(split_nul(committed) ++ moved))}
+    else
+      {:error, reason} -> {:error, if(is_binary(reason), do: reason, else: inspect(reason))}
+    end
+  end
+
+  defp dirty_paths(path) do
+    args = ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"]
+
+    case System.cmd("git", ["-C", path | args], stderr_to_stdout: true) do
+      {out, 0} -> {:ok, out |> split_nul() |> Enum.map(&String.slice(&1, 3..-1//1))}
+      {out, status} -> {:error, {:git_status, status, String.trim(out)}}
+    end
+  end
+
+  defp split_nul(out), do: String.split(out, <<0>>, trim: true)
+
+  defp content_hash(file) do
+    case File.read(file) do
+      {:ok, bytes} -> :crypto.hash(:sha256, bytes)
+      {:error, _} -> :absent
+    end
   end
 
   @doc """
