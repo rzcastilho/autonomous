@@ -13,7 +13,10 @@ defmodule Autonomous.PhaseRequest do
   the v3 harness has none of them. Every session runs unattended; the orchestrator
   answers permission requests (`Autonomous.Harness.Permission`) and the container
   (`scripts/autonomous`) is the outer boundary. The shell timeouts and the session
-  `PATH` travel in `SessionRequest.env`.
+  `PATH` travel in `SessionRequest.env`, and so does the 068 overlay that unsets the
+  orchestrator-only variables (`Autonomous.SessionEnv`: `MIX_ENV`, `RELEASE_*`, ...) a target
+  does not declare (`false` value = unset). Options `:declared_env` and `:vm_env_names` are
+  test seams for that overlay.
   """
 
   alias Autonomous.{
@@ -26,6 +29,7 @@ defmodule Autonomous.PhaseRequest do
     HarnessDescription,
     Layout,
     Prompts,
+    SessionEnv,
     SessionPath,
     SessionRequest,
     ShellTimeouts,
@@ -223,6 +227,15 @@ defmodule Autonomous.PhaseRequest do
     |> deadline_ms()
     |> ShellTimeouts.for_deadline()
     |> put_path()
+    |> Map.merge(isolation_overlay(opts))
+  end
+
+  # 068 — orchestrator-only variables are unset in every session unless the target declares them.
+  defp isolation_overlay(opts) do
+    SessionEnv.overlay(
+      Keyword.get_lazy(opts, :vm_env_names, fn -> Map.keys(System.get_env()) end),
+      Keyword.get_lazy(opts, :declared_env, &SessionEnv.declared/0)
+    )
   end
 
   # 053 — declared volume dirs and the target image's manager `path` go first in every

@@ -1,5 +1,19 @@
 <!--
 Sync Impact Report
+Version change: 18.2.0 → 18.3.0
+Bump rationale: MINOR. Feature 068 (session environment isolation). Guidance is
+  materially expanded: sessions stop inheriting the orchestrator's runtime
+  variables; a target may still declare them. Nothing else changes.
+Modified principles:
+  - III Container-bounded: the fixed-environment bullet names the exclusion of
+    orchestrator runtime variables from a session's launch environment.
+Modified sections: none.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+Follow-up TODOs: none.
+
+Prior report (18.2.0):
 Version change: 18.1.0 → 18.2.0
 Bump rationale: MINOR. Feature 067 (fixed-environment misclassification).
   Guidance is materially expanded: one permission is made explicit; nothing is
@@ -974,7 +988,10 @@ Headless sessions run without a human to approve tool calls. There is exactly
   system packages, toolchains and declared capabilities of the image.
   Installing the project's own declared dependencies into the worktree from its
   committed manifest and lockfile is not an environment change; a new project
-  dependency MUST be recorded there in the feature branch;
+  dependency MUST be recorded there in the feature branch. A session's launch
+  environment MUST NOT carry the orchestrator's own runtime variables (`MIX_ENV`,
+  `MIX_ARCHIVES`, `PHX_SERVER`, `ROOTDIR`, `BINDIR`, `EMU`, `PROGNAME`, `RELEASE_*`)
+  unless the target declares them in `.autonomous.toml`;
 - the correctness gates (branch drift, artifact substance, incomplete
   session, analyze, clarify) and the session deadlines are not containment.
   They are unaffected by this principle.
@@ -1467,4 +1484,4 @@ deviation already is. Reviews and PRs MUST verify compliance with these
 principles; the constitution and the feature plans together are the
 runtime guidance for autonomous and human contributors alike.
 
-**Version**: 18.2.0 | **Ratified**: 2026-07-11 | **Last Amended**: 2026-12-13
+**Version**: 18.3.0 | **Ratified**: 2026-07-11 | **Last Amended**: 2026-12-16

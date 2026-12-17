@@ -126,6 +126,27 @@ defmodule Autonomous.TargetFilePyTest do
       assert out =~ "image.manager[2].env.FOO: FOO is already set by image.manager[1]"
     end
 
+    test "MIX_ENV is declarable in a manager and a volume; RELEASE_* and PHX_SERVER stay refused (068)",
+         %{repo: repo} do
+      ok_manager =
+        "version = 1\n[image]\n" <> @manager <> "env = { MIX_ENV = \"test\" }\n"
+
+      ok_volume =
+        "version = 1\n[[volume]]\nname = \"a\"\npath = \"/var/lib/autonomous/volumes/a\"\n" <>
+          "env = { MIX_ENV = \"test\" }\n"
+
+      assert {0, _} = check(repo, ok_volume)
+      assert {0, _} = check(repo, ok_manager)
+
+      bad =
+        "version = 1\n[image]\n" <>
+          @manager <> "env = { RELEASE_COOKIE = \"x\", PHX_SERVER = \"1\" }\n"
+
+      assert {2, out} = check(repo, bad)
+      assert out =~ "RELEASE_COOKIE is reserved"
+      assert out =~ "PHX_SERVER is reserved"
+    end
+
     test "commands: line break, empty, whitespace only", %{repo: repo} do
       text =
         "version = 1\n[image]\nsetup = [\"a\\nb\", \"\", \"  \"]\n" <>

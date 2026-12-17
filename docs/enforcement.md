@@ -270,3 +270,11 @@ upgrade without losing the constitution:
 4. Re-run `TargetPreflight.verify/1` and diff `constitution.md` against the backup.
 5. `specify self check` to confirm the CLI version, and record the tag in
    `config.exs` (`:speckit_version`).
+
+## Session environment isolation (068)
+
+A session's launch environment is the container environment minus the orchestrator-only list
+(`MIX_ENV`, `MIX_ARCHIVES`, `PHX_SERVER`, `ROOTDIR`, `BINDIR`, `EMU`, `PROGNAME` and every `RELEASE_*` variable), unless the target declares the name (manager or volume `env`). Enforced in
+`PhaseRequest.session_env/1` through `SessionEnv.overlay/2` for every session kind; guarded by
+`session_env_isolation_test`. Out of scope (follow-up): `AUTONOMOUS_*` variables and toolchain
+defaults. See `docs/container.md`.

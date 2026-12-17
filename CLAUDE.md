@@ -157,8 +157,8 @@ volumes, chowns mount roots in one provisioning container, writes the `applied.c
 `AUTONOMOUS_VOLUME_PATH`); the entrypoint re-prepends the path inside `mise exec`. `volumes --target <repo>`
 and `reset-cache --target <repo> [--volume n]...` read only the `[[volume]]` table (the one named 052
 exception: a read-only command that reads the file); `stop --purge` still removes volumes by label and does
-not read the file. Sessions inherit the container env untouched, except the four publishing variables
-(`PhaseRequest` unchanged; see Publishing credentials; guarded by `session_env_inheritance_test`).
+not read the file. Sessions inherit the container env, except the four publishing variables and the
+orchestrator-only list (see Session environment isolation, 068; guarded by `session_env_inheritance_test`).
 Configuration shows a "declared volumes" group via `AppliedVolumes` (parse), `VolumeUsage` (async
 `du -sk -x`) and `VolumesView`; no declaration => page and start path byte-identical. Constitution 12.0.0
 (Principle III limit (7)). No store change. Smoke: `scripts/container-smoke.sh volumes`.
@@ -825,6 +825,20 @@ becomes `{:needs_human, {:missing_dependencies, names, [declared_capabilities: p
 063's 2-tuple), built only by `NeedsHuman.missing_dependencies_reason/1`, never recomputed, escalation
 behaviour unchanged. `Report`, Run Detail and Escalations (`Web.DeclaredCapabilityView`) render it. No
 store change. Constitution 18.2.0. See `docs/runbook.md`, `specs/067-fixed-environment-misclassification/`.
+
+## Session environment isolation (feature 068)
+
+Sessions no longer inherit the orchestrator's runtime variables: `MIX_ENV`, `MIX_ARCHIVES`, `PHX_SERVER`, `ROOTDIR`, `BINDIR`, `EMU`, `PROGNAME` and every `RELEASE_*` variable.
+`Autonomous.SessionEnv` (pure `names/0`, `prefixes/0`, `orchestrator_only?/1`, `overlay/2`; edge `declared/0`)
+yields `SessionRequest.env` entries mapping each to `false` (unset under `env_mode: :overlay`), or to the
+declared value when the target declares it (manager `env` via `DeclaredEnvironment`, `[[volume]]` `env` via
+`AppliedVolumes`). Single site: `PhaseRequest.session_env/1` (test seams `:declared_env`, `:vm_env_names`).
+`SessionRequest.env` accepts `String.t() | false`. `MIX_ENV` moved from `volumes.py` `RESERVED_VARIABLES` to
+`ALLOWED_IMAGE_OVERRIDES` (declarable); `RELEASE_*` and `PHX_SERVER` stay reserved. Guard:
+`session_env_isolation_test` (baseline from a raw request; `MIX_ARCHIVES` excluded from the received-env check
+because the mise `python3` shim re-sets it for the fake agent). Out of scope: `AUTONOMOUS_*`, toolchain
+defaults. Constitution 18.3.0 (Principle III). No store change (schema stays v12). See `docs/container.md`,
+`specs/068-session-env-isolation/`.
 
 ## Test fixtures
 
