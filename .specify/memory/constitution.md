@@ -1,5 +1,22 @@
 <!--
 Sync Impact Report
+Version change: 18.3.0 → 18.4.0
+Bump rationale: MINOR. Feature 070 (bugfix workflow). Guidance is materially
+  expanded: a second workflow kind gets its own gates. Nothing is removed or made
+  weaker for the spec-driven workflow.
+Modified principles:
+  - V Human-in-the-Loop Escalation: the `## NEEDS HUMAN` rule names the bugfix
+    attempt's `needs-human.md`; a new paragraph defines the bugfix gates and the
+    bounded reassessment below the review gate.
+Modified sections:
+  - Development Workflow: the first bullet names the bugfix workflow; the gate
+    bullet names the review gate and places the reassessment below it.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+Follow-up TODOs: none.
+
+Prior report (18.3.0):
 Version change: 18.2.0 → 18.3.0
 Bump rationale: MINOR. Feature 068 (session environment isolation). Guidance is
   materially expanded: sessions stop inheriting the orchestrator's runtime
@@ -1040,7 +1057,8 @@ it does not resolve anything without one.
 
 The escalation is not limited to clarify. After every implement, converge and
 remediation session, an unresolved `## NEEDS HUMAN` section in this feature's
-`spec.md` MUST escalate the feature to `:escalated`, naming what the section
+`spec.md` (for a bugfix feature: after every assess, fix and test session, in the
+current attempt's `needs-human.md`) MUST escalate the feature to `:escalated`, naming what the section
 names (a missing dependency of the fixed environment is the expected case). The
 orchestrator MUST NOT edit or clear that section; only a session or a human does.
 The interactive-clarify wait below stays clarify-only.
@@ -1138,6 +1156,25 @@ and each non-phase session to a harness described under `priv/harnesses/`. A rou
 captured into the run record with its source and shown on every surface that describes the
 run; a route absent everywhere resolves to the built-in default harness, which is not an
 explicit choice.
+
+A **bugfix** feature (feature 070) replaces the spec-driven gates with its own,
+each decided from the attempt's committed reports:
+
+- an assessment with verdict `invalid`, or with any open
+  `[NEEDS CLARIFICATION]` marker, MUST escalate before any source change;
+- a review session (the human stand-in, a session distinct from assess) MUST
+  approve the assessment before fix runs. A reject, a fix that reports the
+  assessment was wrong, and a test result that is not a `verified` backed by
+  passing reproduction, new-test and regression checks start a **reassessment**:
+  the failed attempt's source changes are reverted and assess runs again with
+  that evidence. The reassessment sits below the review gate the way
+  auto-remediation sits below the analyze gate; it is bounded by a per-run attempt
+  limit (1–5, default 2), every attempt is recorded, and the attempt that reaches
+  the limit MUST escalate. That escalation is the gate's diversion and is never
+  retried past the human;
+- a fix reporting `partial` or `not-applied` without asking for reassessment
+  MUST escalate;
+- a bugfix feature MUST NOT reach `:done` without a confirmed `verified` result.
 
 Escalated and halted features MUST retain their worktree for post-mortem;
 only `:done` features remove it. A human resolution path (`resolve/1`) MUST
@@ -1457,9 +1494,14 @@ four permitted keyframes.
 ## Development Workflow
 
 - Work is spec-driven and feature-by-feature through the Spec Kit loop:
-  `specify → clarify → plan → tasks → analyze → implement → converge`.
+  `specify → clarify → plan → tasks → analyze → implement → converge`. A
+  single-spec feature MAY instead run the bugfix workflow
+  `assess → review → fix → test` (Principle V), driven by Spec Kit's `bug`
+  extension.
 - The clarify gate (human stand-in) and the deterministic analyze gate are
-  mandatory quality gates; a phase MAY auto-retry a transient failure, but a gate
+  mandatory quality gates, and for a bugfix feature the review gate (human
+  stand-in) and the verification gate are; the bounded reassessment below the
+  review gate (Principle V) is not a retry past it; a phase MAY auto-retry a transient failure, but a gate
   diversion (`:escalated` / `:halted`) MUST NOT be retried past the human. A
   clarify re-run carrying a human's answers from an interactive clarify round
   (Principle V) is the human's resolution, not a retry past them.
@@ -1484,4 +1526,4 @@ deviation already is. Reviews and PRs MUST verify compliance with these
 principles; the constitution and the feature plans together are the
 runtime guidance for autonomous and human contributors alike.
 
-**Version**: 18.3.0 | **Ratified**: 2026-07-11 | **Last Amended**: 2026-12-16
+**Version**: 18.4.0 | **Ratified**: 2026-07-11 | **Last Amended**: 2026-12-17

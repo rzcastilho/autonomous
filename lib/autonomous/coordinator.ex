@@ -317,8 +317,19 @@ defmodule Autonomous.Coordinator do
       spend_kinds: spend_kinds(state),
       advanced_with_findings: advanced_with_findings(state, done),
       clarify_rounds: clarify_rounds_report(state),
-      harnesses: harnesses_report(state)
+      harnesses: harnesses_report(state),
+      bugfix: bugfix_report(state)
     }
+  end
+
+  # 070: `%{feature_id => %{attempts: n}}` for the run's bug fixes, `nil` when it has none.
+  defp bugfix_report(%__MODULE__{run_key: nil}), do: nil
+
+  defp bugfix_report(%__MODULE__{run_key: run_key}) do
+    case Query.bugfix_attempts(run_key) do
+      attempts when attempts == %{} -> nil
+      attempts -> Map.new(attempts, fn {id, n} -> {id, %{attempts: n}} end)
+    end
   end
 
   # 066 (FR-010): `%{}` unless some attempt of this run ran on a harness other than the default

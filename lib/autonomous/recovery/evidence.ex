@@ -13,9 +13,12 @@ defmodule Autonomous.Recovery.Evidence do
   passed in by the caller (`Recovery.plan_run/2`,
   `Recovery.Rebuild.propose/3`) as `feature_record`, `nil` for a feature the
   store never named. Git-sourced signals are unchanged.
+
+  070: a bug fix has no converge transcript. Its done marker is the latest attempt's
+  `test.md` on the feature branch, read as verified with every check confirmed.
   """
 
-  alias Autonomous.{Feature, Pipeline, Store, Worktree}
+  alias Autonomous.{BugDir, BugReport, Feature, Pipeline, Store, Worktree}
 
   @enforce_keys [:feature_id]
   defstruct feature_id: nil,
@@ -24,7 +27,8 @@ defmodule Autonomous.Recovery.Evidence do
             pr_record?: false,
             pr_remote?: :unknown,
             checkpoint: nil,
-            final_marker?: false
+            final_marker?: false,
+            workflow: :sdd
 
   @type t :: %__MODULE__{
           feature_id: String.t(),
@@ -33,7 +37,8 @@ defmodule Autonomous.Recovery.Evidence do
           pr_record?: boolean(),
           pr_remote?: boolean() | :unknown,
           checkpoint: map() | nil,
-          final_marker?: boolean()
+          final_marker?: boolean(),
+          workflow: Pipeline.workflow()
         }
 
   @type git_result :: %{branch_committed?: boolean(), last_boundary_phase: Pipeline.phase() | nil}
@@ -71,7 +76,8 @@ defmodule Autonomous.Recovery.Evidence do
       pr_record?: pr_record?,
       pr_remote?: if(pr_record?, do: :unknown, else: safe_remote(remote, feature.id)),
       checkpoint: store_checkpoint(feature_record),
-      final_marker?: final_marker?(feature_record)
+      final_marker?: final_marker?(feature, feature_record),
+      workflow: feature.workflow
     }
   end
 
@@ -93,7 +99,7 @@ defmodule Autonomous.Recovery.Evidence do
     if branch_exists?(repo, branch) do
       %{
         branch_committed?: true,
-        last_boundary_phase: newest_boundary_phase(repo, branch, feature.id)
+        last_boundary_phase: newest_boundary_phase(repo, branch, feature)
       }
     else
       %{branch_committed?: false, last_boundary_phase: nil}
@@ -104,21 +110,21 @@ defmodule Autonomous.Recovery.Evidence do
     match?({:ok, _}, git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/#{branch}"]))
   end
 
-  defp newest_boundary_phase(repo, branch, feature_id) do
+  defp newest_boundary_phase(repo, branch, feature) do
     case git(repo, ["log", branch, "--format=%s"]) do
       {:ok, output} ->
         output
         |> String.split("\n", trim: true)
-        |> Enum.find_value(&parse_boundary(&1, feature_id))
+        |> Enum.find_value(&parse_boundary(&1, feature))
 
       {:error, _} ->
         nil
     end
   end
 
-  defp parse_boundary(subject, feature_id) do
+  defp parse_boundary(subject, %Feature{id: feature_id, workflow: workflow}) do
     with %{"id" => ^feature_id, "phase" => phase} <- Regex.named_captures(@boundary_re, subject),
-         {:ok, parsed} <- Pipeline.parse(phase) do
+         {:ok, parsed} <- Pipeline.parse(phase, workflow) do
       parsed
     else
       _ -> nil
@@ -177,9 +183,37 @@ defmodule Autonomous.Recovery.Evidence do
 
   @converge_ready_marker ~r/^\#\#[ \t]+CONVERGE:[ \t]+READY[ \t]*$/m
 
+  defp final_marker?(%Feature{workflow: :bugfix} = feature, _feature_record),
+    do: verified_fix?(feature)
+
+  defp final_marker?(_feature, feature_record), do: converged?(feature_record)
+
+  # 070: only the latest assessed attempt decides — an earlier attempt's report is history.
+  defp verified_fix?(feature) do
+    %Worktree{repo: repo, branch: branch} = Worktree.locate(feature)
+
+    with {:ok, listing} <-
+           git(repo, ["ls-tree", "-r", "--name-only", branch, "--", BugDir.keep_prefix()]),
+         attempt when is_integer(attempt) <-
+           BugDir.latest_attempt(feature, assessed_dirs(listing)),
+         {:ok, report} <-
+           git(repo, ["show", "#{branch}:#{BugDir.file(feature, attempt, :test)}"]),
+         {:ok, %{result: :verified, unconfirmed: []}} <- BugReport.parse_test(report) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp assessed_dirs(listing) do
+    for path <- String.split(listing, "\n", trim: true),
+        Path.basename(path) == "assessment.md",
+        do: path |> Path.dirname() |> Path.basename()
+  end
+
   # The converge attempt's transcript — highest ordinal `phase: :converge`
   # `phase_attempt`, same regex the pre-018 `07-converge.md` file grep used.
-  defp final_marker?(%{phase_attempts: attempts}) when is_list(attempts) do
+  defp converged?(%{phase_attempts: attempts}) when is_list(attempts) do
     attempts
     |> Enum.filter(&(&1.phase == :converge))
     |> Enum.max_by(& &1.ordinal, fn -> nil end)
@@ -189,7 +223,7 @@ defmodule Autonomous.Recovery.Evidence do
     end
   end
 
-  defp final_marker?(_feature_record), do: false
+  defp converged?(_feature_record), do: false
 
   defp converge_marker?(attempt_id) do
     case Store.transcript(attempt_id) do

@@ -373,8 +373,16 @@ defmodule Autonomous.Web.PipelineDagLive do
               status={node_status(@chain_view, link.feature.id)}
               chunk={node_chunk(@chain_view, link.feature.id)}
               remediation={node_remediation(@chain_view, link.feature.id)}
+              workflow={node_workflow(@chain_view, link.feature.id)}
+              attempt={node_attempt(@chain_view, link.feature.id)}
+              attempt_limit={node_attempt_limit(@chain_view, link.feature.id)}
             />
-            <.phase_position_label phases={node_phases(@chain_view, link.feature.id)} />
+            <.phase_position_label
+              phases={node_phases(@chain_view, link.feature.id)}
+              workflow={node_workflow(@chain_view, link.feature.id)}
+              attempt={node_attempt(@chain_view, link.feature.id)}
+              attempt_limit={node_attempt_limit(@chain_view, link.feature.id)}
+            />
             <div class="dag-node-spend">${format_money(node_spend(@chain_view, link.feature.id))}</div>
           </div>
         </div>
@@ -419,8 +427,16 @@ defmodule Autonomous.Web.PipelineDagLive do
               phases={node_phases(@view, link.feature.id)}
               status={node_status(@view, link.feature.id)}
               remediation={node_remediation(@view, link.feature.id)}
+              workflow={node_workflow(@view, link.feature.id)}
+              attempt={node_attempt(@view, link.feature.id)}
+              attempt_limit={node_attempt_limit(@view, link.feature.id)}
             />
-            <.phase_position_label phases={node_phases(@view, link.feature.id)} />
+            <.phase_position_label
+              phases={node_phases(@view, link.feature.id)}
+              workflow={node_workflow(@view, link.feature.id)}
+              attempt={node_attempt(@view, link.feature.id)}
+              attempt_limit={node_attempt_limit(@view, link.feature.id)}
+            />
             <div class="dag-node-spend">${format_money(node_spend(@view, link.feature.id))}</div>
           </div>
         </div>
@@ -520,6 +536,10 @@ defmodule Autonomous.Web.PipelineDagLive do
   defp node_spend(view, id), do: get_in(view.per_feature, [id, :spend]) || 0.0
   defp node_phases(view, id), do: get_in(view.per_feature, [id, :phases]) || %{}
   defp node_chunk(view, id), do: get_in(view.per_feature, [id, :chunk])
+
+  defp node_workflow(view, id), do: get_in(view.per_feature, [id, :workflow]) || :sdd
+  defp node_attempt(view, id), do: get_in(view.per_feature, [id, :bugfix_attempt])
+  defp node_attempt_limit(view, id), do: get_in(view.per_feature, [id, :bugfix_max_attempts])
 
   defp node_remediation(view, id), do: get_in(view.per_feature, [id, :remediation])
 

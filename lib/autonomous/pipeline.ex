@@ -59,9 +59,30 @@ defmodule Autonomous.Pipeline do
   alias Autonomous.Severity
 
   @ordered [:specify, :clarify, :plan, :tasks, :analyze, :implement, :converge]
+  # Feature 070 — the bugfix workflow's phases. Their transition table is
+  # `Autonomous.Bugfix`; only the session gates below are shared with it.
+  @bugfix [:assess, :review, :fix, :test]
+  @session_phases @ordered ++ @bugfix
+  # The phases that scan for a missing-dependency section (063, 070).
+  @dependency_phases [:implement, :converge] ++ @bugfix
+
+  @typedoc "The kind of work a feature does (070), fixed at creation."
+  @type workflow :: :sdd | :bugfix
 
   @typedoc "A pipeline phase. `:done` is the terminal marker, not in the run order."
-  @type phase :: :specify | :clarify | :plan | :tasks | :analyze | :implement | :converge | :done
+  @type phase ::
+          :specify
+          | :clarify
+          | :plan
+          | :tasks
+          | :analyze
+          | :implement
+          | :converge
+          | :assess
+          | :review
+          | :fix
+          | :test
+          | :done
 
   @typedoc "Whether the phase itself succeeded or errored."
   @type outcome :: :ok | :error
@@ -100,52 +121,71 @@ defmodule Autonomous.Pipeline do
   @spec phases() :: [phase()]
   def phases, do: @ordered
 
+  @doc "The workflow a phase atom belongs to (070; phase names are distinct between the two)."
+  @spec workflow_of(atom()) :: workflow()
+  def workflow_of(phase) when phase in @bugfix, do: :bugfix
+  def workflow_of(_phase), do: :sdd
+
+  @doc "The ordered phases of `workflow` (070)."
+  @spec phases(workflow()) :: [phase()]
+  def phases(:sdd), do: @ordered
+  def phases(:bugfix), do: @bugfix
+
   @doc "The first phase of the pipeline."
   @spec first() :: phase()
   def first, do: hd(@ordered)
 
-  @doc "Whether `phase` is a member of the ordered run phases."
-  @spec phase?(atom()) :: boolean()
-  def phase?(phase), do: phase in @ordered
+  @doc "The first phase of `workflow` (070)."
+  @spec first(workflow()) :: phase()
+  def first(workflow), do: hd(phases(workflow))
+
+  @doc "Whether `phase` is a member of the ordered run phases of `workflow`."
+  @spec phase?(atom(), workflow()) :: boolean()
+  def phase?(phase, workflow \\ :sdd), do: phase in phases(workflow)
 
   @doc """
   Safely parse a phase name string (e.g. from a checkpoint/manifest file) into
   its atom — never `String.to_atom/1` on file-sourced content (atom-table
-  safety). `:error` for anything not naming a real ordered phase, including a
-  garbled or unrecognized value.
+  safety). `:error` for anything not naming a real ordered phase of `workflow`,
+  including a garbled or unrecognized value.
   """
-  @spec parse(String.t()) :: {:ok, phase()} | :error
-  def parse(phase) when is_binary(phase) do
+  @spec parse(String.t(), workflow()) :: {:ok, phase()} | :error
+  def parse(phase, workflow \\ :sdd)
+
+  def parse(phase, workflow) when is_binary(phase) do
     atom = String.to_existing_atom(phase)
-    if phase?(atom), do: {:ok, atom}, else: :error
+    if phase?(atom, workflow), do: {:ok, atom}, else: :error
   rescue
     ArgumentError -> :error
   end
 
-  def parse(_phase), do: :error
+  def parse(_phase, _workflow), do: :error
 
-  @doc "The 1-indexed step number of `phase` in the run order."
-  @spec step_of(phase()) :: pos_integer()
-  def step_of(phase), do: Enum.find_index(@ordered, &(&1 == phase)) + 1
+  @doc "The 1-indexed step number of `phase` in the run order of `workflow`."
+  @spec step_of(phase(), workflow()) :: pos_integer()
+  def step_of(phase, workflow \\ :sdd),
+    do: Enum.find_index(phases(workflow), &(&1 == phase)) + 1
 
   @doc """
-  Decide the transition out of `phase` given the phase `outcome` and gate
-  `signals`.
+  The session gates every workflow shares: what can go wrong with the session
+  itself, whatever the phase was meant to produce. Returns the terminal
+  transition, or `nil` when the session passed and the phase's own gates decide.
 
-  Precedence: an errored phase always fails; otherwise the phase-specific gate
-  is checked; otherwise the feature advances (and advancing past `:converge`
-  reaches `:done`).
+  Precedence: missing dependencies, branch drift, session death, backgrounded
+  command, outstanding work, any other error, missing artifact.
   """
-  @spec next(phase(), outcome(), signals()) :: transition()
-  def next(phase, outcome, signals \\ %{})
+  @spec session_gate(phase(), outcome(), signals()) :: transition() | nil
+  def session_gate(phase, outcome, signals) when phase in @session_phases,
+    do: gate(phase, outcome, signals)
 
   # Missing-dependency escalation (063, FR-010) — a session that cannot proceed
-  # without something the fixed environment lacks says so in `spec.md`. Whatever
-  # the session's own outcome was, the feature escalates naming the dependencies;
-  # the action classifier only sets this signal after the drift and session-death
-  # gates, so it never coexists with them.
-  def next(phase, _outcome, %{missing_dependencies: names} = signals)
-      when phase in [:implement, :converge] and is_list(names) do
+  # without something the fixed environment lacks says so in `spec.md` (070: in
+  # the bug report directory's `needs-human.md`). Whatever the session's own
+  # outcome was, the feature escalates naming the dependencies; the action
+  # classifier only sets this signal after the drift and session-death gates, so
+  # it never coexists with them.
+  defp gate(phase, _outcome, %{missing_dependencies: names} = signals)
+       when phase in @dependency_phases and is_list(names) do
     {:escalated, NeedsHuman.missing_dependencies_reason(signals)}
   end
 
@@ -153,46 +193,54 @@ defmodule Autonomous.Pipeline do
   # every other error clause. A session that ended off the orchestrator's
   # branch is never a candidate for any other diagnosis: whatever it wrote
   # landed on the wrong branch, so the phase fails by naming the drift.
-  def next(phase, :error, %{branch_drift: d}) when phase in @ordered do
-    {:failed, {:branch_drift, phase, d}}
-  end
+  defp gate(phase, :error, %{branch_drift: d}), do: {:failed, {:branch_drift, phase, d}}
 
   # Session-death gate (034) — right after branch drift, ahead of the
   # background-wait and incomplete-session gates. A session that died (the CLI
   # exited before or without a result) names the CLI's own message instead of a
   # generic error; `signals.session_died` is `%{kind:, excerpt:}`.
-  def next(phase, :error, %{session_died: d}) when phase in @ordered and is_map(d) do
-    {:failed, {:session_died, phase, d}}
-  end
+  defp gate(phase, :error, %{session_died: d}) when is_map(d),
+    do: {:failed, {:session_died, phase, d}}
 
   # Background-wait gate (032, US1) — ahead of the plain incomplete-session
   # clause, which it also sets `outstanding_work?: true` alongside. A session that
   # ended its turn while a command the CLI had moved to the background was still
   # running names the command instead of the generic "incomplete session".
-  def next(phase, :error, %{backgrounded: [_ | _] = cmds}) when phase in @ordered do
-    {:failed, {:backgrounded_command, phase, cmds}}
-  end
+  defp gate(phase, :error, %{backgrounded: [_ | _] = cmds}),
+    do: {:failed, {:backgrounded_command, phase, cmds}}
 
   # Incomplete-session gate — ahead of the generic error clause so the reason
   # names what actually happened. The upstream classifier reports this when a
   # session that *claimed* success ended with tool calls still unreturned: in a
   # headless one-shot, ending the turn ends the session, so work left in flight
   # is work that will never be finished or collected.
-  def next(phase, :error, %{outstanding_work?: true}) when phase in @ordered do
-    {:failed, {:incomplete_session, phase}}
+  defp gate(phase, :error, %{outstanding_work?: true}),
+    do: {:failed, {:incomplete_session, phase}}
+
+  defp gate(phase, :error, _signals), do: {:failed, {phase, :error}}
+
+  # Artifact gate — a phase that wrote nothing has no meaningful output to gate on.
+  defp gate(phase, :ok, %{missing_artifact: artifact}),
+    do: {:failed, {:missing_artifact, phase, artifact}}
+
+  defp gate(_phase, :ok, _signals), do: nil
+
+  @doc """
+  Decide the transition out of `phase` given the phase `outcome` and gate
+  `signals`.
+
+  Precedence: the session gates (`session_gate/3`) first; then the
+  phase-specific gate; otherwise the feature advances (and advancing past
+  `:converge` reaches `:done`). Spec-driven phases only — the bugfix table is
+  `Autonomous.Bugfix.next/3`.
+  """
+  @spec next(phase(), outcome(), signals()) :: transition()
+  def next(phase, outcome, signals \\ %{}) when phase in @ordered do
+    session_gate(phase, outcome, signals) || phase_gate(phase, signals)
   end
 
-  def next(phase, :error, _signals) when phase in @ordered do
-    {:failed, {phase, :error}}
-  end
-
-  # Artifact gate — checked before the phase-specific gates: a phase that wrote
-  # nothing has no meaningful output to gate on.
-  def next(phase, :ok, %{missing_artifact: artifact}) when phase in @ordered do
-    {:failed, {:missing_artifact, phase, artifact}}
-  end
-
-  def next(:clarify, :ok, %{needs_human?: true}), do: {:escalated, :needs_human}
+  # The phase-specific gates, reached only by a session that passed.
+  defp phase_gate(:clarify, %{needs_human?: true}), do: {:escalated, :needs_human}
 
   # Critical sits at the top of `Severity`'s ordering, so no threshold can let
   # it through — `Severity.at_or_above?(:critical, threshold)` is true for
@@ -200,7 +248,7 @@ defmodule Autonomous.Pipeline do
   # Critical counterpart to evaluate. The exhaustion policy is the one thing
   # that governs it (constitution 4.0.0): attempts spent on this very finding,
   # and an explicit `:proceed`.
-  def next(:analyze, :ok, %{critical?: true} = signals) do
+  defp phase_gate(:analyze, %{critical?: true} = signals) do
     if exhausted?(signals) and exhaustion_policy(signals) == :proceed do
       advance_transition(:analyze)
     else
@@ -208,7 +256,7 @@ defmodule Autonomous.Pipeline do
     end
   end
 
-  def next(:analyze, :ok, %{high?: true} = signals) do
+  defp phase_gate(:analyze, %{high?: true} = signals) do
     cond do
       not Severity.at_or_above?(:high, gate_threshold(signals)) ->
         advance_transition(:analyze)
@@ -221,11 +269,9 @@ defmodule Autonomous.Pipeline do
     end
   end
 
-  def next(:converge, :ok, %{not_ready?: true}), do: {:failed, :converge_not_ready}
+  defp phase_gate(:converge, %{not_ready?: true}), do: {:failed, :converge_not_ready}
 
-  def next(phase, :ok, _signals) when phase in @ordered do
-    advance_transition(phase)
-  end
+  defp phase_gate(phase, _signals), do: advance_transition(phase)
 
   # The run's severity threshold, as an inclusive floor. Absent means `:high`,
   # the default — which reproduces the pre-threshold gate exactly.

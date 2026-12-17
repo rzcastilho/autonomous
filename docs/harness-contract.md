@@ -198,3 +198,24 @@ vocabulary (`tools.native` maps its names to the canonical ones the console show
 Credentials: `credentials.env` and `credentials.login_files`. `HarnessReadiness` checks them, and
 that the CLI is installed, for every routed harness before a run starts (enforced in the
 container; a warning on a host).
+
+## Bug extension (feature 070)
+
+Observed 2026-12-17 with `specify` 1.4.2, the `bug` extension 1.0.2, `claude` 2.1.286 and
+`claude-agent-acp` 0.70.0 (`test/integration/bugfix_contract_test.exs`, run in the container on a
+one-file Python target with a seeded bug).
+
+- `specify extension add bug` installs `speckit-bug-{assess,fix,test}` under `.claude/skills/`,
+  the names preflight requires.
+- Each session wrote its report at `.specify/bugs/<slug>/` under the slug it was given, headless,
+  with no question and no suffix.
+- `assessment.md`: header bullets `Slug`, `Created`, `Source`, `Verdict: valid`, `Severity: high`;
+  sections `Report`, `Symptom`, `Reproduction`, `Suspected Code Paths`, `Root Cause Hypothesis`,
+  `Proposed Remediation`, `Risks & Considerations`, `Open Questions`.
+- `fix.md`: `Status: applied`; `Deviations from Assessment` is an empty section when there are
+  none. It ran without a `review.md` (the test skips review) and noted that under `Follow-ups`.
+- `test.md`: `Result: verified`; the `Checks Performed` table names `Reproduction (post-fix)`,
+  `New / updated tests`, `Regression suite` and `Lint / type-check` (`skipped` when the target has
+  none, which does not block `verified`).
+- `BugReport` parsed all three with no change.
+

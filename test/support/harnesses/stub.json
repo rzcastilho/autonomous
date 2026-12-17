@@ -8,6 +8,7 @@
     "install": "stub-init --here"
   },
   "invocation": "$speckit-{command}",
+  "skill_dir": "speckit-{command}",
   "models": {
     "accepted": ["fast", "deep"],
     "pattern": "stub-[a-z0-9-]+",
@@ -21,7 +22,11 @@
       "converge": "fast",
       "describe": "fast",
       "auto_remediation": "deep",
-      "init": "deep"
+      "init": "deep",
+      "assess": "deep",
+      "review": "deep",
+      "fix": "fast",
+      "test": "fast"
     },
     "resolvable": ["fast", "deep"],
     "resolve_env": "STUB_MODEL_{ALIAS}"

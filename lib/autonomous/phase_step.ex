@@ -46,6 +46,20 @@ defmodule Autonomous.PhaseStep do
     retries = Keyword.get(opts, :retries, Config.phase_max_retries())
     span_meta = Keyword.get(opts, :span_meta, %{})
     operator_answers = Keyword.get(opts, :operator_answers)
+    # 070: travels with `span_meta`, so every retry and the span carry the attempt (and the
+    # limit, which only the console reads).
+    span_meta =
+      case Keyword.get(opts, :bugfix_attempt) do
+        nil ->
+          span_meta
+
+        attempt ->
+          Map.merge(span_meta, %{
+            bugfix_attempt: attempt,
+            bugfix_max_attempts: Keyword.get(opts, :bugfix_max_attempts)
+          })
+      end
+
     # 040: ordinal of the attempt row this call becomes (analyze run `k`).
     ordinal = Keyword.get(opts, :ordinal, 1)
 
@@ -282,7 +296,9 @@ defmodule Autonomous.PhaseStep do
 
       Workers.session_started(timeout)
 
-      signal_data = %{phase: phase, deadline_ms: timeout, conversation: [ordinal: ordinal]}
+      signal_data =
+        %{phase: phase, deadline_ms: timeout, conversation: [ordinal: ordinal]}
+        |> Map.merge(Map.take(span_meta, [:bugfix_attempt]))
 
       signal_data =
         if operator_answers,

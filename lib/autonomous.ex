@@ -11,6 +11,10 @@ defmodule Autonomous do
   """
 
   alias Autonomous.{
+    BugDir,
+    Bugfix,
+    BugfixNote,
+    BugReport,
     Attachments,
     Backlog,
     Config,
@@ -147,12 +151,15 @@ defmodule Autonomous do
     with :ok <- reject_retired_opts(opts),
          :ok <- reject_attachments_opt(opts),
          :ok <- reject_issue_opt(opts),
+         :ok <- reject_workflow_opt(opts),
          {:ok, opts} <- normalize_harness_opt(opts),
          run_context = RunContext.capture(opts),
          {:ok, _settings} <- preflight_remediation(run_context),
          {:ok, _settings} <- preflight_interactive_clarify(run_context),
+         :ok <- preflight_bugfix_limit(run_context),
          :ok <- preflight_parked_run(opts),
          {:ok, layout} <- preflight_layout(opts),
+         run_context = record_bugfix_limit(run_context, opts),
          {:ok, run_key} <- open_or_continue_run(opts, run_context, layout) do
       opts = Keyword.put(opts, :features, resolve_features(opts, layout))
       run_stacked(opts, run_context, layout, run_key)
@@ -236,6 +243,24 @@ defmodule Autonomous do
       else: :ok
   end
 
+  # 070: the workflow is chosen once, by `run_spec/2`, and then lives on the feature record.
+  defp reject_workflow_opt(opts) do
+    if Keyword.has_key?(opts, :workflow),
+      do: {:error, {:unsupported_option, :workflow}},
+      else: :ok
+  end
+
+  # `:sdd` and `:bugfix`, as atoms or the strings a console or config hands over.
+  defp pop_workflow(opts) do
+    {value, opts} = Keyword.pop(opts, :workflow, :sdd)
+
+    case value do
+      v when v in [:sdd, "sdd", nil] -> {:ok, :sdd, opts}
+      v when v in [:bugfix, "bugfix"] -> {:ok, :bugfix, opts}
+      other -> {:error, {:invalid_workflow, other}}
+    end
+  end
+
   # 018: a resume path already resolved the run to continue (`:run_key`) —
   # writing into the existing record, never superseding it. A fresh run
   # opens a new one, which *does* supersede any prior in-flight run for this
@@ -274,13 +299,22 @@ defmodule Autonomous do
     case Store.open_run(repo_id, %{
            features: store_features(features),
            settings: RunContext.to_map(run_context),
-           sources: SettingSource.capture_sources(opts, RunDefaults.current(), []),
+           sources: run_sources(opts),
            scope: layout_scope(layout),
            layout: layout
          }) do
       {:ok, run_id} -> {:ok, {repo_id, run_id}}
       {:error, reason} -> {:error, {:preflight, [{:store_open_failed, reason}]}}
     end
+  end
+
+  # 070: a bug fix run on the default limit still names where the limit came from.
+  defp run_sources(opts) do
+    sources = SettingSource.capture_sources(opts, RunDefaults.current(), [])
+
+    if features_workflow(opts) == :bugfix,
+      do: Map.put_new(sources, "bugfix_max_attempts", "default"),
+      else: sources
   end
 
   defp preflight_store_writable do
@@ -327,7 +361,8 @@ defmodule Autonomous do
         group: &1.group,
         created_at: &1.created_at,
         attachments: &1.attachments,
-        issue: &1.issue
+        issue: &1.issue,
+        workflow: &1.workflow
       }
     )
   end
@@ -340,6 +375,26 @@ defmodule Autonomous do
   # explicit opt, a recorded value and the live `Config` default all resolve the
   # same way) before any work starts. Refusals surface in the same
   # `{:error, {:preflight, problems}}` shape as every other launch refusal.
+  # 070: the bugfix attempt limit, from a run option, the record or the file.
+  defp preflight_bugfix_limit(%RunContext{bugfix_max_attempts: nil}), do: :ok
+
+  defp preflight_bugfix_limit(%RunContext{bugfix_max_attempts: value}) do
+    if Bugfix.valid_max_attempts?(value),
+      do: :ok,
+      else: {:error, {:preflight, [{:invalid_bugfix_max_attempts, value}]}}
+  end
+
+  # 070: a run holding a bug fix records the limit it uses even when that is the default, so a
+  # resume keeps it whatever the target file says by then. A spec-driven run records nothing.
+  defp record_bugfix_limit(run_context, opts) do
+    if features_workflow(opts) == :bugfix,
+      do: %{
+        run_context
+        | bugfix_max_attempts: run_context.bugfix_max_attempts || Bugfix.default_max_attempts()
+      },
+      else: run_context
+  end
+
   defp preflight_remediation(run_context) do
     case Remediation.Settings.from_context(run_context) do
       {:ok, settings} -> {:ok, settings}
@@ -474,15 +529,16 @@ defmodule Autonomous do
     # the blank-description check, since a caller can be wrong about both at
     # once and this is the one that must never be masked by the other.
     with :ok <- reject_retired_opts(opts),
-         {:ok, opts} <- normalize_harness_opt(opts) do
+         {:ok, opts} <- normalize_harness_opt(opts),
+         {:ok, workflow, opts} <- pop_workflow(opts) do
       case Keyword.pop(opts, :issue) do
-        {nil, opts} -> run_spec_text(description, opts)
-        {issue, opts} -> run_spec_issue(description, issue, opts)
+        {nil, opts} -> run_spec_text(description, opts, workflow)
+        {issue, opts} -> run_spec_issue(description, issue, opts, workflow)
       end
     end
   end
 
-  defp run_spec_text(description, opts) do
+  defp run_spec_text(description, opts, workflow) do
     # Validate before gathering taken ids — an invalid description must cause
     # zero IO (no dir listing, no git call), not just zero run.
     if blank?(description) do
@@ -500,7 +556,7 @@ defmodule Autonomous do
             err
 
           {:ok, feature} ->
-            feature = %{feature | attachments: manifest}
+            feature = %{feature | attachments: manifest, workflow: workflow}
 
             case spec_run_opts(opts, feature, description, payloads) do
               {:ok, run_opts} -> run(run_opts)
@@ -542,7 +598,7 @@ defmodule Autonomous do
 
   # 051: the issue chain, research.md R4. Every step before `SingleSpec.build/3`
   # is free of side effects: no taken-id listing, worktree, branch or record.
-  defp run_spec_issue(description, issue_input, opts) do
+  defp run_spec_issue(description, issue_input, opts, workflow) do
     {attachment_inputs, opts} = Keyword.pop(opts, :attachments, [])
 
     with {:ok, ref} <- parse_issue_ref(issue_input),
@@ -552,7 +608,7 @@ defmodule Autonomous do
       with_issue_lock(served_repo(opts), ref, fn ->
         with {:ok, start} <- issue_start(ref, opts),
              {:ok, feature} <- build_issue_feature(start, opts) do
-          feature = %{feature | attachments: manifest, issue: start.link}
+          feature = %{feature | attachments: manifest, issue: start.link, workflow: workflow}
           seed = {:issue, start.issue, description}
 
           case spec_run_opts(opts, feature, seed, payloads) do
@@ -949,6 +1005,7 @@ defmodule Autonomous do
     # reads as itself even when there is no parked run (contracts/run-start.md § 1).
     with :ok <- reject_retired_opts(opts),
          :ok <- reject_issue_opt(opts),
+         :ok <- reject_workflow_opt(opts),
          {:ok, opts} <- normalize_harness_opt(opts),
          :ok <- guard_active_run(opts),
          {:ok, run_key, stopped_by, stopped_reason} <- find_parked_run_snapshot(opts),
@@ -1112,6 +1169,7 @@ defmodule Autonomous do
 
     with :ok <- reject_retired_opts(opts),
          :ok <- reject_issue_opt(opts),
+         :ok <- reject_workflow_opt(opts),
          {:ok, opts} <- normalize_harness_opt(opts),
          :ok <- guard_active_run(opts),
          {:ok, run_key, detail} <- read_resume_run(opts),
@@ -1132,7 +1190,10 @@ defmodule Autonomous do
     if publish_failed_record?(feature_record) do
       resolve_publish_only_route(feature_id, opts)
     else
-      with {:ok, start_phase} <- resolve_start_phase(feature_record.checkpoint, opts),
+      workflow = Map.get(feature_record, :workflow) || :sdd
+
+      with {:ok, start_phase} <-
+             resolve_start_phase(feature_record.checkpoint, opts, workflow),
            {:ok, _resolved} <- Config.remediation_model(start_phase, remediation_model) do
         {:ok, {:phase, start_phase}}
       end
@@ -1580,6 +1641,7 @@ defmodule Autonomous do
   def resume_run(opts \\ []) do
     with :ok <- reject_retired_opts(opts),
          :ok <- reject_issue_opt(opts),
+         :ok <- reject_workflow_opt(opts),
          {:ok, opts} <- normalize_harness_opt(opts),
          :ok <- guard_active_run(opts),
          {:ok, run_key, detail} <- read_resume_run(opts),
@@ -2253,7 +2315,7 @@ defmodule Autonomous do
         phase -> [from: phase]
       end
 
-    case resolve_start_phase(checkpoint, from_opts) do
+    case resolve_start_phase(checkpoint, from_opts, feature.workflow) do
       {:ok, start_phase} ->
         case resume_worktree(feature, layout, run_context) do
           {:ok, worktree} ->
@@ -2395,7 +2457,9 @@ defmodule Autonomous do
        status: :pending,
        # 051: the issue link travels with the stored record so a resumed run
        # still ends its PR with `Closes #N` / `Refs #N`.
-       issue: Issue.Link.from_record(Map.get(record, :issue))
+       issue: Issue.Link.from_record(Map.get(record, :issue)),
+       # 070: the recorded kind; absent (pre-070) reads as spec-driven.
+       workflow: Map.get(record, :workflow) || :sdd
      }}
   end
 
@@ -2407,17 +2471,20 @@ defmodule Autonomous do
   # records the *next* phase for an in-progress boundary and the diverted
   # phase itself for a gate/halt/failure, so no `Pipeline.next/3` re-derivation
   # is needed here, unlike the pre-018 file checkpoint's `last_phase`).
-  defp resolve_start_phase(%{phase: phase}, opts) do
+  defp resolve_start_phase(%{phase: phase}, opts, workflow) do
     case Keyword.fetch(opts, :from) do
-      {:ok, from} -> validate_phase(from)
-      :error -> validate_phase(phase)
+      {:ok, from} -> validate_phase(from, workflow)
+      :error -> validate_phase(phase, workflow)
     end
   end
 
-  defp resolve_start_phase(nil, _opts), do: {:error, :no_checkpoint}
+  defp resolve_start_phase(nil, _opts, _workflow), do: {:error, :no_checkpoint}
 
-  defp validate_phase(phase) do
-    if Pipeline.phase?(phase), do: {:ok, phase}, else: {:error, {:unknown_phase, phase}}
+  # 070: only the phases of the feature's own workflow are restart points.
+  defp validate_phase(phase, workflow) do
+    if Pipeline.phase?(phase, workflow),
+      do: {:ok, phase},
+      else: {:error, {:unknown_phase, phase}}
   end
 
   # Reuse the kept worktree if one exists (a prior resolve/1 froze it, or the
@@ -2697,7 +2764,7 @@ defmodule Autonomous do
       # 019, FR-003: the target + PR-remote preflight is unconditional now —
       # every run publishes a PR, so there is no non-PR path left to fall
       # back to.
-      case verify_target_and_publish(run_context) do
+      case verify_target_and_publish(run_context, feature.workflow) do
         :ok ->
           case preflight_layout(opts) do
             {:ok, layout} ->
@@ -2859,7 +2926,7 @@ defmodule Autonomous do
     # the target (`:verify_target`) — only a caller-supplied seam skips it.
     verify? = not test_mode? or Keyword.get(opts, :verify_target, false)
 
-    with :ok <- preflight_stacked(not verify?, run_context),
+    with :ok <- preflight_stacked(not verify?, run_context, features_workflow(opts)),
          {:ok, marker} <- begin_continue(opts),
          {:ok, undo_sources} <- record_resume_sources(opts, run_key) do
       result = start_stacked_run(opts, marker, run_context, layout, run_key, test_mode?)
@@ -3014,16 +3081,23 @@ defmodule Autonomous do
   # (contracts/run-start.md §3–§4): never an error, so it is emitted for a
   # seam-injected run too — `ContainerGuard.containerized?/0` is false under
   # the test config, so tests see it as well.
-  defp preflight_stacked(test_mode?, run_context) do
-    with :ok <- verify_target(test_mode?, run_context) do
+  # 070: a resumed or continued bug fix needs the bug skills again.
+  defp features_workflow(opts) do
+    if Enum.any?(Keyword.get(opts, :features, []), &match?(%Feature{workflow: :bugfix}, &1)),
+      do: :bugfix,
+      else: :sdd
+  end
+
+  defp preflight_stacked(test_mode?, run_context, workflow) do
+    with :ok <- verify_target(test_mode?, run_context, workflow) do
       container_notice()
     end
   end
 
-  defp verify_target(true, _run_context), do: :ok
+  defp verify_target(true, _run_context, _workflow), do: :ok
 
-  defp verify_target(false, run_context) do
-    case verify_target_and_publish(run_context) do
+  defp verify_target(false, run_context, workflow) do
+    case verify_target_and_publish(run_context, workflow) do
       :ok -> :ok
       {:error, problems} -> {:error, {:preflight, problems}}
     end
@@ -3032,13 +3106,16 @@ defmodule Autonomous do
   # Pack problems first, then publishing-credential problems (048, FR-008a):
   # one `{:preflight, problems}` list, all before any store write, worktree,
   # cost entry or session.
-  defp verify_target_and_publish(run_context) do
+  defp verify_target_and_publish(run_context, workflow) do
     harnesses = HarnessRoute.routed(run_context)
 
     pack =
       TargetPreflight.verify(Config.repo(),
         check_remote: Config.pr_remote(),
-        harnesses: harnesses
+        harnesses: harnesses,
+        workflow: workflow,
+        bugfix_harnesses:
+          Map.new([:assess, :fix, :test], &{&1, HarnessRoute.resolve(&1, run_context)})
       )
 
     publish = PublishAuth.preflight(Config.repo(), Config.pr_remote())
@@ -3371,8 +3448,55 @@ defmodule Autonomous do
       description: store_pr_description(feature.id),
       spec_label: spec_number_label(feature),
       environment_note: environment_note(feature, base, branch),
-      harness_note: store_harness_note(feature.id)
+      harness_note: store_harness_note(feature.id),
+      bugfix_note: bugfix_note(feature, branch)
     })
+  end
+
+  # 070: severity and attempts of a bug fix. Best-effort like the other reads: the worktree is
+  # gone by now, so the assessment is read from the branch.
+  defp bugfix_note(%Feature{workflow: :bugfix} = feature, branch) do
+    # The publisher's struct predates spec-number allocation (see `spec_number_label/1`).
+    feature =
+      case Store.spec_number(current_run_key(), feature.id) do
+        n when is_integer(n) -> %{feature | spec_number: n}
+        _ -> feature
+      end
+
+    attempt = store_bugfix_attempt(feature.id)
+
+    BugfixNote.pr_note(%{
+      feature: feature,
+      attempt: attempt,
+      limit: max(attempt, Bugfix.default_max_attempts()),
+      severity: branch_severity(feature, attempt, branch)
+    })
+  end
+
+  defp bugfix_note(_feature, _branch), do: ""
+
+  defp store_bugfix_attempt(feature_id) do
+    with run_key when run_key != nil <- current_run_key(),
+         {:ok, detail} <- Store.run(run_key),
+         %{phase_attempts: attempts} <-
+           Enum.find(detail.features, &(&1.feature_id == feature_id)),
+         [_ | _] = numbers <- for(%{bugfix_attempt: n} <- attempts, is_integer(n), do: n) do
+      Enum.max(numbers)
+    else
+      _ -> 1
+    end
+  end
+
+  defp branch_severity(feature, attempt, branch) do
+    spec = "#{branch}:#{BugDir.file(feature, attempt, :assessment)}"
+
+    with {text, 0} <-
+           System.cmd("git", ["-C", Config.repo(), "show", spec], stderr_to_stdout: true),
+         {:ok, %{severity: severity}} <- BugReport.parse_assessment(text) do
+      severity
+    else
+      _ -> nil
+    end
   end
 
   # 066 (FR-010): which harness ran each phase, only when one other than the default did.

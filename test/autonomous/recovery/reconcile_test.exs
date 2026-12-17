@@ -449,4 +449,56 @@ defmodule Autonomous.Recovery.ReconcileTest do
       end
     end
   end
+
+  describe "bugfix workflow (070)" do
+    defp bug(overrides),
+      do:
+        struct!(
+          %Evidence{feature_id: "001", workflow: :bugfix, branch_committed?: true},
+          overrides
+        )
+
+    test "a boundary after assess, review or fix resumes at the next bugfix phase" do
+      for {boundary, next} <- [assess: :review, review: :fix, fix: :test] do
+        evidence = bug(last_boundary_phase: boundary)
+
+        assert Reconcile.status(:running, evidence, :ad_hoc) == {:resume, next}
+        assert Reconcile.phase_after(boundary, :bugfix) == next
+      end
+    end
+
+    test "a boundary after test is no resume point; with a verified test it is done" do
+      assert {:conflict, :ambiguous_evidence} =
+               Reconcile.status(:running, bug(last_boundary_phase: :test), :ad_hoc)
+
+      evidence = bug(last_boundary_phase: :test, final_marker?: true)
+      assert Reconcile.status(:running, evidence, :ad_hoc) == :done
+      assert Reconcile.status(:done, evidence, :ad_hoc) == :done
+    end
+
+    test "the checkpoint names the position, ranked against the bugfix phases" do
+      checkpoint = %{phase: :fix, last_completed_phase: :review, bugfix_attempt: 1}
+
+      assert Reconcile.resume_position(checkpoint, :review, :bugfix) == {:resume, :fix}
+
+      assert {:conflict, {:checkpoint_behind_trail, _}} =
+               Reconcile.resume_position(checkpoint, :fix, :bugfix)
+
+      # only `last_completed_phase` is readable: the next phase of the bugfix loop
+      damaged = %{phase: :nope, last_completed_phase: :review, bugfix_attempt: 1}
+      assert Reconcile.resume_position(damaged, nil, :bugfix) == {:resume, :fix}
+    end
+
+    test "a later attempt's checkpoint wins over the earlier attempt's boundary commits" do
+      # The reassess boundary, and a halt during attempt 2's assess.
+      for checkpoint <- [
+            %{phase: :assess, last_completed_phase: :test, bugfix_attempt: 2},
+            %{phase: :assess, last_completed_phase: :assess, bugfix_attempt: 2}
+          ] do
+        evidence = bug(last_boundary_phase: :test, checkpoint: checkpoint)
+
+        assert Reconcile.status(:running, evidence, :ad_hoc) == {:resume, :assess}
+      end
+    end
+  end
 end

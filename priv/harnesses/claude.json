@@ -8,6 +8,7 @@
     "install": "specify init --here --ai claude"
   },
   "invocation": "/speckit-{command}",
+  "skill_dir": "speckit-{command}",
   "models": {
     "accepted": ["opus", "sonnet"],
     "pattern": null,
@@ -21,7 +22,11 @@
       "converge": "sonnet",
       "describe": "sonnet",
       "auto_remediation": "opus",
-      "init": "opus"
+      "init": "opus",
+      "assess": "opus",
+      "review": "opus",
+      "fix": "sonnet",
+      "test": "sonnet"
     },
     "resolvable": ["opus", "sonnet", "haiku"],
     "resolve_env": "ANTHROPIC_DEFAULT_{ALIAS}_MODEL"

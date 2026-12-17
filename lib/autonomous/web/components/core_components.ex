@@ -151,14 +151,20 @@ defmodule Autonomous.Web.CoreComponents do
   attr(:status, :atom, default: :pending)
   attr(:chunk, :map, default: nil)
   attr(:remediation, :map, default: nil)
+  attr(:workflow, :atom, default: :sdd)
+  # 070: a bug fix's attempt, shown under `assess`; `nil` adds nothing.
+  attr(:attempt, :integer, default: nil)
+  # 070: the run's attempt limit; `nil` (not known) reads as the default.
+  attr(:attempt_limit, :integer, default: nil)
 
   def phase_strip(assigns) do
     assigns =
       assigns
-      |> assign(:ordered, Pipeline.phases())
+      |> assign(:ordered, Pipeline.phases(assigns[:workflow] || :sdd))
       |> assign(:sublabels, %{
         implement: chunk_sublabel(assigns[:chunk]),
-        analyze: remediation_sublabel(assigns[:remediation])
+        analyze: remediation_sublabel(assigns[:remediation]),
+        assess: bugfix_sublabel(assigns[:attempt], assigns[:attempt_limit])
       })
 
     ~H"""
@@ -180,10 +186,11 @@ defmodule Autonomous.Web.CoreComponents do
   `:active` cell, else the last `:completed` one, else the first phase with
   `n = 1`. Total: unknown or missing cells count as pending.
   """
-  @spec phase_position(map() | nil) :: {atom(), pos_integer(), pos_integer()}
-  def phase_position(phases) do
+  @spec phase_position(map() | nil, Pipeline.workflow() | nil) ::
+          {atom(), pos_integer(), pos_integer()}
+  def phase_position(phases, workflow \\ :sdd) do
     phases = phases || %{}
-    ordered = Pipeline.phases()
+    ordered = Pipeline.phases(workflow || :sdd)
     indexed = Enum.with_index(ordered, 1)
     state_of = fn phase -> phases |> Map.get(phase) |> then(&(&1 && Map.get(&1, :state))) end
 
@@ -199,13 +206,23 @@ defmodule Autonomous.Web.CoreComponents do
   end
 
   attr(:phases, :map, required: true)
+  attr(:workflow, :atom, default: :sdd)
+  # 070: the strip's cells are pips with invisible text, so a bug fix's `attempt k/n` is
+  # read here; `nil` adds nothing.
+  attr(:attempt, :integer, default: nil)
+  attr(:attempt_limit, :integer, default: nil)
 
   def phase_position_label(assigns) do
-    {phase, n, total} = phase_position(assigns.phases)
-    assigns = assign(assigns, phase: phase, n: n, total: total)
+    {phase, n, total} = phase_position(assigns.phases, assigns[:workflow])
+    attempt = bugfix_sublabel(assigns[:attempt], assigns[:attempt_limit])
+
+    assigns =
+      assign(assigns,
+        position: Enum.join(["#{phase} · #{n}/#{total}" | List.wrap(attempt)], " · ")
+      )
 
     ~H"""
-    <span class="phase-position" data-phase-position>{@phase} · {@n}/{@total}</span>
+    <span class="phase-position" data-phase-position>{@position}</span>
     """
   end
 
@@ -214,6 +231,13 @@ defmodule Autonomous.Web.CoreComponents do
        do: "attempt #{attempt}/#{limit}"
 
   defp remediation_sublabel(_remediation), do: nil
+
+  defp bugfix_sublabel(attempt, limit) when is_integer(attempt) do
+    limit = limit || Autonomous.Bugfix.default_max_attempts()
+    "attempt #{attempt}/#{max(attempt, limit)}"
+  end
+
+  defp bugfix_sublabel(_attempt, _limit), do: nil
 
   defp chunk_sublabel(nil), do: nil
   defp chunk_sublabel(%{scope: :whole_list}), do: nil

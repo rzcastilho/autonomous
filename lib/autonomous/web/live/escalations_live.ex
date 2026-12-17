@@ -32,11 +32,13 @@ defmodule Autonomous.Web.EscalationsLive do
   @run_wait_ms 5_000
 
   alias Autonomous.{
+    BugfixOutcome,
     Config,
     ConsoleProjection,
     ConsoleReadModel,
     Feature,
     NeedsHuman,
+    Report,
     Pipeline,
     RepoIdentity,
     SpecDir,
@@ -135,7 +137,7 @@ defmodule Autonomous.Web.EscalationsLive do
   defp escalation_view(id, feature, feature_detail, run_context) do
     checkpoint = feature_detail && feature_detail.checkpoint
     identity = identity(id, feature, feature_detail)
-    default_phase = default_phase(checkpoint)
+    default_phase = default_phase(checkpoint, identity.workflow)
 
     %{
       id: id,
@@ -197,12 +199,19 @@ defmodule Autonomous.Web.EscalationsLive do
       path: feature_detail.path || "",
       group: Map.get(feature_detail, :group, :backlog),
       created_at: Map.get(feature_detail, :created_at),
-      spec_number: Map.get(feature_detail, :spec_number)
+      spec_number: Map.get(feature_detail, :spec_number),
+      workflow: Map.get(feature_detail, :workflow) || :sdd
     }
   end
 
   defp identity(id, feature, _feature_detail) do
-    %Feature{id: id, number: identity_number(id, %{}), slug: feature.slug, path: ""}
+    %Feature{
+      id: id,
+      number: identity_number(id, %{}),
+      slug: feature.slug,
+      path: "",
+      workflow: Map.get(feature, :workflow) || :sdd
+    }
   end
 
   defp identity_number(id, source) do
@@ -212,17 +221,8 @@ defmodule Autonomous.Web.EscalationsLive do
   defp divert_reason(%{reason: reason}), do: reason
   defp divert_reason(_checkpoint), do: nil
 
-  defp default_phase(%{phase: phase}) when not is_nil(phase), do: phase
-  defp default_phase(_checkpoint), do: List.first(Pipeline.phases())
-
-  defp safe_phase(phase) when is_binary(phase) do
-    atom = String.to_existing_atom(phase)
-    if Pipeline.phase?(atom), do: {:ok, atom}, else: :error
-  rescue
-    ArgumentError -> :error
-  end
-
-  defp safe_phase(_phase), do: :error
+  defp default_phase(%{phase: phase}, _workflow) when not is_nil(phase), do: phase
+  defp default_phase(_checkpoint, workflow), do: Pipeline.first(workflow)
 
   # Clarify questions only apply to the clarify-gate divert (`:escalated`);
   # `:halted`/`:failed` features have no `## NEEDS HUMAN` block to surface.
@@ -266,7 +266,7 @@ defmodule Autonomous.Web.EscalationsLive do
           test_opts()
           |> Keyword.put(:features, [escalation.identity])
           |> Keyword.put(:prompt, blank_to_nil(prompt))
-          |> Keyword.put(:from, safe_phase!(from, escalation.default_phase))
+          |> Keyword.put(:from, safe_phase!(from, escalation))
           |> Keyword.put(:remediation_prompt, blank_to_nil(Map.get(params, "remediation_prompt")))
           |> Keyword.put(:remediation_model, blank_to_nil(Map.get(params, "remediation_model")))
           |> maybe_put_task_phase(Map.get(params, "from_task_phase"))
@@ -422,8 +422,9 @@ defmodule Autonomous.Web.EscalationsLive do
     end
   end
 
-  defp safe_phase!(phase_str, default) do
-    case safe_phase(phase_str) do
+  # The submitted phase, or the card's own default when it is not one of its workflow's.
+  defp safe_phase!(phase_str, %{identity: identity, default_phase: default}) do
+    case Pipeline.parse(phase_str, identity.workflow) do
       {:ok, p} -> p
       :error -> default
     end
@@ -431,7 +432,7 @@ defmodule Autonomous.Web.EscalationsLive do
 
   defp format_resume_error(:no_checkpoint), do: "no checkpoint"
   defp format_resume_error(:corrupt_checkpoint), do: "corrupt checkpoint"
-  defp format_resume_error({:unknown_phase, p}), do: "unknown phase #{inspect(p)}"
+  defp format_resume_error({:unknown_phase, _} = reason), do: Report.format_reason(reason)
   defp format_resume_error({:unknown_feature, id}), do: "unknown feature #{id}"
   defp format_resume_error({:unknown_model, alias}), do: "unknown model #{inspect(alias)}"
 
@@ -511,7 +512,9 @@ defmodule Autonomous.Web.EscalationsLive do
         <div class="escalations-title">Escalations &amp; halts · human-in-the-loop</div>
         <div class="escalations-sub">
           Each diverted feature wrote a checkpoint. Resume restarts at the checkpointed
-          phase (keeps completed work); Full restart is a full restart from specify.
+          phase (keeps completed work); Full restart is a full restart from specify<span :if={
+            Enum.any?(@escalations, &(&1.identity.workflow == :bugfix))
+          }> (a bug fix: from assess)</span>.
         </div>
       </div>
 
@@ -737,7 +740,11 @@ defmodule Autonomous.Web.EscalationsLive do
             <label class="field-label">
               :from (start phase; defaults to the checkpointed phase)
               <select name="from" class="console-input">
-                <option :for={p <- Pipeline.phases()} value={p} selected={p == e.default_phase}>
+                <option
+                  :for={p <- Pipeline.phases(e.identity.workflow)}
+                  value={p}
+                  selected={p == e.default_phase}
+                >
                   {p}
                 </option>
               </select>
@@ -793,7 +800,7 @@ defmodule Autonomous.Web.EscalationsLive do
                   resolve/1
                 </button>
                 <span class="action-hint">
-                  restarts from specify — discards the checkpoint, frees the worktree
+                  restarts from {Pipeline.first(e.identity.workflow)} — discards the checkpoint, frees the worktree
                 </span>
               </div>
               <a href={transcript_href(@run_id, e)} class="btn-secondary" data-action={"transcript-#{e.id}"}>
@@ -814,7 +821,7 @@ defmodule Autonomous.Web.EscalationsLive do
                 resolve/1
               </button>
               <span class="action-hint">
-                restarts from specify — discards the checkpoint, frees the worktree
+                restarts from {Pipeline.first(e.identity.workflow)} — discards the checkpoint, frees the worktree
               </span>
             </div>
             <a href={transcript_href(@run_id, e)} class="btn-secondary" data-action={"transcript-#{e.id}"}>
@@ -839,7 +846,9 @@ defmodule Autonomous.Web.EscalationsLive do
   # 067: an annotated missing-dependency reason reads as names only (the annotation has its
   # own line); every other reason renders as before.
   defp reason_text(reason),
-    do: DeclaredCapabilityView.reason_line(reason) || format_value(reason)
+    do:
+      BugfixOutcome.describe(reason) || DeclaredCapabilityView.reason_line(reason) ||
+        format_value(reason)
 
   # What the loop already tried, read from the checkpoint's optional
   # `analyze_remediation` key (017, SC-005) — so a reviewer sees the attempt

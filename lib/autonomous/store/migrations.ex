@@ -63,6 +63,11 @@ defmodule Autonomous.Store.Migrations do
   which reads as the default harness (`claude`, the only one that existed) through
   `Records.PhaseAttempt.harness/1`.
 
+  Version 13 (feature 070, data-model.md) appends `speckit_feature_run.workflow` and
+  `bugfix_attempt` to both `speckit_phase_attempt` and `speckit_checkpoint`. A plain
+  **transform**: every v12 row gets `nil`, which reads as the spec-driven workflow with no
+  bugfix attempt.
+
   Version 8 (feature 040, data-model.md) appends
   `speckit_phase_attempt.conversations` — the list of conversation refs, one per
   session the attempt drove. A plain **transform**: every v7 row gets `nil`,
@@ -170,6 +175,25 @@ defmodule Autonomous.Store.Migrations do
 
   @feature_run_v10_attributes @feature_run_v9_attributes ++ [:issue]
 
+  # v13 shapes (what migration 13 transforms INTO).
+  @feature_run_v13_attributes @feature_run_v10_attributes ++ [:workflow]
+
+  @phase_attempt_v13_attributes @phase_attempt_v12_attributes ++ [:bugfix_attempt]
+
+  @checkpoint_v13_attributes [
+    :key,
+    :run_key,
+    :phase,
+    :last_completed_phase,
+    :status,
+    :reason,
+    :session_id,
+    :implement_chunk,
+    :analyze_remediation,
+    :updated_at,
+    :bugfix_attempt
+  ]
+
   # v11 shape of speckit_run_settings (what migration 11 transforms INTO).
   @run_settings_v11_attributes [:run_key, :settings, :captured_at, :sources]
 
@@ -178,7 +202,7 @@ defmodule Autonomous.Store.Migrations do
 
   @doc "The schema version this build of the orchestrator understands."
   @spec current_version() :: pos_integer()
-  def current_version, do: 12
+  def current_version, do: 13
 
   @doc "Every migration, ascending by version."
   @spec all() :: [migration()]
@@ -195,7 +219,8 @@ defmodule Autonomous.Store.Migrations do
       {9, "append speckit_feature_run.attachments", &add_attachments/0},
       {10, "append speckit_feature_run.issue", &add_issue/0},
       {11, "append speckit_run_settings.sources", &add_run_settings_sources/0},
-      {12, "append speckit_phase_attempt.harness", &add_attempt_harness/0}
+      {12, "append speckit_phase_attempt.harness", &add_attempt_harness/0},
+      {13, "append feature workflow and bugfix attempt", &add_bugfix_fields/0}
     ]
   end
 
@@ -287,6 +312,16 @@ defmodule Autonomous.Store.Migrations do
       &Tuple.insert_at(&1, tuple_size(&1), nil),
       @phase_attempt_v12_attributes
     )
+  end
+
+  # One appended attribute per table, all `nil`: `workflow` reads as `:sdd`.
+  defp add_bugfix_fields do
+    append = &Tuple.insert_at(&1, tuple_size(&1), nil)
+
+    with :ok <- transform_table(:speckit_feature_run, append, @feature_run_v13_attributes),
+         :ok <- transform_table(:speckit_phase_attempt, append, @phase_attempt_v13_attributes) do
+      transform_table(:speckit_checkpoint, append, @checkpoint_v13_attributes)
+    end
   end
 
   defp create_clarify_round, do: Mnesia.create_table(:speckit_clarify_round)

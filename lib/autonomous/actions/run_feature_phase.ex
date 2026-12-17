@@ -27,6 +27,11 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     missing upstream artifact and still look perfectly successful — only the
     filesystem tells the truth.
   * `:converge` → `not_ready?` from the `## CONVERGE: NOT READY` marker.
+  * `:assess` / `:review` / `:fix` / `:test` (070) → `bug`, the parsed report of this attempt;
+    `missing_artifact` when it was not written, plus `unfilled_artifact?` when it is still the
+    skeleton. `:assess` and `:review` also get `out_of_scope`, the paths they changed outside
+    `.specify/bugs/`. Before any bugfix session the attempt's reports of this phase and of
+    every later one are removed.
   """
 
   use Jido.Action,
@@ -49,7 +54,9 @@ defmodule Autonomous.Actions.RunFeaturePhase do
       # prompt as a corrective note. `nil` everywhere but a backgrounding retry.
       background_retry: [type: :any, required: false, default: nil],
       # 040: identity facets of this session for its conversation capture.
-      conversation: [type: :any, required: false, default: nil]
+      conversation: [type: :any, required: false, default: nil],
+      # 070: the attempt a bugfix phase belongs to (`nil` = not a bugfix phase / attempt 1).
+      bugfix_attempt: [type: {:or, [nil, :pos_integer]}, required: false, default: nil]
     ]
 
   require Logger
@@ -58,6 +65,8 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     AnalyzeResult,
     ArtifactSubstance,
     BranchGuard,
+    BugDir,
+    BugReport,
     Capability,
     Config,
     ConversationSite,
@@ -80,6 +89,13 @@ defmodule Autonomous.Actions.RunFeaturePhase do
   # line does not fail an otherwise good run.
   @converge_not_ready_marker ~r/^\#\#[ \t]+CONVERGE:[ \t]+NOT READY[ \t]*$/m
 
+  @bugfix_phases Autonomous.Pipeline.phases(:bugfix)
+  # Suffix appended to an artifact name when the file exists but is untouched scaffolding.
+  # Matched, not reconstructed, so the producers stay in sync.
+  @unfilled " (unfilled template)"
+  # Assess and review may only write reports (FR-009a).
+  @read_only_bugfix_phases [:assess, :review]
+
   @impl true
   def run(%{phase: phase} = params, context) do
     state = context[:agent].state
@@ -98,6 +114,10 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     deadline_ms = Map.get(params, :deadline_ms) || Config.phase_timeout()
 
     collector = WorkspaceTrust.Collector.start()
+    attempt = Map.get(params, :bugfix_attempt) || 1
+    # 070: clear first (R6a), then snapshot, so the removal is not read as the session's edit.
+    clear_reports(phase, state, attempt)
+    before = scope_snapshot(phase, state.worktree)
 
     request =
       PhaseRequest.build(state.feature, phase,
@@ -108,7 +128,9 @@ defmodule Autonomous.Actions.RunFeaturePhase do
         clarify_answers: if(phase == :clarify, do: Map.get(params, :operator_answers)),
         background_retry: Map.get(params, :background_retry),
         deadline_ms: deadline_ms,
-        harness: HarnessRoute.resolve(phase, Map.get(state, :run_context))
+        harness: HarnessRoute.resolve(phase, Map.get(state, :run_context)),
+        bugfix_attempt: attempt,
+        evidence: evidence(phase, state, attempt)
       )
 
     {capture, request} =
@@ -124,10 +146,11 @@ defmodule Autonomous.Actions.RunFeaturePhase do
 
     result = WorkspaceTrust.settle(result, collector)
 
-    {outcome, signals} = classify(phase, result, state, scope)
+    {outcome, signals} = classify(phase, result, Map.put(state, :bugfix_attempt, attempt), scope)
 
     signals =
       signals
+      |> put_out_of_scope(before, state.worktree)
       |> put_artifact_absent_at_start(artifact_absent?)
       |> PhaseResult.reset_background(Map.get(state, :last_signals))
       |> PhaseResult.reset_session_died(Map.get(state, :last_signals))
@@ -146,6 +169,48 @@ defmodule Autonomous.Actions.RunFeaturePhase do
        cost_total: (state.cost_total || 0.0) + amount,
        history: [entry(phase, outcome, amount, kind, result) | state.history]
      }}
+  end
+
+  # ---- bugfix phases (070) -------------------------------------------------
+
+  defp clear_reports(phase, state, attempt) when phase in @bugfix_phases do
+    root = worktree_path(state.worktree)
+
+    state.feature
+    |> BugDir.clear_from(attempt, phase)
+    |> Enum.each(&File.rm(Path.join(root, &1)))
+  end
+
+  defp clear_reports(_phase, _state, _attempt), do: :ok
+
+  defp evidence(:assess, state, attempt) do
+    root = worktree_path(state.worktree)
+
+    state.feature
+    |> BugDir.evidence(attempt)
+    |> Enum.filter(&File.exists?(Path.join(root, &1)))
+  end
+
+  defp evidence(_phase, _state, _attempt), do: []
+
+  defp scope_snapshot(phase, %Worktree{} = worktree) when phase in @read_only_bugfix_phases,
+    do: Worktree.snapshot(worktree)
+
+  defp scope_snapshot(_phase, _worktree), do: nil
+
+  defp put_out_of_scope(signals, nil, _worktree), do: signals
+
+  # Fails closed: a tree that cannot be read is not proven unchanged (Principle II).
+  defp put_out_of_scope(signals, before, worktree) do
+    paths =
+      with {:ok, before} <- before,
+           {:ok, changed} <- Worktree.changed_since(worktree, before) do
+        Enum.reject(changed, &String.starts_with?(&1, BugDir.keep_prefix()))
+      else
+        {:error, detail} -> ["(worktree unreadable: #{detail})"]
+      end
+
+    Map.put(signals, :out_of_scope, paths)
   end
 
   defp conversation_opts(params) do
@@ -262,6 +327,17 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     end
   end
 
+  # 070 (research R6): a bug fix has no spec; the section lives beside the attempt's reports.
+  defp classify_after_drift(phase, %PhaseResult{} = r, state, scope)
+       when phase in [:assess, :fix, :test] do
+    file = BugDir.file(state.feature, state.bugfix_attempt, :needs_human)
+
+    case NeedsHuman.Scan.classify(state.worktree, file, Capability.declared()) do
+      nil -> classify_after_scan(phase, r, state, scope)
+      signals -> {outcome_of(r), signals}
+    end
+  end
+
   defp classify_after_drift(phase, %PhaseResult{} = r, state, scope),
     do: classify_after_scan(phase, r, state, scope)
 
@@ -366,7 +442,30 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     {:ok, %{not_ready?: Regex.match?(@converge_not_ready_marker, r.final_text || "")}}
   end
 
+  # 070: the report is the artifact and its fields are the signals.
+  defp classify_gate(phase, %PhaseResult{status: :ok}, state, _scope)
+       when phase in @bugfix_phases do
+    file = BugDir.file(state.feature, state.bugfix_attempt, BugDir.report_kind(phase))
+
+    case File.read(Path.join(worktree_path(state.worktree), file)) do
+      {:ok, content} -> {:ok, report_signals(phase, file, content)}
+      {:error, _reason} -> {:ok, %{missing_artifact: file}}
+    end
+  end
+
   defp classify_gate(_phase, %PhaseResult{} = r, _state, _scope), do: {outcome_of(r), %{}}
+
+  defp report_signals(phase, file, content) do
+    case parse_report(phase, content) do
+      {:ok, bug} -> %{bug: bug}
+      :unfilled -> %{missing_artifact: file <> @unfilled, unfilled_artifact?: true}
+    end
+  end
+
+  defp parse_report(:assess, content), do: BugReport.parse_assessment(content)
+  defp parse_report(:review, content), do: BugReport.parse_review(content)
+  defp parse_report(:fix, content), do: BugReport.parse_fix(content)
+  defp parse_report(:test, content), do: BugReport.parse_test(content)
 
   # ---- empty-checkpoint net (net two) --------------------------------------
 
@@ -402,10 +501,6 @@ defmodule Autonomous.Actions.RunFeaturePhase do
   # something less obvious. `SpecDir` still tolerates a differently-named spec
   # dir, which is what the glob was really buying.
   @phase_artifacts %{plan: "plan.md", tasks: "tasks.md"}
-
-  # Suffix appended to the artifact name when the file exists but is untouched
-  # scaffolding. Matched, not reconstructed, so the two producers stay in sync.
-  @unfilled " (unfilled template)"
 
   # Paths that exist even when nothing was implemented — spec/plan/task docs, the
   # single-spec seed, and the orchestrator's own logs.

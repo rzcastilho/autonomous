@@ -138,4 +138,35 @@ defmodule Autonomous.HarnessCatalogTest do
     {result, _} = refused(variant(&(&1 |> Map.put("extra", 1) |> Map.put("version", 9))))
     assert {:error, [_, _ | _]} = result
   end
+
+  describe "the bugfix fields (070)" do
+    test "skill_dir/2 substitutes the command; claude and stub both declare it" do
+      for name <- ["claude", "stub"] do
+        desc = HarnessCatalog.fetch!(name)
+        assert HarnessDescription.skill_dir(desc, "bug-assess") == "speckit-bug-assess"
+      end
+
+      claude = HarnessCatalog.fetch!("claude")
+      assert HarnessDescription.invocation(claude, "bug-fix") == "/speckit-bug-fix"
+    end
+
+    test "every description names a model for each bugfix phase" do
+      claude = HarnessCatalog.fetch!("claude")
+
+      assert Map.take(claude.models.defaults, [:assess, :review, :fix, :test]) ==
+               %{assess: "opus", review: "opus", fix: "sonnet", test: "sonnet"}
+    end
+
+    test "a description without a usable skill_dir is refused, naming the field" do
+      for bad <- [nil, "speckit", "/abs/{command}", "../{command}", 1] do
+        map =
+          variant(fn m ->
+            if bad, do: Map.put(m, "skill_dir", bad), else: Map.delete(m, "skill_dir")
+          end)
+
+        {{:error, violations}, _path} = refused(map)
+        assert Enum.any?(violations, &(&1 =~ "skill_dir")), inspect(bad)
+      end
+    end
+  end
 end

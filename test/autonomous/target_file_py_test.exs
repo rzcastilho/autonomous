@@ -793,7 +793,7 @@ defmodule Autonomous.TargetFilePyTest do
       {"[run]\nplan_stack = \"x\"\n", "run.plan_stack: must be a list of strings"},
       {"[run]\nplan_stack = [\" \"]\n", "run.plan_stack[1]: must not be blank"},
       {"[run.models]\ndeploy = \"opus\"\n",
-       "run.models.deploy: unknown phase (routed phases: specify, clarify, plan, tasks, analyze, implement, converge, describe)"},
+       "run.models.deploy: unknown phase (routed phases: specify, clarify, plan, tasks, analyze, implement, converge, describe, assess, review, fix, test)"},
       {"[run.models]\nimplement = \"haiku\"\n",
        "run.models.implement: must be one of opus, sonnet"},
       {"[run.analyze]\nauto_remediation = \"yes\"\n",

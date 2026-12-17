@@ -209,6 +209,38 @@ defmodule Autonomous.Web.MissionControlLiveTest do
     assert first_li =~ "MC-TEST-FEED-ENTRY"
   end
 
+  test "a bug fix's row walks the four bugfix phases with attempt k/n (070)", %{conn: conn} do
+    pid = start_coordinator([feat("mc070")])
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+    {:ok, view, _html} = live(conn, "/")
+
+    slice = %{
+      current_phase: :review,
+      phases: %{review: %{state: :active, outcome: nil, cost: nil, model: "opus"}},
+      spend: 0.0,
+      workflow: :bugfix,
+      bugfix_attempt: 2,
+      bugfix_max_attempts: 5
+    }
+
+    Phoenix.PubSub.broadcast(
+      Autonomous.PubSub,
+      ConsoleProjection.topic(),
+      {:console, :feature_updated, %{id: "mc070", feature: slice}}
+    )
+
+    row = Regex.run(~r/<tr[^>]*data-feature-row="mc070".*?<\/tr>/s, render(view)) |> hd()
+
+    assert Regex.scan(~r/data-phase="([a-z]+)"/, row, capture: :all_but_first) ==
+             [["assess"], ["review"], ["fix"], ["test"]]
+
+    assert row =~ "attempt 2/5"
+    # The strip's cells are pips with invisible text: the visible line carries `k/n`.
+    assert [[_, "review · 2/4 · attempt 2/5"]] =
+             Regex.scan(~r/data-phase-position[^>]*>\s*([^<]*?)\s*</, row)
+  end
+
   test "a scope-narrowing-refused broadcast renders in the activity feed with no feature row affected",
        %{conn: conn} do
     pid = start_coordinator([feat("mc-scope")])
@@ -1116,6 +1148,21 @@ defmodule Autonomous.Web.MissionControlLiveTest do
     assert html =~ ":critical_finding"
     assert html =~ ~s(data-action="continue-run")
     assert html =~ ~s(data-action="end-run")
+  end
+
+  test "070: a parked bug fix's banner gives the reason in plain words", %{conn: conn} do
+    refute Process.whereis(Coordinator)
+
+    reason = {:bugfix_invalid, "documented behaviour"}
+    run_key = open_store_run([feat("022")])
+    :ok = Writer.record_feature_terminal(run_key, "022", :escalated, reason, [])
+
+    :ok = Writer.park_run(run_key, %{stopped_by: "022", status: :escalated, reason: reason})
+
+    {:ok, _view, html} = live(conn, "/")
+
+    assert html =~ "bug report assessed invalid: documented behaviour"
+    refute html =~ "bugfix_invalid"
   end
 
   # 035 FR-006: a refused continue leaves the run parked, so the same controls

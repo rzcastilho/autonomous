@@ -45,12 +45,19 @@ defmodule Autonomous.Web.RunSettingsViewTest do
   test "order is stable (RunContext key order) and keys are unique" do
     keys = @legacy |> RunSettingsView.rows() |> Enum.map(&elem(&1, 0))
 
-    # a record that routed no harness shows no harness row (066)
+    # a record that routed no harness shows no harness row (066), and one with no bugfix
+    # feature shows no attempt limit (070)
     assert keys ==
              RunContext.keys()
              |> Enum.map(&Atom.to_string/1)
              |> Enum.reject(
-               &(&1 in ["budget_usd", "containment_profile", "harness_default", "harness_routes"])
+               &(&1 in [
+                   "budget_usd",
+                   "containment_profile",
+                   "harness_default",
+                   "harness_routes",
+                   "bugfix_max_attempts"
+                 ])
              )
 
     assert keys == Enum.uniq(keys)

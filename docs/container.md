@@ -166,7 +166,7 @@ snapshot taken at mount; a start without the wrapper, or malformed or unknown-ve
 ## Run defaults in the target file (059)
 
 `[run]` in `.autonomous.toml` declares per-target run defaults: `plan_stack`, `models.<phase>`,
-`analyze.*`, `clarify.*`, `limits.*` (grammar: `specs/059-run-defaults-in-target-file/contracts/target-file-run.md`).
+`analyze.*`, `clarify.*`, `limits.*`, `bugfix.*` (070) (grammar: `specs/059-run-defaults-in-target-file/contracts/target-file-run.md`).
 `target_file.py check` validates it with the rest of the file (exit 2, one block, 052 closing line);
 `target_file.py run-defaults --repo <target>` prints one-line sorted JSON v1 (nothing for no/empty `[run]`).
 For `shell|console|release` the wrapper exports it as `AUTONOMOUS_RUN_DEFAULTS` (`compose.target-image.yaml`

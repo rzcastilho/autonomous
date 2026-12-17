@@ -13,7 +13,17 @@ defmodule Autonomous.ConsoleHistory do
 
   alias Autonomous.{ConsoleHydration, ConsoleReadModel, Pipeline}
 
-  @slice_keys [:current_phase, :phases, :spend, :windows, :chunk, :remediation, :pr_url]
+  @slice_keys [
+    :current_phase,
+    :phases,
+    :spend,
+    :windows,
+    :chunk,
+    :remediation,
+    :pr_url,
+    :workflow,
+    :bugfix_attempt
+  ]
   @terminal [:done, :escalated, :halted, :failed]
 
   @doc "Rebuild the read-model from `run_detail` (`nil` → an empty model)."
@@ -58,7 +68,7 @@ defmodule Autonomous.ConsoleHistory do
   defp feature_entries(feature) do
     id = feature.feature_id
     attempts = Map.get(feature, :phase_attempts) || []
-    phases = MapSet.new(Pipeline.phases())
+    phases = MapSet.new(Pipeline.phases(:sdd) ++ Pipeline.phases(:bugfix))
 
     attempt_entries =
       attempts

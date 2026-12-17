@@ -15,6 +15,10 @@ defmodule Autonomous.Recovery.Reconcile do
   025 US3)**, 7 (contradictions, US3). Any status outside the documented
   vocabulary passes through unchanged — the safe, never-fabricate default
   (Principle II).
+
+  070: the phases a position names are those of `evidence.workflow`. A bug fix has one more
+  rule — past attempt 1 the commit trail is not compared with the checkpoint, because its newest
+  boundary may belong to an earlier attempt.
   """
 
   alias Autonomous.{Feature, Pipeline}
@@ -47,10 +51,13 @@ defmodule Autonomous.Recovery.Reconcile do
           | {:conflict, conflict_reason()}
           | :no_position
 
-  # The boundary phases a mid-run resume can follow. `:converge` is excluded —
-  # a boundary commit "after converge" is a done-signal (clause 4), not a
-  # resume (clause 5); see `phase_after/1`.
-  @resumable_boundaries [:specify, :clarify, :plan, :tasks, :analyze, :implement]
+  # The boundary phases a mid-run resume can follow. The last phase of a workflow (`:converge`,
+  # `:test`) is excluded — a boundary commit "after" it is a done-signal (clause 4), not a
+  # resume (clause 5); see `phase_after/2`.
+  @resumable_boundaries %{
+    sdd: [:specify, :clarify, :plan, :tasks, :analyze, :implement],
+    bugfix: [:assess, :review, :fix]
+  }
 
   @doc """
   The whole repository-as-truth decision for one feature. See
@@ -103,8 +110,9 @@ defmodule Autonomous.Recovery.Reconcile do
       # Clause 5 — mid-run resume via the commit trail (FR-002/FR-004/
       # FR-005), unchanged from 014 — the no-checkpoint fallback. Only
       # `:running` may resume.
-      recorded == :running and evidence.last_boundary_phase in @resumable_boundaries ->
-        {:resume, phase_after(evidence.last_boundary_phase)}
+      recorded == :running and
+          evidence.last_boundary_phase in @resumable_boundaries[evidence.workflow] ->
+        {:resume, phase_after(evidence.last_boundary_phase, evidence.workflow)}
 
       # Clause 6 — nothing to salvage: no branch, no corroborating artifact of
       # any kind. Textually FR-008 names `:pending` only, but a `:running`
@@ -152,15 +160,14 @@ defmodule Autonomous.Recovery.Reconcile do
   end
 
   @doc """
-  The `Pipeline` phase following the latest committed boundary `phase`. Only
-  meaningful for a non-terminal boundary — a `:converge` boundary is a
-  done-signal (clause 4), never passed here.
+  The phase of `workflow` following the latest committed boundary `phase`. Only
+  meaningful for a non-terminal boundary — a boundary after the workflow's last
+  phase is a done-signal (clause 4), never passed here.
   """
-  @spec phase_after(Pipeline.phase()) :: Pipeline.phase()
-  def phase_after(phase) when phase in @resumable_boundaries do
-    case Pipeline.next(phase, :ok, %{}) do
-      {:cont, next} -> next
-    end
+  @spec phase_after(Pipeline.phase(), Pipeline.workflow()) :: Pipeline.phase()
+  def phase_after(phase, workflow \\ :sdd) do
+    true = phase in @resumable_boundaries[workflow]
+    Enum.at(Pipeline.phases(workflow), Pipeline.step_of(phase, workflow))
   end
 
   # Clause 6: a genuinely never-started feature has no corroborating evidence
@@ -180,10 +187,15 @@ defmodule Autonomous.Recovery.Reconcile do
   the caller's trail fallback (clause 5), byte-identical to today
   (contracts/reconcile-checkpoint-first.md §2.1).
   """
-  @spec resume_position(map() | nil, Pipeline.phase() | nil) :: resume_position()
-  def resume_position(checkpoint, _trail) when not is_map(checkpoint), do: :no_position
+  @spec resume_position(map() | nil, Pipeline.phase() | nil, Pipeline.workflow()) ::
+          resume_position()
+  def resume_position(checkpoint, trail, workflow \\ :sdd)
 
-  def resume_position(checkpoint, trail) do
+  def resume_position(checkpoint, _trail, _workflow) when not is_map(checkpoint),
+    do: :no_position
+
+  def resume_position(checkpoint, trail, workflow) do
+    trail = comparable_trail(checkpoint, trail, workflow)
     raw_phase = Map.get(checkpoint, :phase)
     raw_last = Map.get(checkpoint, :last_completed_phase)
 
@@ -197,30 +209,39 @@ defmodule Autonomous.Recovery.Reconcile do
       # §2.2 — neither half of the checkpoint names a recognised phase. Raw
       # values carried verbatim (Principle II) — never coerced, never
       # `String.to_atom/1`-ed.
-      not Pipeline.phase?(raw_phase) and not Pipeline.phase?(raw_last) ->
-        {:conflict, {:damaged_checkpoint, %{phase: raw_phase, last_completed_phase: raw_last}}}
+      not Pipeline.phase?(raw_phase, workflow) and not Pipeline.phase?(raw_last, workflow) ->
+        damaged(raw_phase, raw_last)
 
       true ->
-        completed_through = completed_through(raw_phase, raw_last)
-        verdict(raw_phase, completed_through, trail)
+        completed_through = completed_through(raw_phase, raw_last, workflow)
+        verdict(raw_phase, completed_through, trail, workflow)
     end
   end
+
+  defp damaged(raw_phase, raw_last),
+    do: {:conflict, {:damaged_checkpoint, %{phase: raw_phase, last_completed_phase: raw_last}}}
+
+  # 070: commit subjects carry no attempt, so past attempt 1 the trail proves nothing.
+  defp comparable_trail(%{bugfix_attempt: n}, _trail, :bugfix) when is_integer(n) and n > 1,
+    do: nil
+
+  defp comparable_trail(_checkpoint, trail, _workflow), do: trail
 
   # §2.4 — `last_completed_phase` wins when it names a recognised phase;
   # otherwise fall back to the phase immediately before `phase`. One of the
   # two always matches here — the damaged case above already excluded
   # "neither".
-  defp completed_through(raw_phase, raw_last) do
+  defp completed_through(raw_phase, raw_last, workflow) do
     cond do
-      Pipeline.phase?(raw_last) -> raw_last
-      Pipeline.phase?(raw_phase) -> predecessor(raw_phase)
+      Pipeline.phase?(raw_last, workflow) -> raw_last
+      Pipeline.phase?(raw_phase, workflow) -> predecessor(raw_phase, workflow)
     end
   end
 
-  # The phase immediately before `phase` in `Pipeline.phases/0`; `nil` for
-  # `Pipeline.first()`. Only ever called with a phase already known valid.
-  defp predecessor(phase) do
-    phases = Pipeline.phases()
+  # The phase immediately before `phase` in its workflow; `nil` for the first one. Only
+  # ever called with a phase already known valid.
+  defp predecessor(phase, workflow) do
+    phases = Pipeline.phases(workflow)
 
     case Enum.find_index(phases, &(&1 == phase)) do
       0 -> nil
@@ -228,18 +249,15 @@ defmodule Autonomous.Recovery.Reconcile do
     end
   end
 
-  defp rank(nil), do: 0
-  defp rank(phase), do: Pipeline.step_of(phase)
+  defp rank(nil, _workflow), do: 0
+  defp rank(phase, workflow), do: Pipeline.step_of(phase, workflow)
 
   # §2.5 — the checkpoint wins on a tie (FR-004/FR-014); behind the trail is a
   # genuine contradiction (FR-005), never silently resolved.
-  defp verdict(raw_phase, completed_through, trail) do
+  defp verdict(raw_phase, completed_through, trail, workflow) do
     cond do
-      is_nil(trail) ->
-        {:resume, resume_phase(raw_phase, completed_through)}
-
-      rank(completed_through) >= rank(trail) ->
-        {:resume, resume_phase(raw_phase, completed_through)}
+      is_nil(trail) or rank(completed_through, workflow) >= rank(trail, workflow) ->
+        resume_at(raw_phase, completed_through, workflow)
 
       true ->
         {:conflict, {:checkpoint_behind_trail, %{checkpoint: raw_phase, trail: trail}}}
@@ -250,13 +268,18 @@ defmodule Autonomous.Recovery.Reconcile do
   # records it that way) and is used verbatim whenever it is itself a
   # recognised phase. A record that knows what finished but not what phase is
   # next (an unrecognised `phase` alongside a valid `last_completed_phase`) is
-  # recoverable, not damaged — derive it from `Pipeline.next/3` instead.
-  defp resume_phase(raw_phase, completed_through) do
-    if Pipeline.phase?(raw_phase) do
-      raw_phase
-    else
-      {:cont, next} = Pipeline.next(completed_through, :ok, %{})
-      next
+  # recoverable, not damaged — derive it from the workflow's order instead. Nothing follows
+  # the last phase, so a record that only knows that much is damaged.
+  defp resume_at(raw_phase, completed_through, workflow) do
+    cond do
+      Pipeline.phase?(raw_phase, workflow) ->
+        {:resume, raw_phase}
+
+      completed_through in @resumable_boundaries[workflow] ->
+        {:resume, phase_after(completed_through, workflow)}
+
+      true ->
+        damaged(raw_phase, completed_through)
     end
   end
 
@@ -267,7 +290,11 @@ defmodule Autonomous.Recovery.Reconcile do
   defp checkpoint_position(_recorded, %Evidence{checkpoint: nil}), do: false
 
   defp checkpoint_position(_recorded, %Evidence{} = evidence) do
-    case resume_position(evidence.checkpoint, evidence.last_boundary_phase) do
+    case resume_position(
+           evidence.checkpoint,
+           evidence.last_boundary_phase,
+           evidence.workflow
+         ) do
       :no_position ->
         false
 

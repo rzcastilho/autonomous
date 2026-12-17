@@ -21,6 +21,9 @@ defmodule Autonomous.FeatureRunner do
 
   alias Autonomous.{
     AnalyzeRunner,
+    Attachment,
+    BugDir,
+    Bugfix,
     Checkpoint,
     ChunkRunner,
     Config,
@@ -32,6 +35,7 @@ defmodule Autonomous.FeatureRunner do
     HarnessRoute,
     InteractiveClarify,
     NeedsHuman,
+    PhaseRequest,
     PhaseResult,
     PhaseSession,
     PhaseStep,
@@ -74,7 +78,12 @@ defmodule Autonomous.FeatureRunner do
     * `:phase_timeout` — per-session deadline in ms (default
       `Config.phase_timeout/0`, 50 min); implement chunks scale up from it.
     * `:agent_id` — override the agent id.
-    * `:start_phase` — phase to begin the loop at (default `Pipeline.first()`),
+    * `:bugfix_attempt` — (070) the attempt a bugfix feature starts at; ignored for a
+      spec-driven feature. Default: the attempt the run's checkpoint names, else the latest
+      assessed one in the worktree, else 1 — so a resume carries on where it stopped.
+    * `:bugfix_max_attempts` — (070) how many attempts a bug fix gets; default: the run
+      context's limit, else `Bugfix.default_max_attempts/0`.
+    * `:start_phase` — phase to begin the loop at (default: the workflow's first phase),
       for resuming a halted/escalated feature at its stopped phase.
     * `:resume_prompt` — optional operator note carried into agent state
       alongside the fixed `resume_phase` anchor; does not alter any phase
@@ -115,7 +124,7 @@ defmodule Autonomous.FeatureRunner do
     ledger = Keyword.get(opts, :ledger)
     timeout = Keyword.get(opts, :phase_timeout, Config.phase_timeout())
     notify = Keyword.get(opts, :notify)
-    start_phase = Keyword.get(opts, :start_phase, Pipeline.first())
+    start_phase = Keyword.get(opts, :start_phase, Pipeline.first(feature.workflow))
     resume_prompt = Keyword.get(opts, :resume_prompt)
     remediation_prompt = Keyword.get(opts, :remediation_prompt)
     remediation_model = Keyword.get(opts, :remediation_model)
@@ -138,6 +147,11 @@ defmodule Autonomous.FeatureRunner do
 
     step_opts = %{
       engine: engine,
+      bugfix_attempt:
+        if(feature.workflow == :bugfix,
+          do: start_bugfix_attempt(opts, run_key, feature, worktree)
+        ),
+      bugfix_max_attempts: bugfix_max_attempts(opts, run_context),
       start_task_phase: Keyword.get(opts, :start_task_phase),
       reset_implement_sessions: Keyword.get(opts, :reset_implement_sessions, false),
       remediation_settings: remediation_settings!(run_context),
@@ -153,7 +167,8 @@ defmodule Autonomous.FeatureRunner do
       clarify_answers: nil
     }
 
-    with :ok <- verify_attachments(feature, worktree),
+    with :ok <- verify_start_phase(feature, start_phase),
+         :ok <- verify_attachments(feature, worktree),
          {:ok, pid} <- start_agent(feature, opts) do
       record_feature_started(run_key, feature)
 
@@ -190,7 +205,7 @@ defmodule Autonomous.FeatureRunner do
                 pid,
                 feature,
                 start_phase,
-                Pipeline.step_of(start_phase),
+                Pipeline.step_of(start_phase, feature.workflow),
                 timeout,
                 worktree,
                 run_context,
@@ -235,9 +250,10 @@ defmodule Autonomous.FeatureRunner do
           %{feature_id: feature.id, status: :failed, reason: {kind, err}, cost_total: nil}
       end
     else
-      {:error, {:attachments_changed, _} = reason} ->
-        # 047: committed attachments no longer match the manifest — fail before
-        # any session runs; the worktree is kept for inspection.
+      {:error, {refusal, _} = reason} when refusal in [:attachments_changed, :unknown_phase] ->
+        # 047: committed attachments no longer match the manifest; 070: the start phase is
+        # not one of the feature's workflow. Both fail before any session runs; the
+        # worktree is kept for inspection.
         record_feature_started(run_key, feature)
         handle_worktree(feature, :failed, reason, worktree, nil, stack_base)
         record_feature_terminal(run_key, feature, :failed, reason, nil)
@@ -247,6 +263,10 @@ defmodule Autonomous.FeatureRunner do
       other ->
         other
     end
+  end
+
+  defp verify_start_phase(%{workflow: workflow}, phase) do
+    if Pipeline.phase?(phase, workflow), do: :ok, else: {:error, {:unknown_phase, phase}}
   end
 
   defp verify_attachments(%{attachments: [_ | _]} = feature, %Autonomous.Worktree{} = worktree),
@@ -385,7 +405,7 @@ defmodule Autonomous.FeatureRunner do
 
       agent = PhaseStep.ensure_recorded(before, agent, :remediation)
       entry = List.first(agent.state.history) || %{}
-      record_attempt(run_key, feature, :remediation, 0, 1, started_at, agent, nil, nil)
+      record_attempt(run_key, feature, :remediation, 0, 1, started_at, agent, nil, nil, nil)
 
       Logger.info("feature #{feature.id} remediation -> #{inspect(Map.get(entry, :outcome))}")
 
@@ -452,7 +472,7 @@ defmodule Autonomous.FeatureRunner do
     st = agent.state
     gate_sigs = gate_signals(phase, st, step_opts)
 
-    transition = terminal_override(st) || Pipeline.next(phase, st.last_outcome, gate_sigs)
+    transition = terminal_override(st) || next_transition(feature, phase, st, gate_sigs)
     decorated = decorate(transition, phase, st)
 
     # Feature 021: the exhaustion mark is decided at the :analyze boundary
@@ -460,6 +480,10 @@ defmodule Autonomous.FeatureRunner do
     # eventual `{:done, :done}` reason can be decorated at :converge —
     # `mark || …` means once set it survives every later phase unchanged.
     mark = mark || exhaustion_mark(phase, gate_sigs, st)
+
+    # 070: a bug fix's last session (`test`) does not commit, and the done-path squash takes
+    # only what git already tracks or has staged, so `test.md` would leave with the worktree.
+    decorated = commit_final_report(decorated, feature, phase, worktree)
 
     # Net two (empty-checkpoint): the boundary commit runs before the
     # transition is finalized, so a `:cont` reached with the phase's artifact
@@ -485,6 +509,11 @@ defmodule Autonomous.FeatureRunner do
             {:failed, reason} -> {:failed, reason}
           end
 
+        # 070: commit, check the limit and revert *before* the record write, so the
+        # checkpoint it leaves already names the next attempt.
+        {:reassess, cause} ->
+          reassess(cause, feature, phase, worktree, layout, step_opts)
+
         other ->
           other
       end
@@ -499,11 +528,13 @@ defmodule Autonomous.FeatureRunner do
       feature,
       phase,
       step,
-      attempt_ordinal(st),
+      # 070: attempt rows key on phase + ordinal, so a later bugfix attempt keeps its own.
+      step_opts.bugfix_attempt || attempt_ordinal(st),
       started_at,
       agent,
-      checkpoint_for(decorated, phase, st),
-      if(phase == :analyze, do: mark)
+      boundary_checkpoint(decorated, phase, st, step_opts),
+      if(phase == :analyze, do: mark),
+      step_opts.bugfix_attempt
     )
 
     case decorated do
@@ -530,6 +561,35 @@ defmodule Autonomous.FeatureRunner do
               run_context,
               layout,
               step_opts,
+              run_key,
+              mark,
+              clarify_rounds_used
+            )
+        end
+
+      # 070: the next attempt starts at assess. Drain and store health are checked at
+      # this boundary exactly as at `:cont`; the checkpoint just written resumes there.
+      {:next_attempt, attempt} ->
+        cond do
+          Workers.drain_requested?() ->
+            {:halted, :superseded, agent}
+
+          store_unwritable?(run_key) ->
+            {:halted, {:persistence_failed, store_health_reason()}, agent}
+
+          true ->
+            first = Pipeline.first(:bugfix)
+
+            loop(
+              pid,
+              feature,
+              first,
+              Pipeline.step_of(first, :bugfix),
+              timeout,
+              worktree,
+              run_context,
+              layout,
+              %{step_opts | bugfix_attempt: attempt},
               run_key,
               mark,
               clarify_rounds_used
@@ -573,6 +633,133 @@ defmodule Autonomous.FeatureRunner do
         {:failed, reason, agent}
     end
   end
+
+  # ---- bugfix (070) ---------------------------------------------------------
+
+  defp next_transition(%{workflow: :bugfix}, phase, st, signals),
+    do: Bugfix.next(phase, st.last_outcome, signals)
+
+  defp next_transition(_feature, phase, st, signals),
+    do: Pipeline.next(phase, st.last_outcome, signals)
+
+  defp bugfix_max_attempts(opts, run_context) do
+    Keyword.get(opts, :bugfix_max_attempts) ||
+      (run_context && Map.get(run_context, :bugfix_max_attempts)) ||
+      Bugfix.default_max_attempts()
+  end
+
+  # A resumed bug fix carries on in the attempt its checkpoint names. Without one (recovery
+  # from the git trail) the latest attempt that left an assessment in the worktree counts.
+  defp start_bugfix_attempt(opts, run_key, feature, worktree) do
+    Keyword.get(opts, :bugfix_attempt) || recorded_attempt(run_key, feature.id) ||
+      assessed_attempt(feature, worktree) || 1
+  end
+
+  defp recorded_attempt(nil, _feature_id), do: nil
+
+  defp recorded_attempt(run_key, feature_id) do
+    case Store.checkpoint(run_key, feature_id) do
+      {:ok, %{bugfix_attempt: n}} when is_integer(n) -> n
+      _ -> nil
+    end
+  end
+
+  defp assessed_attempt(_feature, nil), do: nil
+
+  defp assessed_attempt(feature, %Worktree{path: path}) do
+    root = Path.join(path, BugDir.keep_prefix())
+
+    case File.ls(root) do
+      {:ok, names} ->
+        assessed = Enum.filter(names, &File.exists?(Path.join([root, &1, "assessment.md"])))
+        BugDir.latest_attempt(feature, assessed)
+
+      {:error, _} ->
+        nil
+    end
+  end
+
+  # contracts/bugfix-transitions.md, steps 1-3. A commit or revert git refuses ends the run:
+  # the next attempt must never start on a tree still holding the failed one (Principle II).
+  defp reassess(cause, feature, phase, worktree, layout, step_opts) do
+    %{bugfix_attempt: attempt, bugfix_max_attempts: limit} = step_opts
+
+    with :ok <- commit_boundary(feature, phase, worktree),
+         :ok <- within_limit(attempt, limit, cause),
+         :ok <- revert_failed_attempt(cause, feature, worktree, layout, step_opts) do
+      {:next_attempt, attempt + 1}
+    end
+  end
+
+  defp commit_boundary(_feature, _phase, nil), do: :ok
+
+  defp commit_boundary(feature, phase, worktree) do
+    case Worktree.commit(worktree, "speckit: #{feature.id} checkpoint after #{phase}") do
+      {:error, reason} -> {:failed, {:commit_failed, reason}}
+      _committed_or_noop -> :ok
+    end
+  end
+
+  defp within_limit(attempt, limit, _cause) when attempt < limit, do: :ok
+
+  defp within_limit(attempt, _limit, cause),
+    do: {:escalated, {:bugfix_exhausted, attempt, cause}}
+
+  # A rejected assessment never reached fix, so there is nothing to take back.
+  defp revert_failed_attempt({:rejected, _}, _feature, _worktree, _layout, _step_opts), do: :ok
+  defp revert_failed_attempt(_cause, _feature, nil, _layout, _step_opts), do: :ok
+
+  defp revert_failed_attempt(_cause, feature, worktree, layout, step_opts) do
+    message = "speckit: #{feature.id} revert bugfix attempt #{step_opts.bugfix_attempt}"
+
+    # What the orchestrator itself put on the branch: the reports, the bug report every
+    # attempt reads and its attachments.
+    keep = [
+      BugDir.keep_prefix(),
+      PhaseRequest.report_ref(feature, layout),
+      Attachment.directory(feature) <> "/"
+    ]
+
+    # Never the `merge_base/2` fallback to `HEAD`: a revert to `HEAD` would do nothing.
+    with {:ok, base} <- Worktree.fork_point(worktree, step_opts.stack_base || Config.pr_base()),
+         result when result in [:ok, :noop] <-
+           Worktree.revert_attempt(worktree, base, keep, message) do
+      :ok
+    else
+      {:error, detail} when is_binary(detail) -> {:failed, {:bugfix_revert_failed, detail}}
+      {:error, detail} -> {:failed, {:bugfix_revert_failed, inspect(detail)}}
+    end
+  end
+
+  defp boundary_checkpoint({:next_attempt, attempt}, phase, st, _step_opts) do
+    {:cont, Pipeline.first(:bugfix)}
+    |> checkpoint_for(phase, st)
+    |> Map.put(:bugfix_attempt, attempt)
+  end
+
+  defp boundary_checkpoint(transition, phase, st, step_opts),
+    do: transition |> checkpoint_for(phase, st) |> put_bugfix_attempt(step_opts.bugfix_attempt)
+
+  defp put_bugfix_attempt(nil, _attempt), do: nil
+  defp put_bugfix_attempt(checkpoint, nil), do: checkpoint
+
+  defp put_bugfix_attempt(checkpoint, attempt),
+    do: Map.put(checkpoint, :bugfix_attempt, attempt)
+
+  defp commit_final_report(
+         {:done, :done},
+         %{workflow: :bugfix} = feature,
+         phase,
+         %Worktree{} = wt
+       ) do
+    case Worktree.commit(wt, "speckit: #{feature.id} checkpoint after #{phase}") do
+      # Fail rather than end `done` without the report that says why.
+      {:error, reason} -> {:failed, {:commit_failed, reason}}
+      _committed_or_noop -> {:done, :done}
+    end
+  end
+
+  defp commit_final_report(transition, _feature, _phase, _worktree), do: transition
 
   # ---- interactive clarify (029, contracts/wait-protocol.md) ----------------
   #
@@ -975,8 +1162,14 @@ defmodule Autonomous.FeatureRunner do
     )
   end
 
-  defp run_step(pid, feature, phase, step, timeout, _worktree, _layout, _step_opts) do
-    PhaseStep.run(pid, feature, phase, step: step, timeout: timeout)
+  defp run_step(pid, feature, phase, step, timeout, _worktree, _layout, step_opts) do
+    PhaseStep.run(pid, feature, phase,
+      step: step,
+      timeout: timeout,
+      bugfix_attempt: step_opts.bugfix_attempt,
+      bugfix_max_attempts: step_opts.bugfix_max_attempts,
+      ordinal: step_opts.bugfix_attempt || 1
+    )
   end
 
   # The same [:speckit, :phase] span every other phase gets, wrapping the
@@ -1287,7 +1480,7 @@ defmodule Autonomous.FeatureRunner do
           feature_id: feature.id,
           phase: :describe,
           ordinal: 1,
-          step: Pipeline.step_of(:converge) + 1,
+          step: describe_step(feature),
           label: "describe",
           started_at: started_at,
           ended_at: ended_at,
@@ -1309,6 +1502,10 @@ defmodule Autonomous.FeatureRunner do
   catch
     _, _ -> :ok
   end
+
+  # The describe session follows the workflow's last phase.
+  defp describe_step(%{workflow: workflow}),
+    do: Pipeline.step_of(List.last(Pipeline.phases(workflow)), workflow) + 1
 
   defp describe_cost(%PhaseResult{cost_usd: c}) when is_number(c) and c > 0, do: {c, :actual}
   defp describe_cost(_result), do: {0.0, :estimate}
@@ -1348,7 +1545,8 @@ defmodule Autonomous.FeatureRunner do
          _started_at,
          _agent,
          _checkpoint,
-         _mark
+         _mark,
+         _bugfix_attempt
        ),
        do: :ok
 
@@ -1366,13 +1564,25 @@ defmodule Autonomous.FeatureRunner do
          _started_at,
          %{state: %{analyze_attempt_recorded?: true}},
          checkpoint,
-         _mark
+         _mark,
+         _bugfix_attempt
        ) do
     _ = checkpoint && Writer.record_checkpoint(run_key, feature.id, checkpoint)
     :ok
   end
 
-  defp record_attempt(run_key, feature, phase, step, ordinal, started_at, agent, checkpoint, mark) do
+  defp record_attempt(
+         run_key,
+         feature,
+         phase,
+         step,
+         ordinal,
+         started_at,
+         agent,
+         checkpoint,
+         mark,
+         bugfix_attempt
+       ) do
     st = agent.state
     result = st.last_result
     {cost_amount, cost_kind} = Cost.for_phase(phase, result || %PhaseResult{})
@@ -1394,7 +1604,8 @@ defmodule Autonomous.FeatureRunner do
       cost_kind: cost_kind,
       session_id: st.session_id,
       error: result && result.error,
-      conversations: conversations_for(phase, st)
+      conversations: conversations_for(phase, st),
+      bugfix_attempt: bugfix_attempt
     }
 
     _ =

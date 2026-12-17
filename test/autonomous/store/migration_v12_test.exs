@@ -36,17 +36,19 @@ defmodule Autonomous.Store.MigrationV12Test do
     record
   end
 
-  test "the v12 migration is registered and harness is the last attribute" do
-    assert Migrations.current_version() == 12
+  test "the v12 migration is registered and harness precedes the 070 column" do
     assert {12, description, fun} = List.keyfind(Migrations.all(), 12, 0)
     assert description =~ "speckit_phase_attempt.harness"
     assert is_function(fun, 0)
-    assert List.last(Schema.table(:speckit_phase_attempt).attributes) == :harness
+
+    assert [:harness, :bugfix_attempt] =
+             Enum.take(Schema.table(:speckit_phase_attempt).attributes, -2)
+
     assert %Records.PhaseAttempt{}.harness == nil
   end
 
   test "a v11 tuple plus a trailing nil decodes as a pre-066 attempt read as the default harness" do
-    v11 = Enum.reject(Schema.table(:speckit_phase_attempt).attributes, &(&1 == :harness))
+    v11 = Schema.table(:speckit_phase_attempt).attributes -- [:harness, :bugfix_attempt]
 
     tuple =
       List.to_tuple([
@@ -65,7 +67,11 @@ defmodule Autonomous.Store.MigrationV12Test do
           end)
       ])
 
-    migrated = Tuple.insert_at(tuple, tuple_size(tuple), nil)
+    # Migration 12's nil, then migration 13's.
+    migrated =
+      tuple
+      |> Tuple.insert_at(tuple_size(tuple), nil)
+      |> then(&Tuple.insert_at(&1, tuple_size(&1), nil))
 
     assert {:ok, %Records.PhaseAttempt{harness: nil} = record} =
              Records.decode(:speckit_phase_attempt, migrated)

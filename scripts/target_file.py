@@ -299,11 +299,14 @@ def url_problem(url):
 # Feature 059: the `[run]` table. Mirrors the orchestrator's rules (Autonomous.RunDefaults,
 # Severity.parse/1, Remediation.Settings, InteractiveClarify.Settings); held equal by
 # test/autonomous/run_defaults_parity_test.exs.
-RUN_KEYS = ("plan_stack", "models", "analyze", "clarify", "limits")
+RUN_KEYS = ("plan_stack", "models", "analyze", "clarify", "limits", "bugfix")
 # 066: `[run.harness]` is accepted in the file but is not part of what `init` writes (the init
 # agent infers nothing about harnesses; priv/prompts/init_schema.md lists RUN_KEYS only).
 RUN_FILE_KEYS = RUN_KEYS + ("harness",)
-RUN_PHASES = ("specify", "clarify", "plan", "tasks", "analyze", "implement", "converge", "describe")
+RUN_PHASES = (
+    "specify", "clarify", "plan", "tasks", "analyze", "implement", "converge", "describe",
+    "assess", "review", "fix", "test",
+)
 
 
 SEVERITIES = ("low", "medium", "high", "critical", "blocker")
@@ -317,6 +320,7 @@ RUN_ANALYZE = (
 )
 RUN_CLARIFY = ("interactive", "answer_timeout_s", "max_rounds")
 RUN_LIMITS = ("phase_timeout_min", "implement_chunk_timeout_per_task_min")
+RUN_BUGFIX = ("max_attempts",)
 # 065: refused by name; the chunk deadline is the bound.
 RETIRED_RUN_LIMITS = {
     "implement_max_turns": "is retired (065): a chunk is bounded by its deadline "
@@ -333,18 +337,18 @@ HARNESS_VERSION = 1
 HARNESS_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
 HARNESS_TOP_KEYS = (
     "version", "name", "label", "provider", "integration", "invocation", "models", "approval",
-    "headless_disallowed", "credentials", "tools", "prompt_terms", "checks",
+    "headless_disallowed", "credentials", "tools", "prompt_terms", "checks", "skill_dir",
 )
 HARNESS_DEFAULT_KEYS = (
     "specify", "clarify", "plan", "tasks", "analyze", "implement", "converge", "describe",
-    "auto_remediation", "init",
+    "auto_remediation", "init", "assess", "review", "fix", "test",
 )
 HARNESS_APPROVALS = ("permission_responder",)
 HARNESS_CHECKS = ("workspace_trust", "session_exit_stderr", "stranded_background")
 # Routable keys of `run.harness.<key>` (init is chosen by `scripts/autonomous init --harness`).
 HARNESS_ROUTE_KEYS = (
     "specify", "clarify", "plan", "tasks", "analyze", "implement", "converge", "describe",
-    "remediation", "auto_remediation",
+    "remediation", "auto_remediation", "assess", "review", "fix", "test",
 )
 
 
@@ -420,6 +424,7 @@ def decode_harness(doc, stem):
         out.append("invocation: must be a non-empty string")
     elif inv.count("{command}") != 1:
         out.append("invocation: must contain {command} exactly once")
+    harness_skill_dir(doc, out)
     harness_integration(doc, out)
     models = harness_models(doc, out)
     approval = doc.get("approval")
@@ -453,6 +458,18 @@ def decode_harness(doc, stem):
         "label": doc["label"],
         "models": models,
     }, []
+
+
+def harness_skill_dir(doc, out):
+    s = doc.get("skill_dir")
+    if s is None:
+        out.append("skill_dir: is required")
+    elif not isinstance(s, str) or s == "":
+        out.append("skill_dir: must be a non-empty string")
+    elif s.count("{command}") != 1:
+        out.append("skill_dir: must contain {command} exactly once")
+    elif posixpath.isabs(s) or ".." in s.split("/"):
+        out.append("skill_dir: must be a relative path inside the integration dir")
 
 
 def harness_integration(doc, out):
@@ -778,6 +795,10 @@ def validate_run(run, violations):
                     violations.add(f"run.limits.{key}", reason)
             for key in RUN_LIMITS:
                 run_range(t, key, f"run.limits.{key}", 1, None, violations)
+    if "bugfix" in run:
+        t = run_table(run, "bugfix", RUN_BUGFIX, violations)
+        if t is not None:
+            run_range(t, "max_attempts", "run.bugfix.max_attempts", 1, 5, violations)
 
 
 def validate_run_harness(table, violations):

@@ -433,7 +433,7 @@ defmodule Autonomous.Web.TranscriptsLive do
 
   defp safe_phase(phase) when is_binary(phase) do
     atom = String.to_existing_atom(phase)
-    if Pipeline.phase?(atom), do: {:ok, atom}, else: :error
+    if Pipeline.phase?(atom) or Pipeline.phase?(atom, :bugfix), do: {:ok, atom}, else: :error
   rescue
     ArgumentError -> :error
   end

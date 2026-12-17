@@ -194,6 +194,26 @@ defmodule Autonomous.Store.Query do
     end
   end
 
+  @doc "`%{feature_id => highest bugfix attempt}` of a run's recorded attempts (070)."
+  @spec bugfix_attempts(tuple()) :: %{optional(String.t()) => pos_integer()}
+  def bugfix_attempts(run_key) do
+    case Mnesia.transaction(fn ->
+           :speckit_phase_attempt
+           |> Mnesia.index_read(run_key, :run_key)
+           |> index_decode(:speckit_phase_attempt)
+         end) do
+      {:ok, attempts} ->
+        for %{feature_key: {_repo, _run, id}, bugfix_attempt: n} <- attempts,
+            is_integer(n),
+            reduce: %{} do
+          acc -> Map.update(acc, id, n, &max(&1, n))
+        end
+
+      {:error, _reason} ->
+        %{}
+    end
+  end
+
   @doc "On-demand retrieval of one phase attempt's transcript, verbatim (FR-029)."
   @spec transcript(tuple()) ::
           {:ok, map()} | {:error, :absent} | {:error, {:damaged, term(), term()}}
@@ -419,6 +439,7 @@ defmodule Autonomous.Store.Query do
       spec_number: f.spec_number,
       attachments: f.attachments || [],
       issue: f.issue,
+      workflow: f.workflow || :sdd,
       phase_attempts:
         :speckit_phase_attempt
         |> Mnesia.index_read(f.key, :feature_key)
@@ -449,8 +470,13 @@ defmodule Autonomous.Store.Query do
   # `analyze` #2 …). `started_at` breaks the tie into true execution order
   # (US3 acceptance 1), as an integer — comparing `%DateTime{}` structs under
   # Erlang term order compares them as maps, which is not chronological.
+  # 070: a later bugfix attempt starts again at step 1, so the attempt number orders first.
+  # Rows with none keep step order: a pre-phase step (0) before every attempt, the closing
+  # ones (describe) after them. For a spec-driven run this is the step order as before.
   defp attempt_order(attempt) do
-    {attempt.step, started_at_unix(attempt.started_at), attempt.ordinal}
+    group = attempt.bugfix_attempt || if(attempt.step == 0, do: 0, else: :after_attempts)
+
+    {group, attempt.step, started_at_unix(attempt.started_at), attempt.ordinal}
   end
 
   defp started_at_unix(%DateTime{} = at), do: DateTime.to_unix(at, :microsecond)

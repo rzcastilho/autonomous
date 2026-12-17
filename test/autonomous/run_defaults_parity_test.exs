@@ -62,7 +62,8 @@ defmodule Autonomous.RunDefaultsParityTest do
     "run.clarify.answer_timeout_s" => IntCases.build({60, 86_400}),
     "run.clarify.max_rounds" => IntCases.build({1, 5}),
     "run.limits.phase_timeout_min" => IntCases.build({1, nil}),
-    "run.limits.implement_chunk_timeout_per_task_min" => IntCases.build({1, nil})
+    "run.limits.implement_chunk_timeout_per_task_min" => IntCases.build({1, nil}),
+    "run.bugfix.max_attempts" => IntCases.build({1, 5})
   }
 
   @model_cases {@str_enum_ok, @str_enum_bad}
@@ -85,6 +86,7 @@ defmodule Autonomous.RunDefaultsParityTest do
     {"run.harness.bogus", {~s("claude"), "claude"}},
     {"run.limits.bogus", {"1", 1}},
     {"run.analyze.bogus", {"true", true}},
+    {"run.bugfix.bogus", {"1", 1}},
     {"run.bogus", {"1", 1}}
   ]
 

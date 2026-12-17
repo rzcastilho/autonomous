@@ -844,4 +844,56 @@ defmodule Autonomous.Web.TriggerLiveTest do
       refute html =~ "data-confirm-armed"
     end
   end
+
+  describe "kind of work (070)" do
+    setup %{conn: conn} do
+      me = self()
+
+      Application.put_env(:autonomous, :console_test_runner, fn feature, notify ->
+        send(me, {:started, feature})
+        notify.(feature.id, :done, :done)
+        :ok
+      end)
+
+      repo = Path.join(System.tmp_dir!(), "trigger_bug_#{System.unique_integer([:positive])}")
+      File.mkdir_p!(repo)
+      {_, 0} = System.cmd("git", ["-C", repo, "init", "-q", "-b", "main"])
+
+      {_, 0} =
+        System.cmd("git", ["-C", repo, "remote", "add", "origin", "git@example.com:test/t.git"])
+
+      on_exit(fn -> File.rm_rf(repo) end)
+      Application.put_env(:autonomous, :repo, repo)
+      Application.put_env(:autonomous, :breakdown_dir, "docs/breakdown")
+
+      {:ok, view, _html} = live(conn, "/trigger")
+      html = render_click(view, "set_mode", %{"mode" => "single_spec"})
+      %{view: view, html: html}
+    end
+
+    test "offers both kinds, spec-driven first and checked", %{html: html} do
+      assert html =~ "Kind of work"
+      assert html =~ "Feature (spec-driven)"
+      assert html =~ "Bug fix"
+      assert html =~ ~r/value="sdd"[^>]*checked/
+      refute html =~ ~r/value="bugfix"[^>]*checked/
+    end
+
+    test "Bug fix starts a bugfix feature", %{view: view} do
+      render_submit(view, "start_single_spec", %{
+        "description" => "Login times out",
+        "workflow" => "bugfix"
+      })
+
+      assert_receive {:started, feature}, 5_000
+      assert feature.workflow == :bugfix
+    end
+
+    test "the default starts a spec-driven feature", %{view: view} do
+      render_submit(view, "start_single_spec", %{"description" => "Add CSV export"})
+
+      assert_receive {:started, feature}, 5_000
+      assert feature.workflow == :sdd
+    end
+  end
 end

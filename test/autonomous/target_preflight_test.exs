@@ -173,4 +173,65 @@ defmodule Autonomous.TargetPreflightTest do
       assert :ok = TargetPreflight.verify(repo)
     end
   end
+
+  # ---- bugfix skills (feature 070, T023) ----------------------------------
+
+  describe "workflow: :bugfix" do
+    defp bug_target(commands, harness_dir \\ ".claude/skills") do
+      repo = tmp_repo()
+      scaffold(repo)
+      File.write!(Path.join(repo, ".specify/memory/constitution.md"), "# Real\n")
+
+      for command <- commands do
+        File.mkdir_p!(Path.join([repo, harness_dir, "speckit-" <> command]))
+      end
+
+      repo
+    end
+
+    test "passes with the three bug skills" do
+      repo = bug_target(["bug-assess", "bug-fix", "bug-test"])
+      assert :ok = TargetPreflight.verify(repo, check_git: false, workflow: :bugfix)
+    end
+
+    test "names every missing command in one problem, with the folder and the harness" do
+      repo = bug_target(["bug-fix"])
+
+      assert {:error, [problem]} =
+               TargetPreflight.verify(repo, check_git: false, workflow: :bugfix)
+
+      assert problem ==
+               {:bugfix_skills_missing, "claude", ".claude/skills",
+                ["speckit-bug-assess", "speckit-bug-test"]}
+
+      assert Autonomous.Report.format_reason(problem) ==
+               "harness Claude Code: .claude/skills lacks speckit-bug-assess, speckit-bug-test; " <>
+                 "install with: specify extension add bug"
+    end
+
+    test "the spec-driven workflow does not look for them" do
+      repo = bug_target([])
+      assert :ok = TargetPreflight.verify(repo, check_git: false)
+      assert :ok = TargetPreflight.verify(repo, check_git: false, workflow: :sdd)
+    end
+
+    test "checks each harness routed to assess, fix or test" do
+      repo = bug_target(["bug-assess", "bug-fix", "bug-test"])
+
+      assert {:error, problems} =
+               TargetPreflight.verify(repo,
+                 check_git: false,
+                 workflow: :bugfix,
+                 harnesses: ["claude", "stub"],
+                 bugfix_harnesses: %{assess: "claude", fix: "stub", test: "claude"}
+               )
+
+      assert Enum.any?(
+               problems,
+               &match?({:bugfix_skills_missing, "stub", _, ["speckit-bug-fix"]}, &1)
+             )
+
+      refute Enum.any?(problems, &match?({:bugfix_skills_missing, "claude", _, _}, &1))
+    end
+  end
 end

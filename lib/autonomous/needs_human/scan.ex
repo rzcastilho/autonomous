@@ -4,11 +4,11 @@ defmodule Autonomous.NeedsHuman.Scan do
   section (feature 063, contracts/missing-dependency.md §3). Edge function:
   it reads a file, everything it decides with is `Autonomous.NeedsHuman`.
 
-  Only this feature's own `spec.md` is read (`SpecDir.file/3`) — a stacked
-  worktree carries earlier features' spec directories, and a marker left in
-  one of them must never escalate this feature. An unresolvable directory or
-  an unreadable file means "no marker": escalating on a file we cannot
-  identify as this feature's would block good runs.
+  Only this feature's own file is read, never a glob: its `spec.md` (`SpecDir.file/3`), or a
+  bug fix's `needs-human.md`. A stacked worktree carries earlier features' spec directories,
+  and a marker left in one of them must never escalate this feature. An unresolvable
+  directory or an unreadable file means "no marker": escalating on a file we cannot identify
+  as this feature's would block good runs.
   """
 
   alias Autonomous.Capability
@@ -17,14 +17,28 @@ defmodule Autonomous.NeedsHuman.Scan do
   alias Autonomous.SpecDir
 
   @doc """
-  `nil` when there is no marker (or no readable spec of this feature);
-  otherwise the dependency names listed in the section, possibly `[]`.
+  `nil` when there is no marker (or no readable file); otherwise the dependency names listed
+  in the section, possibly `[]`. The second argument is the feature (its `spec.md` is read)
+  or, for a bug fix (070), the worktree-relative file to read.
   """
-  @spec missing_dependencies(%{optional(:path) => Path.t() | nil} | nil, map() | nil) ::
-          nil | [String.t()]
+  @spec missing_dependencies(
+          %{optional(:path) => Path.t() | nil} | nil,
+          map() | Path.t() | nil
+        ) :: nil | [String.t()]
+  def missing_dependencies(%{path: path}, file) when is_binary(path) and is_binary(file),
+    do: scan(Path.join(path, file))
+
   def missing_dependencies(%{path: path}, feature) when is_binary(path) do
-    with file when is_binary(file) <- SpecDir.file(path, feature, "spec.md"),
-         {:ok, content} <- File.read(file),
+    case SpecDir.file(path, feature, "spec.md") do
+      nil -> nil
+      file -> scan(file)
+    end
+  end
+
+  def missing_dependencies(_worktree, _feature), do: nil
+
+  defp scan(file) do
+    with {:ok, content} <- File.read(file),
          true <- NeedsHuman.present?(content) do
       content |> NeedsHuman.extract() |> NeedsHuman.dependency_names()
     else
@@ -32,14 +46,12 @@ defmodule Autonomous.NeedsHuman.Scan do
     end
   end
 
-  def missing_dependencies(_worktree, _feature), do: nil
-
   @doc """
   The signal a session's `## NEEDS HUMAN` section produces (067), `nil` when there is none.
   `:declared_capabilities` lists `{name, capability}` for the names that are an alias of a
   capability `caps` has on, in names order; the key is absent when none match.
   """
-  @spec classify(map() | nil, map() | nil, Capabilities.t() | nil) ::
+  @spec classify(map() | nil, map() | Path.t() | nil, Capabilities.t() | nil) ::
           nil
           | %{
               required(:missing_dependencies) => [String.t()],

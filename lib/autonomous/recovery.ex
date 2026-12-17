@@ -182,7 +182,8 @@ defmodule Autonomous.Recovery do
       created_at: Map.get(f, :created_at),
       spec_number: Map.get(f, :spec_number),
       attachments: Autonomous.Attachment.from_records(Map.get(f, :attachments)),
-      issue: Autonomous.Issue.Link.from_record(Map.get(f, :issue))
+      issue: Autonomous.Issue.Link.from_record(Map.get(f, :issue)),
+      workflow: Map.get(f, :workflow) || :sdd
     }
 
   # Maps a `Reconcile.result()` onto the `Feature.status()` persisted to the
