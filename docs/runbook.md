@@ -1027,6 +1027,16 @@ For the single-feature case (one feature stuck, rest of the run fine), reach
 for `resume/2` (previous section) instead of `resume_run/1` — restarting the
 whole run to fix one feature is unnecessary churn.
 
+### Drain stops at the end of the current session (069)
+
+A drain never starts another session. It waits for the session in flight, including one that
+hit its deadline, then stops: implement chunk re-dispatches (continuation, transient retry,
+background retry), the phase-level retry in `PhaseStep`, the analyze/remediation loop and the
+pre-phase remediation retry all end the feature `{:halted, :superseded}` instead of retrying.
+A real failure (branch drift, session death, missing dependency, stuck task phase, session
+ceiling) keeps its own reason even with a drain pending. `resume/2` restarts at the
+checkpointed phase.
+
 ### Persistence failure (018)
 
 If the store itself becomes unwritable mid-run (disk full, permissions

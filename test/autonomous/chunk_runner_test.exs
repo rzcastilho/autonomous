@@ -365,6 +365,90 @@ defmodule Autonomous.ChunkRunnerTest do
     assert [_, _] = captured_prompts()
   end
 
+  # 069 (issue #90): a drain stops the re-dispatch after an exhausted session. The
+  # deadline cuts the stalled session; the drain latch is forced for the runner
+  # process, as a real `Workers.drain/1` would set it while the session runs.
+  test "drain (069): an exhausted chunk session is not re-dispatched, the step halts as superseded",
+       %{feature: feature, worktree: worktree, pid: pid} do
+    FakeAcp.use(:stall)
+
+    for key <- [:phase_timeout, :implement_chunk_timeout_per_task] do
+      prior = Application.fetch_env(:autonomous, key)
+      Application.put_env(:autonomous, key, 1_500)
+
+      on_exit(fn ->
+        case prior do
+          {:ok, v} -> Application.put_env(:autonomous, key, v)
+          :error -> Application.delete_env(:autonomous, key)
+        end
+      end)
+    end
+
+    :ets.insert(Autonomous.Workers.DrainRequests, {self(), DateTime.utc_now()})
+    on_exit(fn -> :ets.delete(Autonomous.Workers.DrainRequests, self()) end)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      send(
+        self(),
+        {:agent, ChunkRunner.run(ctx(%{pid: pid, feature: feature, worktree: worktree}))}
+      )
+    end)
+
+    assert_received {:agent, agent}
+    assert agent.state.terminal_reason == {:halted, :superseded}
+    assert [_one_session] = captured_prompts()
+  end
+
+  # 069 (US3, research R5): a drain halt mid task-phase leaves no `implement_chunk`
+  # checkpoint, so the next run resolves the first incomplete task-phase — the one
+  # that was interrupted — and keeps the tasks already checked off.
+  test "drain (069): a run resumed after a mid-task-phase drain restarts that task-phase",
+       %{root: root, feature: feature, worktree: worktree, pid: pid} do
+    tasks_path = Path.join(root, "specs/001-fake/tasks.md")
+    File.write!(tasks_path, String.replace(File.read!(tasks_path), "- [ ] T001", "- [X] T001"))
+    System.cmd("git", ["add", "-A"], cd: root)
+    System.cmd("git", ["commit", "-m", "task 1 done"], cd: root)
+
+    FakeAcp.use(:stall)
+
+    for key <- [:phase_timeout, :implement_chunk_timeout_per_task] do
+      prior = Application.fetch_env(:autonomous, key)
+      Application.put_env(:autonomous, key, 1_500)
+
+      on_exit(fn ->
+        case prior do
+          {:ok, v} -> Application.put_env(:autonomous, key, v)
+          :error -> Application.delete_env(:autonomous, key)
+        end
+      end)
+    end
+
+    :ets.insert(Autonomous.Workers.DrainRequests, {self(), DateTime.utc_now()})
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      send(
+        self(),
+        {:agent, ChunkRunner.run(ctx(%{pid: pid, feature: feature, worktree: worktree}))}
+      )
+    end)
+
+    assert_received {:agent, halted}
+    assert halted.state.terminal_reason == {:halted, :superseded}
+    assert [first] = captured_prompts()
+    assert first =~ "Phase 2: Core"
+
+    # New run: drain cleared, healthy session.
+    :ets.delete(Autonomous.Workers.DrainRequests, self())
+    use_scenario(:default)
+
+    resumed = ChunkRunner.run(ctx(%{pid: pid, feature: feature, worktree: worktree}))
+
+    assert resumed.state.terminal_reason == nil
+    assert [first_resumed | _] = captured_prompts()
+    assert first_resumed =~ "Phase 2: Core"
+    assert File.read!(tasks_path) =~ "[X] T001"
+  end
+
   test "each chunk session is recorded in the store, without double-counting its cost",
        %{feature: feature, worktree: worktree, pid: pid} do
     # Regression for mod-player 003: a 7-chunk implement left NO trace in the

@@ -18,7 +18,7 @@ defmodule Autonomous.SupersessionDrainTest do
   # stops lingering runs, clears every table and the persistence breaker.
   use Autonomous.StoreCase, async: false
 
-  alias Autonomous.{Config, Feature, RepoIdentity, Workers}
+  alias Autonomous.{Chunking, Config, Feature, RepoIdentity, TaskPlan, Workers}
 
   defp feat(id, slug),
     do: %Feature{id: id, number: String.to_integer(id), slug: slug, path: "#{id}.md"}
@@ -123,5 +123,60 @@ defmodule Autonomous.SupersessionDrainTest do
 
     assert elapsed_us < 1_000_000
     assert_receive {:built, "003"}, 2_000
+  end
+
+  # 069 (FR-008): a drain requested while a chunk session runs ends with that
+  # session. The worker announces its session (so the drain bound is the session's
+  # deadline), the session ends exhausted, and the chunk loop halts instead of
+  # re-dispatching — so the worker exits and `drain/1` returns `:ok` in the bound.
+  test "a worker whose session ends exhausted under a drain halts and lets drain/1 return :ok (069, FR-008)" do
+    me = self()
+    run_key = {repo_id(), "run-069"}
+
+    plan = %TaskPlan{
+      task_phases: [
+        %TaskPlan.TaskPhase{
+          ordinal: 1,
+          number: "1",
+          title: "Setup",
+          tasks: [%TaskPlan.Task{id: "T001", text: "t", complete?: false, line: 1}]
+        }
+      ],
+      structured?: true,
+      source: nil
+    }
+
+    {:ok, _pid} =
+      Workers.spawn(run_key, "001", fn ->
+        {:dispatch, _scope, state} = Chunking.next(Chunking.start(plan), %{})
+        Workers.session_started(60_000)
+        send(me, :session_running)
+
+        # The "session": runs until the drain latch is set, then ends exhausted.
+        wait_for_drain_latch()
+
+        decision =
+          Chunking.next(state, %{
+            outcome: :exhausted,
+            progress?: true,
+            drain?: Workers.drain_requested?()
+          })
+
+        send(me, {:decision, decision})
+      end)
+
+    assert_receive :session_running, 2_000
+
+    assert Workers.drain(repo_id()) == :ok
+    assert_receive {:decision, {:halted, :superseded, halted}}, 2_000
+    assert halted.sessions_used == 1
+    assert Workers.in_flight(repo_id()) == []
+  end
+
+  defp wait_for_drain_latch do
+    unless Workers.drain_requested?() do
+      Process.sleep(20)
+      wait_for_drain_latch()
+    end
   end
 end

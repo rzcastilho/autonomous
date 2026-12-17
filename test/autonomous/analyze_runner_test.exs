@@ -206,6 +206,38 @@ defmodule Autonomous.AnalyzeRunnerTest do
     assert length(calls(:remediation)) == 1
   end
 
+  # 069: a drain suppresses `PhaseStep`'s retry of a transient analyze failure; the loop
+  # then ends the phase as superseded — no gate decision, no corrective step.
+  describe "drain on an analyze retry (069)" do
+    setup do
+      me = self()
+      :ets.insert(Autonomous.Workers.DrainRequests, {me, DateTime.utc_now()})
+      on_exit(fn -> :ets.delete(Autonomous.Workers.DrainRequests, me) end)
+
+      FakeAcp.configure(%{
+        sessions: [%{steps: [], prompt_error: "API Error: Server error mid-response."}]
+      })
+
+      :ok
+    end
+
+    test "the loop halts as superseded without a gate or a remediation" do
+      result = run(pid: start_agent!(), worktree: tmp_dir())
+
+      assert result.state.terminal_reason == {:halted, :superseded}
+      assert result.state.analyze_runs == 1
+      assert length(calls(:analyze)) == 1
+      assert calls(:remediation) == []
+    end
+
+    test "with the loop disabled the single run halts as superseded too" do
+      result = run(pid: start_agent!(), worktree: tmp_dir(), settings: settings(enabled?: false))
+
+      assert result.state.terminal_reason == {:halted, :superseded}
+      assert length(calls(:analyze)) == 1
+    end
+  end
+
   test "records every attempt via the store, without consuming a pipeline step number" do
     script("high-then-clean")
     pid = start_agent!()

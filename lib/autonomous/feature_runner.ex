@@ -182,6 +182,9 @@ defmodule Autonomous.FeatureRunner do
             {:error, agent} ->
               remediation_terminal(agent)
 
+            {:halted, agent} ->
+              {:halted, :superseded, agent}
+
             :ok ->
               loop(
                 pid,
@@ -272,10 +275,26 @@ defmodule Autonomous.FeatureRunner do
           false
         )
 
-      if agent.state.last_outcome == :error or missing_dependencies?(agent),
-        do: {:error, agent},
-        else: :ok
+      cond do
+        missing_dependencies?(agent) ->
+          {:error, agent}
+
+        agent.state.last_outcome == :error and not drain_suppressed_retry?(agent) ->
+          {:error, agent}
+
+        # 069 (FR-011): a pending drain ends the run here — after a success or a
+        # transient failure whose retry it suppressed — before the target phase.
+        Workers.drain_requested?() ->
+          {:halted, agent}
+
+        true ->
+          :ok
+      end
     end
+  end
+
+  defp drain_suppressed_retry?(agent) do
+    Workers.drain_requested?() and PhaseResult.transient?(agent.state.last_result)
   end
 
   # Same transient-retry policy as a phase (FR-006): a server/API drop is
@@ -315,7 +334,8 @@ defmodule Autonomous.FeatureRunner do
 
         remediation_with_retry(pid, feature, timeout, retries, run_key, engine, true, refs)
 
-      retries > 0 and st.last_outcome == :error and PhaseResult.transient?(st.last_result) ->
+      retries > 0 and st.last_outcome == :error and PhaseResult.transient?(st.last_result) and
+          not Workers.drain_requested?() ->
         Logger.warning(
           "feature #{feature.id} remediation failed transiently — retrying (#{retries} left)"
         )

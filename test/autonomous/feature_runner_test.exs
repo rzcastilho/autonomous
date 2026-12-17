@@ -1440,6 +1440,86 @@ defmodule Autonomous.FeatureRunnerTest do
     assert log =~ "speckit: 001 checkpoint after specify"
   end
 
+  # 069: every retry is a session start, so a drain replaces it with a superseded halt.
+  describe "drain on a retry (069)" do
+    test "a phase whose transient retry the drain suppressed checkpoints at that phase; a resume re-runs it" do
+      configure_acp(lead: [dropped_session()])
+      wt = scaffolded_worktree()
+      run_key = open_store_run()
+      request_drain_for(self())
+
+      result =
+        FeatureRunner.run(feature(),
+          worktree: wt,
+          notify: self(),
+          run_context: loop_off(),
+          run_key: run_key
+        )
+
+      assert result.status == :halted
+      assert result.reason == :superseded
+      assert [_one_session] = FakeAcp.prompts()
+
+      {:ok, detail} = Autonomous.Store.run(run_key)
+      feature_record = Enum.find(detail.features, &(&1.feature_id == "001"))
+      assert %{phase: :specify, status: :halted, reason: :superseded} = feature_record.checkpoint
+      assert feature_record.status == :running
+
+      # Resume: no drain, healthy sessions — the interrupted phase runs again.
+      :ets.delete(Autonomous.Workers.DrainRequests, self())
+      configure_acp()
+
+      resumed =
+        FeatureRunner.run(feature(),
+          start_phase: :specify,
+          worktree: wt,
+          notify: self(),
+          run_context: loop_off(),
+          run_key: run_key
+        )
+
+      assert resumed.status != :failed
+      assert [first | _] = FakeAcp.prompts()
+      assert first =~ "/speckit-specify"
+    end
+
+    test "a pre-phase remediation with a drain pending starts no transient retry and no target phase (FR-011)" do
+      configure_acp(lead: [dropped_session()])
+      wt = scaffolded_worktree()
+      request_drain_for(self())
+
+      result =
+        FeatureRunner.run(feature(),
+          worktree: wt,
+          notify: self(),
+          run_context: loop_off(),
+          remediation_prompt: "Fix the money-type Critical."
+        )
+
+      assert result.status == :halted
+      assert result.reason == :superseded
+      assert [remediation] = FakeAcp.prompts()
+      assert remediation =~ "Remediation for feature"
+    end
+
+    test "a pre-phase remediation that succeeds under a drain still starts no target phase" do
+      wt = scaffolded_worktree()
+      request_drain_for(self())
+
+      result =
+        FeatureRunner.run(feature(),
+          worktree: wt,
+          notify: self(),
+          run_context: loop_off(),
+          remediation_prompt: "Fix the money-type Critical."
+        )
+
+      assert result.status == :halted
+      assert result.reason == :superseded
+      assert [_remediation] = FakeAcp.prompts()
+    end
+  end
+
   test "start_phase: :plan resumes mid-pipeline, skipping specify/clarify" do
     # :halt keeps the worktree (analyze critical -> :halted); :done removes it
     # entirely, which would defeat this assertion regardless of start phase.

@@ -840,6 +840,17 @@ because the mise `python3` shim re-sets it for the fake agent). Out of scope: `A
 defaults. Constitution 18.3.0 (Principle III). No store change (schema stays v12). See `docs/container.md`,
 `specs/068-session-env-isolation/`.
 
+## Drain on every retry (feature 069)
+
+Issue #90: a supersession drain was honoured only after a clean session, so retries kept
+spawning sessions. Now `Chunking.next/2` (`drain?` signal) replaces every same-scope re-dispatch
+after a session with `{:halted, :superseded, state}` (real failures still win; no counter is
+consumed). `PhaseStep` returns `{:halted, :superseded}` for a due retry under a drain,
+`AnalyzeRunner` ends a halted analyze with no gate or remediation, and `FeatureRunner` skips the
+pre-phase remediation transient retry and ends before the target phase (no checkpoint written, so
+resume restarts at the target phase). No store change. See `docs/runbook.md`,
+`specs/069-drain-on-retry/`.
+
 ## Test fixtures
 
 `test/fixtures/breakdown/` is the **LedgerLite** 7-feature backlog, the golden
