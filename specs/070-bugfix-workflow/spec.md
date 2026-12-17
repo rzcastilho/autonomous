@@ -47,6 +47,9 @@ This feature adds the bugfix workflow as a second kind of feature run. A run of 
 - Q: When the reviewer rejects an assessment, escalate at once or reassess? → A: Start a new
   attempt at assess with the reviewer's reasons as evidence, within the same attempt limit;
   escalate when the limit is reached.
+- Q: Is `Result: verified` enough to finish, or is its evidence checked? → A: Checked
+  deterministically: the report's checks table must show the post-fix reproduction, the new or
+  updated tests and the regression suite as `pass`; otherwise the result counts as `partial`.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -71,7 +74,8 @@ request body links the reports.
    operator starts a single-spec run with the bugfix workflow, **Then** the feature runs assess,
    review, fix and test in that order and no spec-driven phase runs.
 2. **Given** assess reports `Verdict: valid` with no open clarification markers and the reviewer
-   approves, **When** fix reports `Status: applied` and test reports `Result: verified`, **Then**
+   approves, **When** fix reports `Status: applied` and test reports `Result: verified` with the
+   reproduction, new tests and regression suite all `pass` in its checks table, **Then**
    the feature ends done and its pull request is opened like any single-spec feature.
 3. **Given** the run was started from issue #N (feature 051), **When** the feature ends done,
    **Then** the issue's title and body are the bug report given to assess and the pull request
@@ -210,6 +214,9 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 - A failed attempt's source changes cannot be reverted cleanly (for example a session left the
   tree dirty outside the report directory): the feature fails naming the revert, and no further
   attempt starts.
+- test reports `Result: verified` but its checks table shows the regression suite `skipped` (for
+  example the session judged it too slow): counted as `partial`; the next attempt or the
+  escalation names the skipped check.
 - fix reports `Status: partial` or `not-applied` without recommending reassessment: the feature
   ends escalated naming the status.
 - A fix session changes files under another bug's report directory or under `specs/`: not
@@ -278,9 +285,14 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
   recommendation to reassess → test; a `Deviations from Assessment` entry recommending
   reassessment → next attempt (or exhaustion); `Status: partial` or `not-applied` otherwise →
   escalated naming the status. A missing `fix.md` is an artifact-gate failure.
-- **FR-013**: After test, the attempt's `test.md` MUST decide: `Result: verified` → done;
-  `partial` or `failed` → next attempt (or exhaustion). A missing `test.md` is an artifact-gate
-  failure.
+- **FR-013**: After test, the attempt's `test.md` MUST decide: `Result: verified` with confirmed
+  evidence (FR-013a) → done; `partial`, `failed`, or `verified` without confirmed evidence → next
+  attempt (or exhaustion). A missing `test.md` is an artifact-gate failure.
+- **FR-013a**: Evidence is confirmed only when the report's "Checks Performed" table has a
+  post-fix reproduction row, at least one new-or-updated-tests row, and a regression-suite row,
+  each with result `pass`. A missing row, or a result of `fail`, `skipped` or `not-run`, MUST make
+  the result count as `partial`, and the escalation or next-attempt reason MUST name the
+  unconfirmed checks. Autonomous MUST NOT run the target's tests itself or infer how to run them.
 - **FR-014**: Before a next attempt starts, autonomous MUST revert every change the previous
   attempt made outside its report directory, as one revert commit on the feature branch, so the
   next attempt starts from the code as it was before attempt 1's fix. The previous attempts'
@@ -292,7 +304,7 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
   number of attempts MUST be bounded by the run's attempt limit (default 2,
   integer 1 to 5). When the last allowed attempt would start another, the feature MUST end
   escalated with a reason naming the attempts used and the last result. A bugfix feature MUST
-  NOT end done without a `verified` test result.
+  NOT end done without a `verified` test result whose evidence is confirmed.
 - **FR-016**: Every session of every attempt MUST be recorded as its own phase attempt, carrying
   its attempt number, cost, harness and conversation, and every attempt's spend MUST enter the
   run's cost accounting.
