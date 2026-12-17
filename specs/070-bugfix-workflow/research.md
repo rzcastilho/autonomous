@@ -68,16 +68,18 @@ of this feature) and against Spec Kit `main` (1.5.2.dev0, `extensions/bug`, `wor
 
 ## R5. Reverting a failed attempt
 
-- **Decision**: New `Worktree.revert_attempt(wt, base, keep_prefix, message)`:
-  - refuses when the tree is dirty (`git status --porcelain` not empty) — after a phase boundary
-    commit it is clean, so a dirty tree means a session wrote after its boundary;
+- **Decision**: New `Worktree.revert_attempt(wt, base, keep_prefix, message)`, called right
+  after the boundary commit (which stages everything, so the tree is clean):
   - lists `git diff --name-only base HEAD` outside `keep_prefix` (`.specify/bugs/`);
   - restores each path present at `base` (`git checkout base -- <paths>`) and removes each path
     absent at `base` (`git rm -q -- <paths>`);
   - commits `speckit: <id> revert bugfix attempt <n>` (`:noop` when nothing changed).
   `base` is `Worktree.fork_point(wt, stack_base || Config.pr_base())`, the same base the `:done`
   squash uses (`feature_runner.ex:1208`): a single-spec branch is forked fresh, so the fork point
-  is the code before attempt 1. Failure ⇒ `{:failed, {:bugfix_revert_failed, detail}}`.
+  is the code before attempt 1. Any failing git command (diff, checkout, rm, commit) ⇒
+  `{:failed, {:bugfix_revert_failed, detail}}` with that command's stderr. Tests provoke it with a
+  path that cannot be restored (e.g. a directory replaced by a file under a read-only parent) or
+  through an injected git runner.
 - **Rationale**: Matches the clarified FR-014 (one revert commit, reports kept). On `:done` the
   existing squash collapses everything, so the pull request carries only the verified change
   (SC-008) with no extra code.
@@ -98,6 +100,29 @@ of this feature) and against Spec Kit `main` (1.5.2.dev0, `extensions/bug`, `wor
   `.specify/bugs/<slug>/needs-human.md` (prompt variant `fixed_environment_bugfix.md`), and
   `NeedsHuman.Scan.missing_dependencies/2` takes the file to scan. Scan runs after assess, fix and
   test (review never runs code).
+
+## R6a. Same-attempt re-runs and the upstream no-overwrite rule
+
+- **Finding**: In automated mode each upstream command refuses an existing report and switches
+  to a new unique slug. A retry (unfilled report, session death), or a resume that re-runs a
+  phase of the same attempt, would then write to another directory and our gate would see a
+  missing artifact.
+- **Decision**: Before every session of a bugfix phase, the edge removes from the working tree
+  the attempt's report for that phase and for every later phase (`BugDir.clear_from/3`), in
+  `RunFeaturePhase` just before the session starts (so PhaseStep retries are covered too).
+  Removal of a committed file is picked up by the next boundary commit. The prompts also pin the
+  slug and forbid choosing another one.
+- **Alternatives**: Pre-authorizing overwrite in the prompt: rejected, the upstream text refuses
+  in automated mode whatever the prompt says, and we cannot test the model's compliance.
+
+## R6b. Assess and review must not change source
+
+- **Decision**: After an assess or review session, `RunFeaturePhase` lists paths changed since
+  the phase started (`Worktree.changed_paths/3` against the pre-session HEAD, plus untracked
+  files) outside `.specify/bugs/`; a non-empty list becomes the signal `out_of_scope: paths`, and
+  `Bugfix.next/3` fails `{:bugfix_scope, phase, paths}` (contract row 1). Fix and test are not
+  checked (fix is meant to change source; test's upstream guard is advisory and its changes are
+  caught by the reviewer of the next attempt or the PR).
 
 ## R7. Store schema v13
 
@@ -130,6 +155,16 @@ of this feature) and against Spec Kit `main` (1.5.2.dev0, `extensions/bug`, `wor
   "bugfix phases" group from `Pipeline.phases(:bugfix)`. This is a run-level page, not a feature
   surface, so FR-003's byte-identity (feature surfaces) is unaffected; recorded as a deliberate
   change in `quickstart.md`.
+
+## R8a. Spec numbers of bugfix features
+
+- **Finding**: `Worktree.spec_dirs/2` (`worktree.ex:487`) lists only `specs/` on the base, and
+  `SpecNumber.allocate/2` takes highest + 1. A merged bugfix creates no `specs/NNN-*`, so its
+  number would be allocated again.
+- **Decision**: `Worktree.spec_dirs/2` also lists the entries of `.specify/bugs/` on the base.
+  Their names start with the spec id (`BugDir.slug/2`), so `SpecNumber.parse/1` counts them;
+  attempt suffixes (`-2`) do not change the prefix. The `{:spec_dir_exists, entry}` refusal now
+  covers both trees.
 
 ## R9. Starting a bugfix run
 

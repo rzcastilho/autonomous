@@ -210,9 +210,14 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
   gate fails the feature with the missing assessment named, and no source file changes.
 - assess reports `likely valid, needs reproduction` with no open clarification markers: the checks
   pass and the reviewer decides.
-- A failed attempt's source changes cannot be reverted cleanly (for example a session left the
-  tree dirty outside the report directory): the feature fails naming the revert, and no further
+- A failed attempt's source changes cannot be reverted (a git command fails while restoring or
+  removing a path, or while committing): the feature fails naming the revert, and no further
   attempt starts.
+- An assess or review session edits a source file despite its instructions: the feature fails
+  naming the phase and the paths (FR-009a); fix never runs.
+- A bugfix phase runs again in the same attempt (retry after an unfilled report, session death,
+  or resume): its previous report and the later ones of that attempt are removed first
+  (FR-020a), so the new session writes to the same directory.
 - test reports `Result: verified` but its checks table shows the regression suite `skipped` (for
   example the session judged it too slow): counted as `partial`; the next attempt or the
   escalation names the skipped check.
@@ -257,6 +262,9 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
   the slug from conversation context or by listing candidates. The slug of attempt 1 MUST be the
   feature's spec id and single-spec slug (`<id>-<slug>`); attempt n > 1 MUST use `<id>-<slug>-<n>`.
   Each attempt's reports MUST live in `.specify/bugs/<that slug>/` on the feature branch.
+- **FR-006a**: Spec-number allocation MUST count the numbered report directories under
+  `.specify/bugs/` of the base branch as taken, alongside `specs/`, so a merged bugfix feature's
+  number is never allocated again.
 - **FR-007**: The feature branch, worktree, commits and pull request MUST follow the existing
   single-spec rules; the workflow kind MUST NOT change branch naming.
 
@@ -271,6 +279,9 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 - **FR-009**: Review MUST be a routed session phase (default Opus) that reads the attempt's
   assessment against the code and writes a decision, `approve` or `reject`, with its reasons, to
   `review.md` in the attempt's report directory. It MUST NOT modify source code.
+- **FR-009a**: After every assess and review session, a change to any path outside
+  `.specify/bugs/` MUST fail the feature with a reason naming the phase and the paths; fix does
+  not run. This is checked from the worktree, not from the session's report.
 - **FR-010**: A `reject` decision MUST NOT let fix run. It MUST start the next attempt at assess
   with the reviewer's reasons and `review.md` given as evidence (no revert is needed: assess and
   review change no source), or, when the attempt limit is reached, end the feature escalated
@@ -326,6 +337,11 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 
 **Preflight**
 
+- **FR-020a**: Before every session of a bugfix phase (first run, retry or resume), autonomous
+  MUST remove from the working tree that phase's report file and the report files of the later
+  phases of the same attempt, so the upstream command never finds an existing report and never
+  switches to another slug.
+
 - **FR-021**: A bugfix run MUST be refused before anything is created when the target's
   integration directory lacks a skill for any of the three `bug` commands, naming the missing ones
   and the install command. The skills specific to the spec-driven loop MUST NOT be required for
@@ -369,7 +385,9 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 ### Measurable Outcomes
 
 - **SC-001**: For every existing spec-driven scenario in the test suite, records, reports,
-  console output and pull request bodies are byte-identical before and after this feature.
+  per-feature console output (Mission Control, Pipeline, Run Detail, Escalations, Transcripts) and
+  pull request bodies are byte-identical before and after this feature. The Configuration page,
+  which shows run settings, gains a "bugfix phases" model group.
 - **SC-002**: On a fixture target with a seeded bug, a bugfix run ends done with four reports in
   one report directory, a source change, the target's tests passing, and a pull request linking
   the reports.
@@ -401,8 +419,8 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 - `Severity` is informational (reported in the PR body and Run Detail); it does not gate.
 - The other preflight checks (committed constitution, push remote, publishing credential) apply
   to bugfix runs unchanged.
-- Store schema moves to v13 for the feature's workflow kind and the phase attempt's attempt
-  number; older records read as `sdd` and attempt 1.
+- Store schema moves to v13 for the feature's workflow kind and the attempt number on phase
+  attempts and checkpoints; older records read as `sdd` and no attempt.
 - The analyze gate, auto-remediation, implement chunking and interactive clarify do not apply to
   bugfix features.
 

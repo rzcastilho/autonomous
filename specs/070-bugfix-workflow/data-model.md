@@ -43,6 +43,7 @@ reassess: attempt < limit ⇒ [revert if source changed] → assess(attempt+1); 
 | `evidence(feature, attempt)` | paths of attempt n−1's existing files (for the n-th assess prompt) |
 | `latest_attempt(feature, dir_names)` | highest n whose directory holds `assessment.md`; recovery fallback |
 | `keep_prefix/0` | `".specify/bugs/"` (never reverted) |
+| `clear_from(feature, attempt, phase)` | report files of `phase` and every later phase of the attempt (removed before each session, FR-020a) |
 
 ## Parsed reports (`Autonomous.BugReport`, pure; contract in `contracts/bug-reports.md`)
 
@@ -59,7 +60,8 @@ Each parser returns `{:ok, map} | :unfilled` (no outcome field, or the upstream 
 
 ## Gate signals (`RunFeaturePhase.classify_gate/4` → `Bugfix.next/3`)
 
-`last_signals` gains one key for bugfix phases, `bug: parsed_report`, plus the existing
+`last_signals` gains `bug: parsed_report` for bugfix phases and `out_of_scope: [path]` for assess
+and review, plus the existing
 cross-cutting keys (`branch_drift`, `session_died`, `missing_dependencies`, `backgrounded`,
 `outstanding_work?`, `missing_artifact`, `unfilled_artifact?`). sdd signals are unchanged.
 
@@ -72,6 +74,7 @@ cross-cutting keys (`branch_drift`, `session_died`, `missing_dependencies`, `bac
 | `{:bugfix_fix_status, :partial \| :not_applied}` | escalated | "fix reported partial / not applied" |
 | `{:bugfix_exhausted, n, cause}` | escalated | "no fix held after n attempts; last: …" (cause below) |
 | `{:bugfix_revert_failed, detail}` | failed | "could not revert the failed attempt: detail" |
+| `{:bugfix_scope, phase, paths}` | failed | "phase changed files outside the bug report: paths" |
 | `{:bugfix_skills_missing, harness, dir, names}` | preflight refusal | "harness h: dir lacks names; install with: specify extension add bug" |
 | `{:invalid_workflow, v}` | start refusal | "unknown workflow v (expected sdd or bugfix)" |
 

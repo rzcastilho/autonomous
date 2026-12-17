@@ -66,14 +66,14 @@ Approach (research R1–R12):
 | II. Fail Loud at Boundaries | PASS. Unknown `workflow`, out-of-range `max_attempts`, a misplaced `workflow:` option and missing bug skills are each refused at the edge, by name, before anything is created. Unparseable reports become the existing missing/unfilled artifact failures; no default verdict is invented. |
 | III. Container-Bounded Execution | PASS. Nothing is written into the target checkout and the extension is never installed (FR-021). In the worktree the orchestrator only commits, now including a revert commit that restores or removes files; it adds no file of its own. |
 | IV. Cost Transparency; Drain, Don't Kill | PASS. Every session of every attempt is recorded with its cost. The drain is checked at every phase boundary and at the reassess boundary, after the revert (contract step 5). |
-| V. Human-in-the-Loop Escalation | **AMEND** (18.4.0). New gates: invalid ⇒ escalate; open questions ⇒ escalate; the review stand-in, plus a bounded reassessment, with exhaustion ⇒ escalate; never done without confirmed `verified`. For bugfix sessions, `## NEEDS HUMAN` is read from the attempt's `needs-human.md` instead of `spec.md`. The amendment adds rules and weakens none, hence MINOR. |
+| V. Human-in-the-Loop Escalation | **AMENDED** (18.4.0, applied before implementation). New gates: invalid ⇒ escalate; open questions ⇒ escalate; the review stand-in, plus a bounded reassessment, with exhaustion ⇒ escalate; never done without confirmed `verified`. For bugfix sessions, `## NEEDS HUMAN` is read from the attempt's `needs-human.md` instead of `spec.md`. The amendment adds rules and weakens none, hence MINOR. |
 | VI. Idiomatic Elixir/OTP | PASS. No new process. The tables are function heads with guards; the loop state gains one field. |
 | VII. Operator Surfaces Tell the Truth | PASS. Every new reason has a plain-language rendering on every surface. Escalations stops showing raw terms for these reasons. The attempt number is visible wherever the phase is. |
-| Development Workflow | **AMEND** (18.4.0). Name the bugfix workflow, and state that its reassessment loop sits below the review gate the way auto-remediation sits below the analyze gate. A reject on the last attempt is the diversion that is never retried past. |
+| Development Workflow | **AMENDED** (18.4.0, applied before implementation). Name the bugfix workflow, and state that its reassessment loop sits below the review gate the way auto-remediation sits below the analyze gate. A reject on the last attempt is the diversion that is never retried past. |
 | Quality & Test Discipline | PASS. The pure modules are covered by table and fixture tests (>90%); runner behaviour is tested through `FakeAcp` and the existing seams; the real-extension test is opt-in. |
 
-The amendments are planned work (a task in this feature), not unjustified violations, so
-Complexity Tracking stays empty.
+The amendments were applied to `.specify/memory/constitution.md` before implementation (analyze
+remediation), so no task runs against the old wording. Complexity Tracking stays empty.
 
 **Post-design re-check (after Phase 1)**: PASS with the two amendments above. The design adds no
 lifecycle status: bugfix outcomes use `:done`, `:escalated`, `:halted` and `:failed`. It adds no
