@@ -44,6 +44,9 @@ This feature adds the bugfix workflow as a second kind of feature run. A run of 
 - Q: When an attempt's fix fails verification and a new attempt starts, what happens to the failed
   attempt's source changes? → A: They are reverted (a revert commit on the feature branch) before
   the next attempt; the failed attempt's reports stay on the branch as evidence.
+- Q: When the reviewer rejects an assessment, escalate at once or reassess? → A: Start a new
+  attempt at assess with the reviewer's reasons as evidence, within the same attempt limit;
+  escalate when the limit is reached.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -89,7 +92,7 @@ is the safety of the whole workflow.
 
 **Independent Test**: Start bugfix runs from (a) a report describing documented behaviour,
 (b) a report with missing reproduction details, (c) a report whose assessment the reviewer is
-scripted to reject. Each feature ends escalated, the reason names the cause, and the branch has
+scripted to reject on every attempt. Each feature ends escalated, the reason names the cause, and the branch has
 no change outside the bug's report directory.
 
 **Acceptance Scenarios**:
@@ -100,9 +103,13 @@ no change outside the bug's report directory.
 2. **Given** the assessment still carries one or more `[NEEDS CLARIFICATION: …]` markers, **When**
    it is checked, **Then** the feature ends escalated as needing a human, listing each open
    question, and the reviewer does not run.
-3. **Given** the deterministic checks pass, **When** the reviewer rejects the assessment, **Then**
-   the feature ends escalated with the reviewer's reasons, and fix does not run.
-4. **Given** assess ends without writing `assessment.md`, or writes one that is empty or still a
+3. **Given** the deterministic checks pass, **When** the reviewer rejects the assessment and the
+   attempt limit is not reached, **Then** fix does not run and the next attempt starts at assess
+   with the reviewer's reasons as evidence.
+4. **Given** the reviewer rejects the assessment on the last allowed attempt, **When** review
+   ends, **Then** the feature ends escalated with the reviewer's reasons and the attempts used,
+   and fix never ran on that attempt.
+5. **Given** assess ends without writing `assessment.md`, or writes one that is empty or still a
    template, **When** the phase ends, **Then** the artifact gate fails it and it is retried once,
    as for spec-driven phases today.
 
@@ -257,8 +264,10 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 - **FR-009**: Review MUST be a routed session phase (default Opus) that reads the attempt's
   assessment against the code and writes a decision, `approve` or `reject`, with its reasons, to
   `review.md` in the attempt's report directory. It MUST NOT modify source code.
-- **FR-010**: A `reject` decision MUST end the feature escalated with the reviewer's reasons.
-  A missing or unreadable decision MUST be treated as an artifact-gate failure of review.
+- **FR-010**: A `reject` decision MUST NOT let fix run. It MUST start the next attempt at assess
+  with the reviewer's reasons and `review.md` given as evidence (no revert is needed: assess and
+  review change no source), or, when the attempt limit is reached, end the feature escalated
+  with the reviewer's reasons and the attempts used. A missing or unreadable decision MUST be treated as an artifact-gate failure of review.
 - **FR-011**: The review prompt MUST tell the reviewer to reject an assessment whose root cause is
   not supported by the code it cites, whose remediation goes beyond the report, or whose proposed
   change would weaken or remove an existing test.
@@ -278,7 +287,9 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
   report directories MUST stay. The next attempt MUST start at assess with the original report
   plus the paths of the previous attempt's reports and the reverted commit given as evidence, and
   MUST then go through the same checks, review, fix and test.
-- **FR-015**: The number of attempts MUST be bounded by the run's attempt limit (default 2,
+- **FR-015**: Every next attempt, whatever started it (a rejected review, a fix recommending
+  reassessment, a test result of `partial` or `failed`), MUST count against the same limit. The
+  number of attempts MUST be bounded by the run's attempt limit (default 2,
   integer 1 to 5). When the last allowed attempt would start another, the feature MUST end
   escalated with a reason naming the attempts used and the last result. A bugfix feature MUST
   NOT end done without a `verified` test result.
@@ -333,7 +344,8 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 - **Workflow kind**: `sdd` or `bugfix`; a property of a feature, fixed at creation; decides the
   phase sequence, gates, preflight and surfaces.
 - **Bugfix attempt**: one pass of assess → review → fix → (test), numbered from 1; owns one
-  report directory and its phase attempts; ends `verified`, `reassess`, or a terminal reason.
+  report directory and its phase attempts; ends `verified`, `reassess` (rejected review, fix
+  recommending reassessment, or test `partial`/`failed`), or a terminal reason.
 - **Bug report directory**: `.specify/bugs/<id>-<slug>[-<n>]/` with `assessment.md`,
   `review.md`, `fix.md`, `test.md` and optionally `needs-human.md`; written by sessions, read by
   the orchestrator, committed on the feature branch.
@@ -349,10 +361,8 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 - **SC-002**: On a fixture target with a seeded bug, a bugfix run ends done with four reports in
   one report directory, a source change, the target's tests passing, and a pull request linking
   the reports.
-- **SC-003**: On reports that are invalid, open-ended, or rejected by the reviewer, 100% of runs
+- **SC-003**: On reports that are invalid, open-ended, or rejected by the reviewer on every attempt, 100% of runs
   end escalated with no change outside the bug's report directory.
-- **SC-004a**: In every bugfix pull request, the source diff equals the change of the final,
-  verified attempt; no change from a failed attempt remains.
 - **SC-004**: When no fix holds, a run makes exactly the configured number of attempts (1 to 5)
   and then escalates; no run ends done without a verified result.
 - **SC-005**: A bugfix run on a fixed fixture uses fewer sessions than the spec-driven run of the
@@ -361,6 +371,8 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
   that session's deadline plus grace, with no further session started.
 - **SC-007**: A bugfix run on a target without the `bug` extension is refused before any worktree,
   branch or record is created, and the message names every missing command.
+- **SC-008**: In every bugfix pull request, the source diff equals the change of the final,
+  verified attempt; no change from a failed attempt remains.
 
 ## Assumptions
 
