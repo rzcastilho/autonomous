@@ -113,9 +113,9 @@ no change outside the bug's report directory.
 4. **Given** the reviewer rejects the assessment on the last allowed attempt, **When** review
    ends, **Then** the feature ends escalated with the reviewer's reasons and the attempts used,
    and fix never ran on that attempt.
-5. **Given** assess ends without writing `assessment.md`, or writes one that is empty or still a
-   template, **When** the phase ends, **Then** the artifact gate fails it and it is retried once,
-   as for spec-driven phases today.
+5. **Given** assess ends without writing `assessment.md`, **When** the phase ends, **Then** the
+   artifact gate fails the feature naming the missing assessment, as for a missing spec-driven
+   artifact today; an assessment that is empty or still the upstream skeleton is retried once.
 
 ---
 
@@ -206,9 +206,8 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 - The target lacks the `bug` extension: the bugfix run is refused at preflight naming the missing
   commands and the install command; nothing is created. A spec-driven run on the same target is
   unaffected.
-- The report is unintelligible: upstream assess stops without writing a report. This ends the
-  phase on the artifact gate; the retry produces the same, so the feature fails with the missing
-  assessment named, and no source file changes.
+- The report is unintelligible: upstream assess stops without writing a report. The artifact
+  gate fails the feature with the missing assessment named, and no source file changes.
 - assess reports `likely valid, needs reproduction` with no open clarification markers: the checks
   pass and the reviewer decides.
 - A failed attempt's source changes cannot be reverted cleanly (for example a session left the
@@ -264,7 +263,8 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 **Assess and review gate**
 
 - **FR-008**: After assess, autonomous MUST check the attempt's `assessment.md` in this order:
-  missing, empty or unfilled → artifact-gate failure (one retry, as today); `Verdict: invalid` →
+  missing → artifact-gate failure (not retried, as for spec-driven phases); empty or still the
+  upstream skeleton → unfilled-artifact failure (retried once, as today); `Verdict: invalid` →
   escalated, reason "bug report assessed invalid" plus the assessment's stated reason; one or
   more `[NEEDS CLARIFICATION: …]` markers left → escalated as needing a human, listing each
   question. Only when all pass does review run.
