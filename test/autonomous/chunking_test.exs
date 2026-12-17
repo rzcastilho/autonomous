@@ -453,12 +453,159 @@ defmodule Autonomous.ChunkingTest do
                 %{state1 | plan: plan, cursor: 2, attempt: 1, no_progress: 0}}
     end
 
-    test "does not fire mid-scope (an exhaustion continuation ignores it)" do
-      state = Chunking.start(five_phase_plan())
-      {:dispatch, {:task_phase, tp1}, state1} = Chunking.next(state, %{})
+    # 069: a drain stops every re-dispatch, not only the one after a success.
+    defp scope_states do
+      {:dispatch, _scope, tp_state} = Chunking.next(Chunking.start(five_phase_plan()), %{})
 
-      assert {:dispatch, {:task_phase, ^tp1}, _state2} =
+      {:dispatch, :whole_list, wl_state} =
+        Chunking.next(Chunking.start(make_plan([], false)), %{})
+
+      [
+        task_phase: tp_state,
+        sweep: %{tp_state | swept?: true},
+        whole_list: wl_state
+      ]
+    end
+
+    @drain_halts [
+      {"exhausted with progress", %{outcome: :exhausted, progress?: true}, 0},
+      {"exhausted without progress below the limit", %{outcome: :exhausted, progress?: false}, 1},
+      {"transient error", %{outcome: :error, transient?: true}, 0},
+      {"first backgrounding", %{outcome: :ok, backgrounded: ["mix test"]}, 0},
+      {"first backgrounding after exhaustion", %{outcome: :exhausted, backgrounded: ["x"]}, 0}
+    ]
+
+    for {name, signals, no_progress} <- @drain_halts do
+      test "halts instead of re-dispatching: #{name}" do
+        for {kind, state1} <- scope_states() do
+          signals = Map.put(unquote(Macro.escape(signals)), :drain?, true)
+
+          assert {:halted, :superseded, halted} = Chunking.next(state1, signals),
+                 "scope #{kind}"
+
+          assert halted.sessions_used == state1.sessions_used
+          assert halted.attempt == state1.attempt
+          assert halted.no_progress == unquote(no_progress)
+          refute halted.background_retried?
+        end
+      end
+    end
+
+    test "a drain-halted fold does not consume a session even when retried later" do
+      [{_, state1} | _] = scope_states()
+
+      assert {:halted, :superseded, halted} =
                Chunking.next(state1, %{outcome: :exhausted, progress?: true, drain?: true})
+
+      assert halted.sessions_used == 1
+    end
+  end
+
+  # ---- 069 US2 — a real failure outranks the drain ---------------------------
+
+  describe "failures win over a pending drain (069)" do
+    defp first_state do
+      {:dispatch, _scope, state1} = Chunking.next(Chunking.start(five_phase_plan()), %{})
+      state1
+    end
+
+    test "branch drift" do
+      state1 = first_state()
+      d = %{expected: "a", observed: "b"}
+
+      assert {:failed, {:branch_drift, :implement, ^d}, _} =
+               Chunking.next(state1, %{
+                 outcome: :exhausted,
+                 progress?: true,
+                 drain?: true,
+                 branch_drift: d
+               })
+    end
+
+    test "session death" do
+      state1 = first_state()
+      died = %{kind: :ended_early, excerpt: "x"}
+
+      assert {:failed, {:session_died, %TaskPhaseRef{}, ^died}, _} =
+               Chunking.next(state1, %{outcome: :error, session_died: died, drain?: true})
+    end
+
+    test "missing dependency" do
+      state1 = first_state()
+
+      assert {:escalated, {:needs_human, {:missing_dependencies, ["libpq-dev"]}}, _} =
+               Chunking.next(state1, %{
+                 outcome: :ok,
+                 missing_dependencies: ["libpq-dev"],
+                 drain?: true
+               })
+    end
+
+    test "second backgrounding" do
+      state1 = first_state()
+      state2 = %{state1 | background_retried?: true}
+
+      assert {:failed, {:backgrounded_command, %TaskPhaseRef{}, ["mix test"]}, _} =
+               Chunking.next(state2, %{outcome: :ok, backgrounded: ["mix test"], drain?: true})
+    end
+
+    test "non-transient session error" do
+      state1 = first_state()
+
+      assert {:failed, {:session_error, "boom"}, _} =
+               Chunking.next(state1, %{outcome: :error, error: "boom", drain?: true})
+    end
+
+    test "no-progress limit reached" do
+      {_scopes, brink} = fold_no_progress_to_brink(first_state())
+      limit = Config.implement_no_progress_limit()
+
+      assert {:failed, {:stuck_task_phase, %TaskPhaseRef{}, ^limit}, _} =
+               Chunking.next(brink, %{outcome: :exhausted, progress?: false, drain?: true})
+    end
+
+    test "ceiling reached on a continuation" do
+      state1 = %{first_state() | ceiling: 1}
+      ceiling = state1.ceiling
+
+      assert {:failed, {:session_ceiling, ^ceiling}, _} =
+               Chunking.next(state1, %{outcome: :exhausted, progress?: true, drain?: true})
+    end
+
+    test "ceiling reached on a background retry" do
+      state1 = %{first_state() | ceiling: 1}
+
+      assert {:failed, {:session_ceiling, 1}, _} =
+               Chunking.next(state1, %{outcome: :ok, backgrounded: ["mix test"], drain?: true})
+    end
+  end
+
+  describe "no-drain parity (069, FR-003)" do
+    test "drain?: false equals the key absent and never halts" do
+      {_scopes, brink} = fold_no_progress_to_brink(first_state())
+
+      states =
+        Keyword.values(scope_states()) ++
+          [
+            %{first_state() | ceiling: 1},
+            %{first_state() | background_retried?: true},
+            brink
+          ]
+
+      for state <- states,
+          outcome <- [nil, :ok, :exhausted, :error],
+          progress? <- [true, false],
+          transient? <- [true, false],
+          backgrounded <- [nil, ["mix test"]] do
+        base = %{outcome: outcome, progress?: progress?, transient?: transient?}
+        base = if backgrounded, do: Map.put(base, :backgrounded, backgrounded), else: base
+
+        absent = Chunking.next(state, base)
+        explicit = Chunking.next(state, Map.put(base, :drain?, false))
+
+        assert explicit == absent
+        refute match?({:halted, _, _}, explicit), inspect(base)
+      end
     end
   end
 

@@ -111,24 +111,64 @@ defmodule Autonomous.PhaseStep do
         agent
 
       reason ->
-        Logger.warning(
-          "feature #{feature.id} phase #{phase} #{reason}#{died_detail(st)} — retrying (#{retries} left)"
-        )
+        if Workers.drain_requested?() do
+          # 069: a retry is a new session; a requested drain replaces it with a
+          # superseded halt (session death already returned `nil` above).
+          Logger.info(
+            "feature #{feature.id} phase #{phase} #{reason} — drain requested, not retrying"
+          )
 
-        run_with_retry(
-          pid,
-          feature,
-          phase,
-          step,
-          timeout,
-          span_meta,
-          retries - 1,
-          operator_answers,
-          background_cmds(st),
-          ordinal,
-          refs
-        )
+          %{agent | state: Map.put(agent.state, :terminal_reason, {:halted, :superseded})}
+        else
+          retry(
+            pid,
+            feature,
+            phase,
+            step,
+            timeout,
+            span_meta,
+            retries,
+            operator_answers,
+            ordinal,
+            refs,
+            st,
+            reason
+          )
+        end
     end
+  end
+
+  defp retry(
+         pid,
+         feature,
+         phase,
+         step,
+         timeout,
+         span_meta,
+         retries,
+         operator_answers,
+         ordinal,
+         refs,
+         st,
+         reason
+       ) do
+    Logger.warning(
+      "feature #{feature.id} phase #{phase} #{reason}#{died_detail(st)} — retrying (#{retries} left)"
+    )
+
+    run_with_retry(
+      pid,
+      feature,
+      phase,
+      step,
+      timeout,
+      span_meta,
+      retries - 1,
+      operator_answers,
+      background_cmds(st),
+      ordinal,
+      refs
+    )
   end
 
   # Why this attempt is worth repeating, or `nil` to accept it as final.

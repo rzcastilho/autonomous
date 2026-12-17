@@ -94,6 +94,20 @@ defmodule Autonomous.AnalyzeRunner do
 
   # ---- loop -----------------------------------------------------------------
 
+  # 069: `PhaseStep` halts a retry the drain suppressed (`terminal_reason:
+  # {:halted, :superseded}`). That analyze run is the final one — no gate, no
+  # remediation — and `FeatureRunner` records it as the attempt at its ordinal.
+  defp loop(ctx, state, %{state: %{terminal_reason: {:halted, :superseded}}} = agent) do
+    Logger.info(
+      "feature #{ctx.feature.id} analyze auto-remediation halted — #{halt_log_reason(:superseded)}"
+    )
+
+    patch(agent,
+      analyze_remediation: provenance(state),
+      analyze_runs: state.analyze_runs
+    )
+  end
+
   defp loop(ctx, state, agent) do
     signals = %{
       step: :analyze,

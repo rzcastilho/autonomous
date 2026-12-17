@@ -78,6 +78,11 @@ Evaluated top-down; first match wins.
   — only reached.
 - Row 7 fires only at a boundary (a scope completing), never mid-scope: drain,
   don't kill (Constitution IV, FR-009).
+- **Feature 069 amendment (drain on retry).** With `drain?: true`, a re-dispatch of the same
+  scope (rows 1, 3, 5, and the background re-dispatch) becomes `{:halted, :superseded, …}`
+  instead. Real failures (drift, death, missing dependency, non-transient error, no-progress
+  limit, ceiling) still win over the drain. See
+  `specs/069-drain-on-retry/contracts/chunking-drain.md`.
 - Row 11 before row 12: a run that finished everything never dispatches a sweep.
 - Row 13's `names` are `TaskPlan.Task` ids, or `"line <n>: <text…>"` when the
   task carries none (data-model §3).

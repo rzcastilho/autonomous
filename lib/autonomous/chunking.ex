@@ -218,7 +218,7 @@ defmodule Autonomous.Chunking do
       # the same scope with a corrective note; a second backgrounding fails it by
       # name. A re-dispatch consumes a session, so the ceiling still bounds it.
       match?([_ | _], Map.get(signals, :backgrounded)) ->
-        background_retry(state, Map.get(signals, :backgrounded))
+        background_retry(state, Map.get(signals, :backgrounded), drain?)
 
       # Row 2 — a genuine (non-transient) session error always fails.
       outcome == :error and not transient? ->
@@ -232,14 +232,15 @@ defmodule Autonomous.Chunking do
 
       # Rows 1/3/5 — redispatch the same scope: a transient error retry, an
       # exhausted-with-progress continuation, or an exhausted-without-progress
-      # continuation (not yet at the limit). The session ceiling (row 6) is
+      # continuation (not yet at the limit). A requested drain (069) replaces the
+      # re-dispatch with a superseded halt, after every failure check above. The session ceiling (row 6) is
       # checked here too, ahead of the redispatch itself — the contract's note
       # "the ceiling can never be exceeded, only reached" only holds if a
       # continuation streak stops being re-dispatched once `sessions_used`
       # reaches it, which the literal top-down table order alone would not
       # guarantee.
       continuing?(outcome, transient?) ->
-        continue(state, outcome, progress?)
+        continue(state, outcome, progress?, drain?)
 
       # Every other outcome (:ok, or no outcome yet on the very first call)
       # is a boundary: the just-folded scope (if any) is done with its one
@@ -315,14 +316,22 @@ defmodule Autonomous.Chunking do
 
   # ---- background-wait retry (row B) ----------------------------------------
 
-  defp background_retry(%ChunkState{background_retried?: true} = state, cmds),
+  # Order: already retried, ceiling, drain (069), dispatch — a real failure
+  # outranks the drain, which only replaces the re-dispatch.
+  defp background_retry(%ChunkState{background_retried?: true} = state, cmds, _drain?),
     do: {:failed, {:backgrounded_command, current_ref(state), cmds}, state}
 
-  defp background_retry(%ChunkState{sessions_used: used, ceiling: ceiling} = state, _cmds)
+  defp background_retry(
+         %ChunkState{sessions_used: used, ceiling: ceiling} = state,
+         _cmds,
+         _drain?
+       )
        when used >= ceiling,
        do: {:failed, {:session_ceiling, ceiling}, state}
 
-  defp background_retry(state, _cmds) do
+  defp background_retry(state, _cmds, true), do: {:halted, :superseded, state}
+
+  defp background_retry(state, _cmds, false) do
     {:dispatch, scope, state1} = dispatch_same(state, current_scope(state))
     {:dispatch, scope, %{state1 | background_retried?: true}}
   end
@@ -349,18 +358,20 @@ defmodule Autonomous.Chunking do
   defp continuing?(:exhausted, _progress?), do: true
   defp continuing?(_outcome, _transient?), do: false
 
-  defp continue(state, :exhausted, true), do: continue_dispatch(%{state | no_progress: 0})
+  defp continue(state, :exhausted, true, drain?),
+    do: continue_dispatch(%{state | no_progress: 0}, drain?)
 
-  defp continue(state, :exhausted, false),
-    do: continue_dispatch(%{state | no_progress: state.no_progress + 1})
+  defp continue(state, :exhausted, false, drain?),
+    do: continue_dispatch(%{state | no_progress: state.no_progress + 1}, drain?)
 
-  defp continue(state, :error, _progress?), do: continue_dispatch(state)
+  defp continue(state, :error, _progress?, drain?), do: continue_dispatch(state, drain?)
 
-  defp continue_dispatch(state) do
-    if state.sessions_used >= state.ceiling do
-      {:failed, {:session_ceiling, state.ceiling}, state}
-    else
-      dispatch_same(state, current_scope(state))
+  # Order: ceiling, drain (069), dispatch. A drain halt consumes no session.
+  defp continue_dispatch(state, drain?) do
+    cond do
+      state.sessions_used >= state.ceiling -> {:failed, {:session_ceiling, state.ceiling}, state}
+      drain? -> {:halted, :superseded, state}
+      true -> dispatch_same(state, current_scope(state))
     end
   end
 
@@ -398,9 +409,9 @@ defmodule Autonomous.Chunking do
       state.sessions_used >= state.ceiling ->
         {:failed, {:session_ceiling, state.ceiling}, state}
 
-      # Row 7 (026) — drain requested, checked only at a boundary (the
-      # just-folded session succeeded), never mid-scope (mid-scope
-      # continuations return above).
+      # Row 7 (026) — drain requested at a boundary (the just-folded session
+      # succeeded). Mid-scope re-dispatches check the drain themselves (069:
+      # `continue_dispatch/2`, `background_retry/3`).
       drain? and outcome == :ok ->
         {:halted, :superseded, state}
 

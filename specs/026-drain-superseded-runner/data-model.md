@@ -73,6 +73,12 @@ worktree commit and agent stop. Several workers ⇒ overall bound = max.
 | `Remediation.next/2` | `drain?: boolean()` (absent ⇒ `false`) | `{:halted, :superseded, state}` | Immediately after row 4 (breaker) |
 | `FeatureRunner.loop/12` `{:cont, _}` `cond` | — (reads `Workers.drain_requested?/0`) | `{:halted, :superseded, agent}` | After `breaker_tripped?/1`, before `store_unwritable?/1` |
 
+**Feature 069 amendment.** `Chunking.next/2`'s `drain?` signal also replaces every same-scope
+re-dispatch after a session (transient error, exhausted, first backgrounding), not only the
+boundary after `outcome == :ok`; failures keep precedence. `PhaseStep.run/4`, `AnalyzeRunner`
+and the pre-phase remediation retry in `FeatureRunner` also stop on a pending drain. See
+`specs/069-drain-on-retry/contracts/chunking-drain.md` and `phase-retry-drain.md`.
+
 `Pipeline.next/3` is **not** touched: `:superseded` reaches `FeatureRunner` as
 `terminal_reason: {:halted, :superseded}` through the existing
 `terminal_override/1`, exactly as `{:halted, :breaker}` does.

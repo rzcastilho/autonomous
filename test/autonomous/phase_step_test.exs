@@ -400,6 +400,64 @@ defmodule Autonomous.PhaseStepTest do
     end
   end
 
+  describe "drain (069)" do
+    defp request_drain! do
+      me = self()
+      :ets.insert(Autonomous.Workers.DrainRequests, {me, DateTime.utc_now()})
+      on_exit(fn -> :ets.delete(Autonomous.Workers.DrainRequests, me) end)
+    end
+
+    for {name, scenario} <- [
+          {"a transient failure", :transient_always},
+          {"a backgrounded command", :background_always},
+          {"outstanding work", :stranded_always}
+        ] do
+      test "#{name} is not retried into a drain: one session, halted as superseded" do
+        request_drain!()
+        use_scenario(unquote(scenario))
+
+        agent =
+          PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 2)
+
+        assert length(agent.state.history) == 1
+        assert agent.state.terminal_reason == {:halted, :superseded}
+      end
+    end
+
+    test "an unfilled template is not retried into a drain" do
+      request_drain!()
+      template = File.read!(Path.expand("../fixtures/templates/plan-template.md", __DIR__))
+      pid = start_agent_with_worktree!(gate_worktree(template))
+
+      agent = PhaseStep.run(pid, feature(), :plan, step: 1, timeout: 5_000, retries: 1)
+
+      assert length(agent.state.history) == 1
+      assert agent.state.terminal_reason == {:halted, :superseded}
+    end
+
+    test "session death keeps today's result and sets no terminal reason" do
+      request_drain!()
+      use_scenario(:died_always)
+
+      agent =
+        PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 2)
+
+      assert length(agent.state.history) == 1
+      assert agent.state.last_outcome == :error
+      assert agent.state.terminal_reason == nil
+    end
+
+    test "a drain with nothing to retry changes nothing" do
+      request_drain!()
+
+      agent =
+        PhaseStep.run(start_agent!(), feature(), :clarify, step: 1, timeout: 5_000, retries: 2)
+
+      assert agent.state.last_outcome == :ok
+      assert agent.state.terminal_reason == nil
+    end
+  end
+
   describe "session death (034)" do
     defp died_entries(agent),
       do: Enum.filter(agent.state.history, &match?(%{error: {:session_died, _, _}}, &1))
