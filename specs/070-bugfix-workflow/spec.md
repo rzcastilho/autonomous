@@ -41,6 +41,9 @@ This feature adds the bugfix workflow as a second kind of feature run. A run of 
 - Q: What happens when the fix does not hold? → A: A bounded re-assess loop: assess runs again with
   the evidence of the failed attempt, then review, fix and test, up to a per-run attempt limit;
   exhaustion escalates.
+- Q: When an attempt's fix fails verification and a new attempt starts, what happens to the failed
+  attempt's source changes? → A: They are reverted (a revert commit on the feature branch) before
+  the next attempt; the failed attempt's reports stay on the branch as evidence.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -122,7 +125,8 @@ feature ends escalated after exactly the attempt limit, with every attempt recor
 
 1. **Given** test reports `Result: failed` or `Result: partial` on attempt n and n is below the
    attempt limit, **When** the step ends, **Then** attempt n+1 starts with assess, given the
-   original report plus the previous attempt's reports as evidence, followed by review, fix and test.
+   original report plus the previous attempt's reports as evidence, followed by review, fix and test;
+   before it starts, attempt n's source changes are reverted by one commit and only its reports remain.
 2. **Given** fix reports a `Deviations from Assessment` entry recommending reassessment, **When**
    the step ends and the attempt limit is not reached, **Then** test is skipped for that attempt
    and the next attempt starts with assess.
@@ -196,6 +200,9 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
   assessment named, and no source file changes.
 - assess reports `likely valid, needs reproduction` with no open clarification markers: the checks
   pass and the reviewer decides.
+- A failed attempt's source changes cannot be reverted cleanly (for example a session left the
+  tree dirty outside the report directory): the feature fails naming the revert, and no further
+  attempt starts.
 - fix reports `Status: partial` or `not-applied` without recommending reassessment: the feature
   ends escalated naming the status.
 - A fix session changes files under another bug's report directory or under `specs/`: not
@@ -265,9 +272,12 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
 - **FR-013**: After test, the attempt's `test.md` MUST decide: `Result: verified` → done;
   `partial` or `failed` → next attempt (or exhaustion). A missing `test.md` is an artifact-gate
   failure.
-- **FR-014**: A next attempt MUST start at assess with the original report plus the paths of the
-  previous attempt's reports given as evidence, and MUST then go through the same checks, review,
-  fix and test.
+- **FR-014**: Before a next attempt starts, autonomous MUST revert every change the previous
+  attempt made outside its report directory, as one revert commit on the feature branch, so the
+  next attempt starts from the code as it was before attempt 1's fix. The previous attempts'
+  report directories MUST stay. The next attempt MUST start at assess with the original report
+  plus the paths of the previous attempt's reports and the reverted commit given as evidence, and
+  MUST then go through the same checks, review, fix and test.
 - **FR-015**: The number of attempts MUST be bounded by the run's attempt limit (default 2,
   integer 1 to 5). When the last allowed attempt would start another, the feature MUST end
   escalated with a reason naming the attempts used and the last result. A bugfix feature MUST
@@ -341,6 +351,8 @@ restarts at fix of attempt 2 and keeps attempt 1's records.
   the reports.
 - **SC-003**: On reports that are invalid, open-ended, or rejected by the reviewer, 100% of runs
   end escalated with no change outside the bug's report directory.
+- **SC-004a**: In every bugfix pull request, the source diff equals the change of the final,
+  verified attempt; no change from a failed attempt remains.
 - **SC-004**: When no fix holds, a run makes exactly the configured number of attempts (1 to 5)
   and then escalates; no run ends done without a verified result.
 - **SC-005**: A bugfix run on a fixed fixture uses fewer sessions than the spec-driven run of the
