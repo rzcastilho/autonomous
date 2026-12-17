@@ -61,6 +61,18 @@ defmodule Autonomous.Web.CoreComponentsTest do
       assert html =~ "attempt 1/2"
     end
 
+    test "the visible position line carries the attempt of a bug fix only" do
+      label = fn assigns ->
+        render_component(&CoreComponents.phase_position_label/1, assigns)
+      end
+
+      assert label.(phases: %{}, workflow: :bugfix, attempt: 2, attempt_limit: 3) =~
+               "assess · 1/4 · attempt 2/3"
+
+      assert label.(phases: %{}) == label.(phases: %{}, attempt: nil, attempt_limit: nil)
+      refute label.(phases: %{}) =~ "attempt"
+    end
+
     test "without the new attributes the strip is the spec-driven one" do
       plain = render_component(&CoreComponents.phase_strip/1, phases: %{})
 

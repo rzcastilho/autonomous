@@ -512,7 +512,9 @@ defmodule Autonomous.Web.EscalationsLive do
         <div class="escalations-title">Escalations &amp; halts · human-in-the-loop</div>
         <div class="escalations-sub">
           Each diverted feature wrote a checkpoint. Resume restarts at the checkpointed
-          phase (keeps completed work); Full restart is a full restart from specify.
+          phase (keeps completed work); Full restart is a full restart from specify<span :if={
+            Enum.any?(@escalations, &(&1.identity.workflow == :bugfix))
+          }> (a bug fix: from assess)</span>.
         </div>
       </div>
 
@@ -798,7 +800,7 @@ defmodule Autonomous.Web.EscalationsLive do
                   resolve/1
                 </button>
                 <span class="action-hint">
-                  restarts from specify — discards the checkpoint, frees the worktree
+                  restarts from {Pipeline.first(e.identity.workflow)} — discards the checkpoint, frees the worktree
                 </span>
               </div>
               <a href={transcript_href(@run_id, e)} class="btn-secondary" data-action={"transcript-#{e.id}"}>
@@ -819,7 +821,7 @@ defmodule Autonomous.Web.EscalationsLive do
                 resolve/1
               </button>
               <span class="action-hint">
-                restarts from specify — discards the checkpoint, frees the worktree
+                restarts from {Pipeline.first(e.identity.workflow)} — discards the checkpoint, frees the worktree
               </span>
             </div>
             <a href={transcript_href(@run_id, e)} class="btn-secondary" data-action={"transcript-#{e.id}"}>

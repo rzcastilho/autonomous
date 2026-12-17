@@ -86,6 +86,8 @@ defmodule Autonomous.Web.FeatureDrawerComponent do
           :if={@feature}
           phases={@feature[:phases] || %{}}
           workflow={workflow(@feature)}
+          attempt={@feature[:bugfix_attempt]}
+          attempt_limit={@feature[:bugfix_max_attempts]}
         />
         <ol class="drawer-phase-timeline">
           <li

@@ -1056,11 +1056,23 @@ defmodule Autonomous.Web.EscalationsLiveTest do
            |> render() =~ ~s(value="fix")
   end
 
+  test "070: a bug fix's full restart says it starts from assess", %{conn: conn} do
+    {:ok, view, _} = bugfix_card(conn, "b11", :fix, :escalated, {:bugfix_fix_status, :partial})
+    html = render(view)
+
+    assert html =~ "restarts from assess"
+    refute html =~ "restarts from specify"
+    assert html =~ "a bug fix: from assess"
+  end
+
   @tag :us2
   test "070: a spec-driven feature keeps the spec-driven phases", %{conn: conn} do
     {:ok, view, _} = escalations_html(conn, "s10", "test fixture")
 
     assert resume_options(view, "s10") ==
              ~w(specify clarify plan tasks analyze implement converge)
+
+    assert render(view) =~ "restarts from specify"
+    refute render(view) =~ "a bug fix: from assess"
   end
 end

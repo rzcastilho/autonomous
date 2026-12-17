@@ -29,6 +29,7 @@ defmodule Autonomous.Web.MissionControlLive do
     ConsoleHydration,
     ConsoleProjection,
     ConsoleReadModel,
+    BugfixOutcome,
     PublishOutcome
   }
 
@@ -370,7 +371,12 @@ defmodule Autonomous.Web.MissionControlLive do
                       attempt={f[:bugfix_attempt]}
                       attempt_limit={f[:bugfix_max_attempts]}
                     />
-                    <.phase_position_label phases={f.phases} workflow={f[:workflow] || :sdd} />
+                    <.phase_position_label
+                      phases={f.phases}
+                      workflow={f[:workflow] || :sdd}
+                      attempt={f[:bugfix_attempt]}
+                      attempt_limit={f[:bugfix_max_attempts]}
+                    />
                   </td>
                   <td class="cell-secondary">{format_elapsed(f.elapsed_ms)}</td>
                   <td class="cell-spend">${format_money(f.spend)}</td>
@@ -476,5 +482,6 @@ defmodule Autonomous.Web.MissionControlLive do
     end
   end
 
-  defp describe_reason(reason), do: PublishOutcome.describe(reason) || inspect(reason)
+  defp describe_reason(reason),
+    do: PublishOutcome.describe(reason) || BugfixOutcome.describe(reason) || inspect(reason)
 end

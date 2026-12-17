@@ -115,11 +115,11 @@
 
 ## Phase 8: Polish & cross-cutting
 
-- [ ] T054 [P] Add an opt-in integration test `test/integration/bugfix_contract_test.exs` (`--include integration`) that runs the three real `speckit-bug-*` skills on a seeded fixture target and asserts every report parses; record the observed fields in `docs/harness-contract.md` (new "bug extension" section)
+- [X] T054 [P] Add an opt-in integration test `test/integration/bugfix_contract_test.exs` (`--include integration`) that runs the three real `speckit-bug-*` skills on a seeded fixture target and asserts every report parses; record the observed fields in `docs/harness-contract.md` (new "bug extension" section)
 - [X] T055 [P] (Done during analyze remediation, before implementation.) Amend `.specify/memory/constitution.md` to 18.4.0: Principle V (bugfix gates, reassessment bounded below the review gate, never done without confirmed `verified`, `needs-human.md` for bugfix sessions) and the Development Workflow bullets (research R12), with the version line and the sync-impact comment in the file's existing style
 - [X] T056 [P] Document: `docs/runbook.md` (starting a bugfix run, reading the four reports, reassessment and escalation reasons, resuming), `docs/workflow.md` (bugfix diagram), `docs/container.md` and `docs/enforcement.md` only where they name the phase list; add a "Bugfix workflow (feature 070)" section to `CLAUDE.md` in the file's existing style and update its schema note to v13 and "latest 070"
-- [ ] T057 Run the full gate: `mise exec -- mix format --check-formatted`, `mise exec -- mix compile --warnings-as-errors`, `mise exec -- mix test`, then `mise exec -- mix test --cover` and confirm the pure modules (`Pipeline`, `Bugfix`, `BugReport`, `BugDir`, `BugfixOutcome`, `BugfixNote`) are above 90%
-- [ ] T058 Walk `quickstart.md` sections 1 and 3 against a scratch target with the `bug` extension installed; record which scenarios passed, and any that could not be run, in the PR description
+- [X] T057 Run the full gate: `mise exec -- mix format --check-formatted`, `mise exec -- mix compile --warnings-as-errors`, `mise exec -- mix test`, then `mise exec -- mix test --cover` and confirm the pure modules (`Pipeline`, `Bugfix`, `BugReport`, `BugDir`, `BugfixOutcome`, `BugfixNote`) are above 90%
+- [X] T058 Walk `quickstart.md` sections 1 and 3 against a scratch target with the `bug` extension installed; record which scenarios passed, and any that could not be run, in the PR description
 
 ## Dependencies & execution order
 

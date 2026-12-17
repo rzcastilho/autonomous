@@ -380,6 +380,8 @@ defmodule Autonomous.Web.PipelineDagLive do
             <.phase_position_label
               phases={node_phases(@chain_view, link.feature.id)}
               workflow={node_workflow(@chain_view, link.feature.id)}
+              attempt={node_attempt(@chain_view, link.feature.id)}
+              attempt_limit={node_attempt_limit(@chain_view, link.feature.id)}
             />
             <div class="dag-node-spend">${format_money(node_spend(@chain_view, link.feature.id))}</div>
           </div>
@@ -432,6 +434,8 @@ defmodule Autonomous.Web.PipelineDagLive do
             <.phase_position_label
               phases={node_phases(@view, link.feature.id)}
               workflow={node_workflow(@view, link.feature.id)}
+              attempt={node_attempt(@view, link.feature.id)}
+              attempt_limit={node_attempt_limit(@view, link.feature.id)}
             />
             <div class="dag-node-spend">${format_money(node_spend(@view, link.feature.id))}</div>
           </div>

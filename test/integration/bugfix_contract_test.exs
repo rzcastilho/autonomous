@@ -6,6 +6,13 @@ defmodule Autonomous.BugfixContractTest do
 
       mise exec -- mix test --include integration test/integration/bugfix_contract_test.exs
 
+  The runtime image has no `specify`: prepare the scaffold on the host first, in the
+  git-ignored `tmp/` the container mounts.
+
+      mkdir -p tmp/bugfix-contract-scaffold && cd tmp/bugfix-contract-scaffold
+      specify init --here --integration claude --force --non-interactive
+      specify extension add bug
+
   The reports and their parsed fields go to `tmp/bugfix-contract-observation.json`;
   `docs/harness-contract.md` ("bug extension") is written from it.
   """
@@ -16,6 +23,7 @@ defmodule Autonomous.BugfixContractTest do
   @moduletag :integration
   @moduletag timeout: 1_800_000
 
+  @scaffold Path.expand("../../tmp/bugfix-contract-scaffold", __DIR__)
   @evidence_path Path.expand("../../tmp/bugfix-contract-observation.json", __DIR__)
 
   # One seeded bug: `add` subtracts.
@@ -43,18 +51,20 @@ defmodule Autonomous.BugfixContractTest do
 
   test "assess, fix and test write reports that parse" do
     dir = seed_target()
-    report = Path.join(dir, ".autonomous-it/report.md")
-    File.mkdir_p!(Path.dirname(report))
-    File.write!(report, @report)
 
     feature = %Feature{
       id: "001",
       number: 1,
       slug: "add-subtracts",
-      path: report,
+      path: "report.md",
       group: :ad_hoc,
       workflow: :bugfix
     }
+
+    # Where the prompt tells the session to read the report from.
+    report = Path.join(dir, PhaseRequest.report_ref(feature, nil))
+    File.mkdir_p!(Path.dirname(report))
+    File.write!(report, @report)
 
     observed =
       for {phase, parse} <- [
@@ -89,16 +99,7 @@ defmodule Autonomous.BugfixContractTest do
 
     run!(dir, "git", ["init", "-q"])
 
-    run!(dir, "specify", [
-      "init",
-      "--here",
-      "--integration",
-      "claude",
-      "--force",
-      "--non-interactive"
-    ])
-
-    run!(dir, "specify", ["extension", "add", "bug"])
+    scaffold(dir)
     run!(dir, "git", ["add", "-A"])
 
     run!(dir, "git", [
@@ -115,6 +116,24 @@ defmodule Autonomous.BugfixContractTest do
     ])
 
     dir
+  end
+
+  defp scaffold(dir) do
+    if File.dir?(@scaffold) do
+      for name <- [".claude", ".specify"],
+          do: File.cp_r!(Path.join(@scaffold, name), Path.join(dir, name))
+    else
+      run!(dir, "specify", [
+        "init",
+        "--here",
+        "--integration",
+        "claude",
+        "--force",
+        "--non-interactive"
+      ])
+
+      run!(dir, "specify", ["extension", "add", "bug"])
+    end
   end
 
   defp run!(dir, command, args) do

@@ -207,13 +207,22 @@ defmodule Autonomous.Web.CoreComponents do
 
   attr(:phases, :map, required: true)
   attr(:workflow, :atom, default: :sdd)
+  # 070: the strip's cells are pips with invisible text, so a bug fix's `attempt k/n` is
+  # read here; `nil` adds nothing.
+  attr(:attempt, :integer, default: nil)
+  attr(:attempt_limit, :integer, default: nil)
 
   def phase_position_label(assigns) do
     {phase, n, total} = phase_position(assigns.phases, assigns[:workflow])
-    assigns = assign(assigns, phase: phase, n: n, total: total)
+    attempt = bugfix_sublabel(assigns[:attempt], assigns[:attempt_limit])
+
+    assigns =
+      assign(assigns,
+        position: Enum.join(["#{phase} · #{n}/#{total}" | List.wrap(attempt)], " · ")
+      )
 
     ~H"""
-    <span class="phase-position" data-phase-position>{@phase} · {@n}/{@total}</span>
+    <span class="phase-position" data-phase-position>{@position}</span>
     """
   end
 
