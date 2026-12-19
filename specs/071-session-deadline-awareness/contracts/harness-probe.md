@@ -9,7 +9,7 @@ JSON (`tmp/harness-contract-observation.json`) under keys `q6` and `q7`.
 
 | Probe | Drive | Record |
 |---|---|---|
-| **Q6**: shell input at permission time | prompt one `Bash` command (`echo q6`); answer the `:approval_requested` | the request's `tool_call` map: `rawInput`, `title`, `kind`, whether `rawInput.command` is present; and whether a later `tool_call_update` carried it |
+| **Q6**: shell input at permission time | prompt one mutating `Bash` command (`touch q6.txt`; read-only ones such as `echo` raise no request); answer the `:approval_requested` | the request's `tool_call` map: `rawInput`, `title`, `kind`, whether `rawInput.command` is present; and whether a later `tool_call_update` carried it |
 | **Q7**: message mid-turn | prompt `sleep 20` in the foreground; once its `tool_call` is seen, `Jido.Harness.Session.steer(session_id, "reply STEERED when you can")` | the return value (`{:ok, turn_id}`, `{:error, :unsupported…}`, `{:error, :no_active_turn}`), and whether `STEERED` appears in the turn's output text |
 
 The probes call `Jido.Harness` directly from `test/`. `lib/autonomous/harness.ex` stays the only

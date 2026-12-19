@@ -127,51 +127,61 @@ answer (071 FR-018): `Harness`, `ShellTimeouts` and `Harness.Permission` are unc
 probed by `test/integration/harness_contract_test.exs` (`Q6`, `Q7`; opt-in, real CLI, costs
 money), which writes `q6` and `q7` into `tmp/harness-contract-observation.json`.
 
-### Q6 — Is a shell command's input available when its permission is requested? — **unresolved**
+### Q6 — Is a shell command's input available when its permission is requested? — **workable with a limit**
 
-**Not yet observed.** The probe is in place (it prompts one `Bash` command, `echo q6`, answers the
-`:approval_requested`, and records the request's `tool_call` map: `rawInput`, `title`, `kind`,
-whether `rawInput.command` is present, and whether a later `tool_call_update` for the same call
-carried it). It could not run where this was written: the host has no `claude-agent-acp`, and the
-real run needs the container with a logged-in `claude` CLI. Run it there:
+**Yes, for a command that raises a request; read-only commands raise none.** For `touch q6.txt`
+the `approval_requested` payload's `tool_call` was `kind: "execute"`, `title: "touch q6.txt"`,
+`rawInput: {"command": "touch q6.txt", "description": "Create empty file q6.txt"}`, plus a
+`toolCallId`. So the command is on the request itself, before it runs, and the later
+`tool_result` updates for the same call repeat it (Q5). The permission responder can therefore
+see the command string.
 
-    mise exec -- mix test --include integration test/integration/harness_contract_test.exs
+The limit: **`echo q6` and `ls` raised no request at all** (turn completed, `approval_request_count: 0`).
+The CLI auto-allows read-only shell commands, so the responder never sees them. Q1's `Write`
+did raise a request in the same run. Observed in the container with the host login mounted and
+`settings.json` / `remote-settings.json` replaced by empty `{}` files (the host's
+`permissions.defaultMode: "auto"` was ruled out as the cause: the same result held without it).
+A remaining-time cap built on the permission request would cover mutating commands only.
+This disagrees with Q1's host-run note that `ls` raised a request; in the container run (Q1's
+`ls` included) only the `Write` did. The host run had the host's settings and hooks in effect
+(see the caveat at the top), so treat the container result as the reference.
 
-then read `q6` from `tmp/harness-contract-observation.json` and replace this paragraph with a
-one-line answer (**yes**, **no** or **workable with a limit**), the observation behind it, and the
-versions row used.
+Probe note: the prompt is `touch q6.txt` because a read-only command cannot be probed (see above).
 
 Static context only, never the answer: at the pinned harness SHA the permission event is built
-from `approval_requested.payload["tool_call"]`; Q1 already records that it carries no `_meta`
-(only `title` and `kind`), and Q5 that the *tool_call* event arrives with an empty `rawInput`
-whose command comes on a later update. Whether the request's own `rawInput` holds the command was
-not observed.
+from `approval_requested.payload["tool_call"]`; Q1 records that it carries no `_meta`, and Q5
+that the *tool_call* event arrives with an empty `rawInput`. The request's `rawInput` differs
+from the tool_call event's: it holds the command.
 
 | Versions used | |
 |---|---|
-| `jido_harness` | not run |
-| `claude-agent-acp` | not run (0.70.0 is the pin) |
-| `claude` | not run |
+| `jido_harness` | GitHub `main` @ `f810a4ca58e4aa8e783c309fc6a2721c6112f60d` |
+| `claude-agent-acp` | 0.70.0 |
+| `claude` | 2.1.286 (container) |
 
-### Q7 — Can a message be delivered to a session mid-turn? — **unresolved**
+### Q7 — Can a message be delivered to a session mid-turn? — **no**
 
-**Not yet observed.** The probe prompts `sleep 20` in the foreground and, once its `tool_call` is
-seen, calls `Jido.Harness.Session.steer(session_id, "reply STEERED when you can")` once. It
-records the return value (`{:ok, turn_id}`, `{:error, :unsupported…}` or
-`{:error, :no_active_turn}`) and whether `STEERED` appears in the turn's output text. Not run, for
-the same reason as Q6; run it with the same command and read `q7`.
+**`Session.steer/3` is accepted but the model never acts on the message.** The probe prompted
+`sleep 20; echo done` in the foreground and, on the first `tool_call`, called
+`Jido.Harness.Session.steer(session_id, "reply STEERED when you can")`. It returned
+`{:ok, "turn_…"}` (not `:unsupported`, not `:no_active_turn`), so the adapter advertises steering.
+But `STEERED` never appeared in the output, before or after the command: the final text was
+`FINISHED`, and the event stream shows one `turn_started` and one `turn_completed`, no second
+turn. Identical in two runs, one with the host settings and one with the clean config
+(`{}` settings files). Not observed: steering a turn that is not in a running tool call, or a
+longer wait after the command ends. A wrap-up message to a running session cannot rely on this call.
 
 Static context only, never the answer: `Session.steer/3` exists at the pinned SHA, and the ACP
 transport sends `_session/steering` only when the agent advertised steering (`steering: nil`
 otherwise); without it the call returns `{:error, :unsupported}`
-(`RequestValidator.unsupported(state, :steer)`). Whether `claude-agent-acp` 0.70.0 advertises it,
-and whether the model sees the text while a foreground command is running, is the observation.
+(`RequestValidator.unsupported(state, :steer)`). The observed `{:ok, …}` shows it was advertised;
+the missing effect is the adapter's or CLI's, not the harness's.
 
 | Versions used | |
 |---|---|
-| `jido_harness` | not run |
-| `claude-agent-acp` | not run (0.70.0 is the pin) |
-| `claude` | not run |
+| `jido_harness` | GitHub `main` @ `f810a4ca58e4aa8e783c309fc6a2721c6112f60d` |
+| `claude-agent-acp` | 0.70.0 |
+| `claude` | 2.1.286 (container) |
 
 ## Signals no longer carried (conversation file format 3)
 

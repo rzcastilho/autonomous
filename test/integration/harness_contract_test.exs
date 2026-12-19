@@ -228,7 +228,9 @@ defmodule Autonomous.HarnessContractTest do
     obs =
       observe(
         %{cwd: dir, model: "sonnet"},
-        "Run `echo q6` with the Bash tool and tell me what it printed.",
+        # Not `echo`/`ls`: read-only shell commands are auto-allowed by the CLI and raise no
+        # permission request (observed, feature 071), so only a mutating command is probed.
+        "Run `touch q6.txt` with the Bash tool and tell me when it is done.",
         approve: :all
       )
 
