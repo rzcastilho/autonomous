@@ -427,6 +427,10 @@ defmodule Autonomous.FeatureRunner do
   defp remediation_failure_reason(%{state: %{last_signals: %{session_died: %{} = d}}}),
     do: {:session_died, {:remediation, 1}, d}
 
+  # 071: a session cut at its deadline names the deadline and the command still running.
+  defp remediation_failure_reason(%{state: %{last_signals: %{deadline: %{} = d}}}),
+    do: {:deadline_exceeded, {:remediation, 1}, d}
+
   defp remediation_failure_reason(_agent), do: :remediation_failed
 
   # 063: a remediation session that named a missing dependency escalates the

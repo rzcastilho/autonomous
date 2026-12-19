@@ -4,7 +4,15 @@ defmodule Autonomous.Report do
   surface. Pure — takes the snapshot map, returns a string.
   """
 
-  alias Autonomous.{BugfixNote, BugfixOutcome, Config, HarnessNote, Pipeline, PublishOutcome}
+  alias Autonomous.{
+    BugfixNote,
+    BugfixOutcome,
+    Config,
+    DeadlineOutcome,
+    HarnessNote,
+    Pipeline,
+    PublishOutcome
+  }
 
   @doc "Format a `Coordinator.status/0` snapshot as a table."
   @spec format_status(map()) :: String.t()
@@ -501,7 +509,9 @@ defmodule Autonomous.Report do
     do: "option workflow is only accepted by run_spec (it is read from the run record after that)"
 
   def format_reason(reason),
-    do: PublishOutcome.describe(reason) || BugfixOutcome.describe(reason) || inspect(reason)
+    do:
+      PublishOutcome.describe(reason) || BugfixOutcome.describe(reason) ||
+        DeadlineOutcome.describe(reason) || inspect(reason)
 
   defp phase_hint(phase) do
     cond do

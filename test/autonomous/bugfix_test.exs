@@ -16,6 +16,7 @@ defmodule Autonomous.BugfixTest do
         {:ok, %{missing_dependencies: ["libfoo"]}},
         {:error, %{branch_drift: %{expected: "a", actual: "b"}}},
         {:error, %{session_died: %{kind: :ended_early, excerpt: "x"}}},
+        {:error, %{deadline: %{deadline_ms: 1_000, running: nil}}},
         {:error, %{backgrounded: ["npm test"], outstanding_work?: true}},
         {:error, %{outstanding_work?: true}},
         {:error, %{}},

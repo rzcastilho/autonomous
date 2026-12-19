@@ -89,6 +89,89 @@ defmodule Autonomous.ConversationEntryV3Test do
              ConversationEntry.from_event(ev(:mystery, %{"a" => 1}))
   end
 
+  describe "tool_input (feature 071)" do
+    test "is one entry with the call id and the merged input" do
+      assert [%{kind: :tool_input, body: body}] =
+               ConversationEntry.from_event(
+                 ev(:tool_input, %{
+                   "call_id" => "c1",
+                   "input" => %{"command" => "npx playwright test", "timeout" => 600_000}
+                 })
+               )
+
+      assert body == %{
+               "call_id" => "c1",
+               "input" => %{"command" => "npx playwright test", "timeout" => 600_000}
+             }
+    end
+
+    test "a base64 source block in the input becomes the text placeholder" do
+      data = Base.encode64(String.duplicate("x", 3_000))
+
+      input = %{
+        "content" => [
+          %{
+            "type" => "image",
+            "source" => %{"type" => "base64", "media_type" => "image/png", "data" => data}
+          }
+        ]
+      }
+
+      assert [%{body: %{"input" => %{"content" => [block]}}}] =
+               ConversationEntry.from_event(
+                 ev(:tool_input, %{"call_id" => "c", "input" => input})
+               )
+
+      assert block["type"] == "text"
+      assert block["text"] =~ "image/png"
+      assert block["text"] =~ "binary content not recorded"
+      refute inspect(block) =~ data
+    end
+
+    test "the kind is known and round-trips through encode/decode" do
+      assert :tool_input in ConversationEntry.kinds()
+
+      entry = %{
+        ConversationEntry.new(:tool_input, %{"call_id" => "c", "input" => %{}})
+        | seq: 3,
+          at: "t"
+      }
+
+      assert entry
+             |> ConversationEntry.encode()
+             |> Jason.encode!()
+             |> Jason.decode!()
+             |> ConversationEntry.decode() == entry
+    end
+
+    test "tool_call and tool_result entries are unchanged" do
+      assert [%{kind: :tool_call, body: call}] =
+               ConversationEntry.from_event(
+                 ev(:tool_call, %{"call_id" => "c1", "name" => "Bash", "input" => %{}})
+               )
+
+      assert call == %{
+               "call_id" => "c1",
+               "name" => "Bash",
+               "input" => %{},
+               "title" => nil,
+               "kind" => nil
+             }
+
+      assert [%{kind: :tool_result, body: res}] =
+               ConversationEntry.from_event(
+                 ev(:tool_result, %{
+                   "call_id" => "c1",
+                   "output" => "o",
+                   "is_error" => false,
+                   "input" => %{"command" => "ls"}
+                 })
+               )
+
+      assert res == %{"call_id" => "c1", "output" => "o", "is_error" => false}
+    end
+  end
+
   test "every v3 kind round-trips through encode/decode" do
     for kind <- ~w(start text thinking tool_call tool_result permission usage stderr end other)a do
       entry = %{ConversationEntry.new(kind, %{"k" => "v"}) | seq: 1, at: "t"}

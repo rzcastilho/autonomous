@@ -120,6 +120,9 @@ defmodule Autonomous.Chunking do
           optional(:backgrounded) => [String.t()],
           # 034 — the session died instead of finishing (`PhaseResult.session_died/1`).
           optional(:session_died) => %{kind: :start_failed | :ended_early, excerpt: String.t()},
+          # 071 — the session was cut at its deadline (`PhaseResult.put_deadline/2`), lifted
+          # by `ChunkRunner`; only row 4 reads it.
+          optional(:deadline) => Autonomous.PhaseResult.deadline(),
           # 063 — the session left an unresolved `## NEEDS HUMAN` section in
           # `spec.md` (`NeedsHuman.Scan`), lifted by `ChunkRunner`.
           optional(:missing_dependencies) => [String.t()],
@@ -135,6 +138,7 @@ defmodule Autonomous.Chunking do
           | {:branch_drift, :implement, Autonomous.BranchGuard.drift()}
           | {:backgrounded_command, TaskPhaseRef.t(), [String.t(), ...]}
           | {:session_died, TaskPhaseRef.t(), %{kind: atom(), excerpt: String.t()}}
+          | {:deadline_exceeded, TaskPhaseRef.t(), map()}
 
   @type decision ::
           {:dispatch, Autonomous.ChunkScope.t(), ChunkState.t()}
@@ -227,8 +231,12 @@ defmodule Autonomous.Chunking do
       # Row 4 — checked ahead of the general exhaustion-continuation rows
       # (3/5) so a no-progress streak that just reached the limit fails as
       # stuck rather than continuing once more.
+      #
+      # 071: when the streak's last session was cut at its deadline, the reason names the
+      # deadline and the command still running instead of "stuck". Same condition, same
+      # moment, same retry behaviour (FR-011); a replay without the signal is unchanged.
       outcome == :exhausted and not progress? and state.no_progress + 1 >= limit ->
-        {:failed, {:stuck_task_phase, current_ref(state), limit}, state}
+        {:failed, stuck_reason(current_ref(state), limit, Map.get(signals, :deadline)), state}
 
       # Rows 1/3/5 — redispatch the same scope: a transient error retry, an
       # exhausted-with-progress continuation, or an exhausted-without-progress
@@ -298,6 +306,9 @@ defmodule Autonomous.Chunking do
   def failure_sentence({:session_died, %TaskPhaseRef{}, %{kind: _, excerpt: _}} = reason),
     do: Autonomous.Report.format_reason(reason)
 
+  def failure_sentence({:deadline_exceeded, %TaskPhaseRef{}, %{deadline_ms: _}} = reason),
+    do: Autonomous.DeadlineOutcome.describe(reason)
+
   def failure_sentence({:stuck_task_phase, %TaskPhaseRef{} = ref, limit}) do
     ~s(task-phase #{ref.number || ref.ordinal} "#{ref.title}" made no progress in #{limit} consecutive sessions)
   end
@@ -337,6 +348,11 @@ defmodule Autonomous.Chunking do
   end
 
   # ---- session-death retry (row D) -------------------------------------------
+
+  defp stuck_reason(ref, limit, %{} = d),
+    do: {:deadline_exceeded, ref, Map.put(d, :no_progress, limit)}
+
+  defp stuck_reason(ref, limit, nil), do: {:stuck_task_phase, ref, limit}
 
   defp died_retry(%ChunkState{session_died_retried?: true} = state, d, _stop?),
     do: {:failed, {:session_died, current_ref(state), d}, state}

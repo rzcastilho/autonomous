@@ -1045,6 +1045,30 @@ defmodule Autonomous.Web.EscalationsLiveTest do
     end
   end
 
+  describe "071: deadline end reason" do
+    @cut_reason {:deadline_exceeded, :test,
+                 %{
+                   deadline_ms: 3_000_000,
+                   running: %{name: "Bash", command: "npx playwright test", running_ms: 2_400_000}
+                 }}
+
+    test "a bug fix cut at its deadline reads in plain words", %{conn: conn} do
+      {:ok, view, html} = bugfix_card(conn, "d01", :test, :failed, @cut_reason)
+
+      assert text(view, "[data-divert-reason]") =~
+               "test deadline exceeded after 50 min " <>
+                 "(last command still running for 40 min: npx playwright test)"
+
+      refute html =~ "{:deadline_exceeded"
+    end
+
+    test "a pre-071 failure keeps its old text", %{conn: conn} do
+      {:ok, view, _html} = bugfix_card(conn, "d02", :test, :failed, {:test, :error})
+
+      refute text(view, "[data-divert-reason]") =~ "deadline exceeded after"
+    end
+  end
+
   @tag :us2
   test "070: a bug fix resumes from its own phases, defaulting to the checkpoint", %{conn: conn} do
     {:ok, view, _} = bugfix_card(conn, "b10", :fix, :escalated, {:bugfix_fix_status, :partial})

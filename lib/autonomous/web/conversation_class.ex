@@ -62,6 +62,10 @@ defmodule Autonomous.Web.ConversationClass do
   def classify(%ConversationEntry{kind: :tool_call}),
     do: put(:row_signal, :call, :line, "tool call")
 
+  # Feature 071: no row of its own; `ConversationRows` folds it into the owning call block.
+  def classify(%ConversationEntry{kind: :tool_input}),
+    do: put(:signal, :raw, :line, "tool input")
+
   def classify(%ConversationEntry{kind: :tool_result}),
     do: put(:row_signal, :result, :preview5, "tool result")
 

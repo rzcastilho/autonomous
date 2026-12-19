@@ -73,6 +73,7 @@ defmodule Autonomous.ConversationRecorder do
           run: nil,
           tokens: %{},
           cost_usd: nil,
+          open_calls: %{},
           stderr:
             StderrBound.new(Config.conversation_stderr_head(), Config.conversation_stderr_tail())
         }
@@ -171,6 +172,28 @@ defmodule Autonomous.ConversationRecorder do
     |> put_unless_nil("cost_usd", state.cost_usd)
     |> put_unless_nil("cost_kind", if(state.cost_usd, do: "reported"))
     |> put_unless_nil("error", error_of(outcome))
+    |> put_running(state.open_calls)
+  end
+
+  # Feature 071: calls with no result when the session ended, oldest first. The inputs
+  # are already masked (they were taken from emitted entries), and the `end` entry goes
+  # through the same mask again in `emit/2`.
+  defp put_running(body, open) when map_size(open) == 0, do: body
+
+  defp put_running(body, open) do
+    running =
+      open
+      |> Enum.sort_by(fn {id, c} -> {c.started_at, id} end)
+      |> Enum.map(fn {id, c} ->
+        %{
+          "call_id" => id,
+          "name" => c.name,
+          "input" => c.input,
+          "started_at" => c.started_at
+        }
+      end)
+
+    Map.put(body, "running", running)
   end
 
   defp status(:completed), do: "completed"
@@ -277,10 +300,39 @@ defmodule Autonomous.ConversationRecorder do
         window: ConversationWindow.push(state.window, entry)
     }
 
-    state = append(state, entry)
+    state = state |> track_calls(entry) |> append(entry)
     Phoenix.PubSub.broadcast(@pubsub, topic(state.id), {:conversation, state.id, :entry, entry})
     state
   end
+
+  # Open-call bookkeeping (feature 071): a call opens on its `tool_call` entry (its `at` is
+  # the start time), takes the merged input from `tool_input`, and closes on its result.
+  defp track_calls(
+         state,
+         %ConversationEntry{kind: :tool_call, body: %{"call_id" => id} = body} = e
+       )
+       when is_binary(id) do
+    call = %{name: body["name"], input: body["input"] || %{}, started_at: e.at}
+    %{state | open_calls: Map.put(state.open_calls, id, call)}
+  end
+
+  defp track_calls(state, %ConversationEntry{kind: :tool_input, body: %{"call_id" => id} = body}) do
+    case state.open_calls do
+      %{^id => call} ->
+        %{
+          state
+          | open_calls: Map.put(state.open_calls, id, %{call | input: body["input"] || %{}})
+        }
+
+      _ ->
+        state
+    end
+  end
+
+  defp track_calls(state, %ConversationEntry{kind: :tool_result, body: %{"call_id" => id}}),
+    do: %{state | open_calls: Map.delete(state.open_calls, id)}
+
+  defp track_calls(state, _entry), do: state
 
   defp append(%{error: nil} = state, entry) do
     case ConversationFile.append(state.handle, entry) do

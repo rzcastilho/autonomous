@@ -20,6 +20,10 @@ defmodule Autonomous.ConversationEvents do
         "kind" => "execute"
       })
 
+  @doc "A feature-071 `:tool_input` event: the merged input of call `id` so far."
+  def tool_input(id, input),
+    do: ev(:tool_input, %{"call_id" => id, "input" => input})
+
   def tool_result(id, output, is_error \\ false),
     do: ev(:tool_result, %{"call_id" => id, "output" => output, "is_error" => is_error})
 

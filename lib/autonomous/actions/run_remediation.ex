@@ -93,7 +93,9 @@ defmodule Autonomous.Actions.RunRemediation do
        last_signals:
          signals
          |> PhaseResult.reset_background(Map.get(state, :last_signals))
-         |> PhaseResult.reset_session_died(Map.get(state, :last_signals)),
+         |> PhaseResult.reset_session_died(Map.get(state, :last_signals))
+         |> PhaseResult.put_deadline(result)
+         |> PhaseResult.reset_deadline(Map.get(state, :last_signals)),
        session_id: result.session_id || state.session_id,
        conversations: refs,
        cost_total: (state.cost_total || 0.0) + amount,

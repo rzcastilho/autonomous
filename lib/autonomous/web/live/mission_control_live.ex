@@ -30,6 +30,7 @@ defmodule Autonomous.Web.MissionControlLive do
     ConsoleProjection,
     ConsoleReadModel,
     BugfixOutcome,
+    DeadlineOutcome,
     PublishOutcome
   }
 
@@ -483,5 +484,7 @@ defmodule Autonomous.Web.MissionControlLive do
   end
 
   defp describe_reason(reason),
-    do: PublishOutcome.describe(reason) || BugfixOutcome.describe(reason) || inspect(reason)
+    do:
+      PublishOutcome.describe(reason) || BugfixOutcome.describe(reason) ||
+        DeadlineOutcome.describe(reason) || inspect(reason)
 end

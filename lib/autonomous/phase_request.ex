@@ -87,6 +87,9 @@ defmodule Autonomous.PhaseRequest do
       directory and the slug the command is given.
     * `:evidence` — (070) earlier attempts' report paths, listed for `:assess`; `[]` (default)
       adds nothing.
+    * `:now` — (071) the `DateTime` the session's time budget is counted from (default
+      `DateTime.utc_now/0`); tests pin it. Every prompt ends with the budget block
+      (`priv/prompts/session_budget.md`), computed from the resolved `:deadline_ms`.
   """
   @spec build(Feature.t(), atom(), keyword()) :: SessionRequest.t()
   def build(%Feature{} = feature, phase, opts \\ []) when is_atom(phase) do
@@ -108,7 +111,8 @@ defmodule Autonomous.PhaseRequest do
         |> append_issue(feature, phase)
         |> append_resume_prompt(Keyword.get(opts, :resume_prompt))
         |> append_clarify_answers(Keyword.get(opts, :clarify_answers))
-        |> append_background_retry(Keyword.get(opts, :background_retry)),
+        |> append_background_retry(Keyword.get(opts, :background_retry))
+        |> append_session_budget(opts),
       cwd: Keyword.get(opts, :cwd, Config.repo()),
       model: Config.model_for(phase, harness),
       env: session_env(opts),
@@ -131,6 +135,7 @@ defmodule Autonomous.PhaseRequest do
       after a short framing header.
     * `:deadline_ms` — (032) same as `build/3`.
     * `:harness` — (066) same as `build/3`.
+    * `:now` — (071) same as `build/3`.
 
   Always a fresh session, like every phase.
   """
@@ -145,7 +150,8 @@ defmodule Autonomous.PhaseRequest do
         |> append_fixed_environment(:remediation)
         |> append_capabilities(:remediation, capabilities(opts), false)
         |> append_attachments(feature, :remediation, harness)
-        |> append_issue(feature, :remediation),
+        |> append_issue(feature, :remediation)
+        |> append_session_budget(opts),
       cwd: Keyword.get(opts, :cwd, Config.repo()),
       model: model,
       env: session_env(opts),
@@ -164,7 +170,7 @@ defmodule Autonomous.PhaseRequest do
   Options: `:cwd` (the init worktree, required), `:attempt` (1 or 2, default 1),
   `:fork` and `:feedback` (required on attempt 2: the fork sha and the failed
   check's text, the only variable content of any `init` prompt),
-  `:deadline_ms` (as `build/3`).
+  `:deadline_ms` and `:now` (as `build/3`).
 
   The model is the `:model` option (`init --model`, 066), else `Config.model_for(:init, harness)`
   — never read from the target file. `:harness` selects the harness (`init --harness`). Every
@@ -177,7 +183,8 @@ defmodule Autonomous.PhaseRequest do
     harness = harness(opts)
 
     SessionRequest.new!(
-      prompt: init_prompt(Keyword.get(opts, :attempt, 1), opts),
+      prompt:
+        opts |> Keyword.get(:attempt, 1) |> init_prompt(opts) |> append_session_budget(opts),
       cwd: cwd,
       model: Keyword.get(opts, :model) || Config.model_for(:init, harness),
       env: session_env(opts),
@@ -294,7 +301,23 @@ defmodule Autonomous.PhaseRequest do
         do: "",
         else: "#{invoke(harness, "bug-#{phase}")} slug=#{slug}\n\n"
 
-    head <> pack <> evidence_block(phase, evidence) <> headless_rule(harness)
+    head <>
+      pack <>
+      evidence_block(phase, evidence) <>
+      draft_block(feature, phase, attempt) <> headless_rule(harness)
+  end
+
+  # 071 (FR-015): a bug-fix phase writes a draft of its report early, so a session stopped
+  # at its end time leaves evidence. Never for `analyze` (read-only, reports in its final
+  # message — research R9); the deadline gate never reads a draft as a pass.
+  defp draft_block(feature, phase, attempt) do
+    "\n\n" <>
+      (Prompts.load("report_draft")
+       |> String.replace(
+         "{{REPORT_FILE}}",
+         BugDir.file(feature, attempt, BugDir.report_kind(phase))
+       )
+       |> String.trim_trailing())
   end
 
   defp evidence_block(:assess, [_ | _] = paths) do
@@ -498,8 +521,34 @@ defmodule Autonomous.PhaseRequest do
     prompt <>
       "\n\n---\nRetry note: the previous session for this step ended while waiting on a\n" <>
       "backgrounded command, so its result was never seen. Run each of these in the\n" <>
-      "foreground with an explicit long `timeout`, and do not end your turn until it\n" <>
-      "returns:\n" <> items
+      "foreground, and do not end your turn until it returns. If you pass a `timeout`,\n" <>
+      "keep it below the time left before the end time; if a command cannot finish before\n" <>
+      "then, write this step's report or artifact first:\n" <> items
+  end
+
+  # 071 (FR-012): the session's own end time and budget, the very last block of every
+  # prompt. The request is built just before `PhaseSession.run/3` starts the clock, so the
+  # stated end time is never later than the real one. `ShellTimeouts` is untouched (FR-018).
+  defp append_session_budget(prompt, opts) do
+    ms = deadline_ms(opts)
+    now = Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
+
+    end_utc =
+      now
+      |> DateTime.add(ms, :millisecond)
+      |> Map.merge(%{second: 0, microsecond: {0, 0}})
+      |> Calendar.strftime("%Y-%m-%d %H:%M UTC")
+
+    minutes = if ms < 60_000, do: "<1", else: Integer.to_string(div(ms, 60_000))
+
+    block =
+      "session_budget"
+      |> Prompts.load()
+      |> String.replace("{{END_UTC}}", end_utc)
+      |> String.replace("{{BUDGET_MIN}}", minutes)
+      |> String.trim_trailing()
+
+    prompt <> "\n\n" <> block
   end
 
   # Worktree-relative (resolves analyze finding I1): a phase runs with

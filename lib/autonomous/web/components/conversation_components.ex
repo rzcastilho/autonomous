@@ -15,6 +15,11 @@ defmodule Autonomous.Web.ConversationComponents do
 
   alias Autonomous.Web.{SessionStatus, TranscriptMarkup}
 
+  # "running at end" (feature 071) only for a call the `end` entry lists as running; every
+  # other unfinished call keeps its pre-071 label.
+  defp unfinished_text(%{running_at_end?: true}), do: "running at end"
+  defp unfinished_text(_row), do: "unfinished"
+
   attr(:id, :string, required: true)
   attr(:row, :map, required: true, doc: "a `ConversationRows` block")
   attr(:expand_event, :string, default: "expand")
@@ -64,7 +69,7 @@ defmodule Autonomous.Web.ConversationComponents do
             <pre class="conv-text" data-format="mono">{@row.body}</pre>
             <.omitted row={@row} expand_event={@expand_event} />
           </details>
-          <span :if={@row.unfinished?} class="conv-flag">unfinished</span>
+          <span :if={@row.unfinished?} class="conv-flag">{unfinished_text(@row)}</span>
           <.result_part row={@row} expand_event={@expand_event} />
         <% :result -> %>
           <div class="conv-meta">

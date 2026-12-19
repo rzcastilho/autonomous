@@ -152,7 +152,7 @@ defmodule Autonomous.HarnessRoutingRunTest do
     assert impl["prompt"] =~ "$speckit-implement"
     assert impl["model"] == "stub-impl"
     # the headless rule travelled with the stub's own word for the shell tool
-    assert impl["prompt"] =~ "on the shell call"
+    assert impl["prompt"] =~ "the shell call, keep it below the time left"
 
     others = received -- [impl]
     assert length(others) == 6

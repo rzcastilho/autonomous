@@ -119,6 +119,60 @@ observed: precedence against a target's `.claude/settings.json` `env`.
 - **stderr arrives** as `provider_event` with `"kind" => "acp_log"`, `"stream" => "stderr"`,
   `"data"` (a line, e.g. `[session/query] sessionId=… resume=none apiType=native`).
 
+## Questions added by feature 071
+
+Two more questions, recorded here for the next feature to decide from (remaining-time caps on
+shell commands, or a wrap-up message to a running session). Nothing in `lib/` acts on either
+answer (071 FR-018): `Harness`, `ShellTimeouts` and `Harness.Permission` are unchanged. Both are
+probed by `test/integration/harness_contract_test.exs` (`Q6`, `Q7`; opt-in, real CLI, costs
+money), which writes `q6` and `q7` into `tmp/harness-contract-observation.json`.
+
+### Q6 — Is a shell command's input available when its permission is requested? — **unresolved**
+
+**Not yet observed.** The probe is in place (it prompts one `Bash` command, `echo q6`, answers the
+`:approval_requested`, and records the request's `tool_call` map: `rawInput`, `title`, `kind`,
+whether `rawInput.command` is present, and whether a later `tool_call_update` for the same call
+carried it). It could not run where this was written: the host has no `claude-agent-acp`, and the
+real run needs the container with a logged-in `claude` CLI. Run it there:
+
+    mise exec -- mix test --include integration test/integration/harness_contract_test.exs
+
+then read `q6` from `tmp/harness-contract-observation.json` and replace this paragraph with a
+one-line answer (**yes**, **no** or **workable with a limit**), the observation behind it, and the
+versions row used.
+
+Static context only, never the answer: at the pinned harness SHA the permission event is built
+from `approval_requested.payload["tool_call"]`; Q1 already records that it carries no `_meta`
+(only `title` and `kind`), and Q5 that the *tool_call* event arrives with an empty `rawInput`
+whose command comes on a later update. Whether the request's own `rawInput` holds the command was
+not observed.
+
+| Versions used | |
+|---|---|
+| `jido_harness` | not run |
+| `claude-agent-acp` | not run (0.70.0 is the pin) |
+| `claude` | not run |
+
+### Q7 — Can a message be delivered to a session mid-turn? — **unresolved**
+
+**Not yet observed.** The probe prompts `sleep 20` in the foreground and, once its `tool_call` is
+seen, calls `Jido.Harness.Session.steer(session_id, "reply STEERED when you can")` once. It
+records the return value (`{:ok, turn_id}`, `{:error, :unsupported…}` or
+`{:error, :no_active_turn}`) and whether `STEERED` appears in the turn's output text. Not run, for
+the same reason as Q6; run it with the same command and read `q7`.
+
+Static context only, never the answer: `Session.steer/3` exists at the pinned SHA, and the ACP
+transport sends `_session/steering` only when the agent advertised steering (`steering: nil`
+otherwise); without it the call returns `{:error, :unsupported}`
+(`RequestValidator.unsupported(state, :steer)`). Whether `claude-agent-acp` 0.70.0 advertises it,
+and whether the model sees the text while a foreground command is running, is the observation.
+
+| Versions used | |
+|---|---|
+| `jido_harness` | not run |
+| `claude-agent-acp` | not run (0.70.0 is the pin) |
+| `claude` | not run |
+
 ## Signals no longer carried (conversation file format 3)
 
 Raw CLI frames are gone; the recorded vocabulary is the normalized events above. Not available

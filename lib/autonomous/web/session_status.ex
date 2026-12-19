@@ -146,6 +146,9 @@ defmodule Autonomous.Web.SessionStatus do
     %{s | tool_calls: s.tool_calls + 1, open_calls: open, activity: {:running, name, nil}}
   end
 
+  # Feature 071: a call's input arrives after the call; nothing in the footer reads it.
+  defp fold(s, %ConversationEntry{kind: :tool_input}), do: s
+
   defp fold(s, %ConversationEntry{kind: :tool_result} = e) do
     open = Map.delete(s.open_calls, e.body["call_id"] || e.body["tool_use_id"])
     s = %{s | open_calls: open, side: :user}

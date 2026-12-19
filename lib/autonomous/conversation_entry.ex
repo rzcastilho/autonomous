@@ -12,7 +12,7 @@ defmodule Autonomous.ConversationEntry do
   content arrives complete in the assistant frame.
   """
 
-  @kinds ~w(start prompt assistant_text text thinking tool_call tool_result permission system result usage stderr other end)a
+  @kinds ~w(start prompt assistant_text text thinking tool_call tool_input tool_result permission system result usage stderr other end)a
   @kind_by_name Map.new(@kinds, &{Atom.to_string(&1), &1})
 
   defstruct [:seq, :at, :kind, body: %{}]
@@ -23,6 +23,7 @@ defmodule Autonomous.ConversationEntry do
           | :assistant_text
           | :thinking
           | :tool_call
+          | :tool_input
           | :tool_result
           | :permission
           | :text
@@ -74,6 +75,13 @@ defmodule Autonomous.ConversationEntry do
       })
     ]
   end
+
+  # Feature 071: the command of a call arrives after the `tool_call` (empty input there);
+  # the entry carries the call's merged input so far. Additive: format 3 is unchanged.
+  def from_event(%{type: :tool_input, payload: p}),
+    do: [
+      new(:tool_input, %{"call_id" => p["call_id"], "input" => strip_binary(p["input"] || %{})})
+    ]
 
   def from_event(%{type: :tool_result, payload: p}) do
     error? = p["is_error"] == true

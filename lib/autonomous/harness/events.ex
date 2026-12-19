@@ -9,9 +9,10 @@ defmodule Autonomous.Harness.Events do
   the bounded final-text buffer, and the tool inputs seen so far. Observed on
   claude-agent-acp 0.70.0 (`docs/harness-contract.md` Q5): a `tool_call` arrives with an
   empty `rawInput`, and the command arrives on later `tool_call_update`s. Updates that
-  are not terminal are dropped, but their input is merged into the state, so the terminal
-  `tool_result` carries the merged `"input"` and the gates (`PhaseResult`) can read the
-  command.
+  are not terminal produce no result, but their input is merged into the state: the terminal
+  `tool_result` carries the merged `"input"` (the gates, `PhaseResult`, read the command), and
+  every change of the merged input is also emitted as `:tool_input` (feature 071), so a call
+  that never finishes still has its command on record.
   """
 
   alias Autonomous.HarnessCatalog
@@ -207,21 +208,32 @@ defmodule Autonomous.Harness.Events do
      ], st}
   end
 
+  # An update that changes the call's merged input emits `:tool_input` (feature 071, R1):
+  # the command arrives on a later update, and the recorder and the deadline fold need it
+  # while the call is still running. On a terminal update it comes before the result.
   defp tool_result(p, st) do
     id = p["toolCallId"]
+    before = Map.get(st.inputs, id, %{})
     st = remember_input(st, id, input_of(p))
+    merged = Map.get(st.inputs, id, %{})
+
+    input_events =
+      if merged != before and map_size(merged) > 0,
+        do: [emit(st, :tool_input, %{"call_id" => id, "input" => merged})],
+        else: []
 
     if p["status"] in ["completed", "failed"] do
-      {[
-         emit(st, :tool_result, %{
-           "call_id" => id,
-           "output" => output_of(p),
-           "is_error" => p["status"] == "failed",
-           "input" => Map.get(st.inputs, id, %{})
-         })
-       ], st}
+      {input_events ++
+         [
+           emit(st, :tool_result, %{
+             "call_id" => id,
+             "output" => output_of(p),
+             "is_error" => p["status"] == "failed",
+             "input" => merged
+           })
+         ], st}
     else
-      {[], st}
+      {input_events, st}
     end
   end
 

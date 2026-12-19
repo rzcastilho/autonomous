@@ -600,4 +600,47 @@ defmodule Autonomous.ReportTest do
                "publish_failed :push_failed — git push origin autonomous-init:\nrejected"
     end
   end
+
+  describe "format_reason/1 (071 deadline_exceeded)" do
+    @d %{
+      deadline_ms: 3_000_000,
+      running: %{name: "Bash", command: "npx playwright test", running_ms: 2_400_000}
+    }
+
+    test "a phase" do
+      assert Report.format_reason({:deadline_exceeded, :test, @d}) ==
+               "test deadline exceeded after 50 min " <>
+                 "(last command still running for 40 min: npx playwright test)"
+    end
+
+    test "a task-phase carries the no-progress streak" do
+      ref = %Autonomous.TaskPhaseRef{ordinal: 3, number: "3", title: "Title"}
+
+      assert Report.format_reason({:deadline_exceeded, ref, Map.put(@d, :no_progress, 3)}) ==
+               ~s(task-phase 3 "Title" deadline exceeded after 50 min ) <>
+                 "(last command still running for 40 min: npx playwright test); " <>
+                 "no progress in 3 consecutive sessions"
+    end
+
+    test "a remediation attempt with no command known" do
+      assert Report.format_reason(
+               {:deadline_exceeded, {:remediation, 1}, %{deadline_ms: 600_000, running: nil}}
+             ) == "remediation attempt 1 deadline exceeded after 10 min"
+    end
+
+    test "never a raw term" do
+      refute Report.format_reason({:deadline_exceeded, :plan, @d}) =~ "%{"
+    end
+
+    test "the pre-071 reasons render as before" do
+      ref = %Autonomous.TaskPhaseRef{ordinal: 3, number: "3", title: "Title"}
+
+      assert Report.format_reason({:stuck_task_phase, ref, 3}) ==
+               inspect({:stuck_task_phase, ref, 3})
+
+      assert Report.format_reason({:plan, :error}) == inspect({:plan, :error})
+      assert Report.format_reason(:remediation_failed) == inspect(:remediation_failed)
+      assert Report.format_reason(:deadline_exceeded) == "deadline exceeded"
+    end
+  end
 end

@@ -10,6 +10,10 @@ defmodule Autonomous.HarnessContractTest do
   `tmp/harness-contract-observation.json`; `docs/harness-contract.md` is rewritten from it.
 
   Calls `Jido.Harness.Session` directly on purpose: the boundary guard covers `lib/` only.
+
+  Feature 071 adds Q6 (is a shell command's input available when permission is requested?) and
+  Q7 (can a message be delivered mid-turn?). Their answers go to `docs/harness-contract.md`;
+  nothing in `lib/` acts on them (FR-018).
   """
   use ExUnit.Case, async: false
 
@@ -217,6 +221,86 @@ defmodule Autonomous.HarnessContractTest do
            "Q5: ls output absent from tool_result"
   end
 
+  # -- Q6: is a shell command's input available when permission is requested? (071) -----
+
+  test "Q6 shell input at permission time: the approval request's tool_call, and the later update",
+       %{ev: ev, dir: dir} do
+    obs =
+      observe(
+        %{cwd: dir, model: "sonnet"},
+        "Run `echo q6` with the Bash tool and tell me what it printed.",
+        approve: :all
+      )
+
+    # The permission request is the only moment the orchestrator can see a command before it
+    # runs. Whether `rawInput.command` is on it is exactly what this probe records.
+    requests = Enum.reverse(obs.approvals)
+
+    execute =
+      Enum.find(requests, &(get_in(&1, ["tool_call", "kind"]) == "execute")) ||
+        List.first(requests)
+
+    tool_call = execute && execute["tool_call"]
+
+    command_on_request? =
+      is_map(tool_call) and is_binary(get_in(tool_call, ["rawInput", "command"]))
+
+    # The same call's later updates: does any carry the command (Q5: they do, after the fact)?
+    call_id = is_map(tool_call) && tool_call["toolCallId"]
+
+    update_with_command =
+      for e <- obs.events,
+          e.type in [:tool_call, :tool_result],
+          e.payload["toolCallId"] == call_id or is_nil(call_id),
+          cmd = get_in(e.payload, ["rawInput", "command"]),
+          is_binary(cmd),
+          do: %{"event" => to_string(e.type), "status" => e.payload["status"], "command" => cmd}
+
+    record(ev, "q6", %{
+      "approval_request_count" => length(requests),
+      "request_tool_call" =>
+        tool_call && Map.take(tool_call, ["rawInput", "title", "kind", "toolCallId"]),
+      "raw_input_command_on_request" => command_on_request?,
+      "later_update_carried_command" => update_with_command != [],
+      "later_updates" => Enum.take(update_with_command, 3),
+      "summary" => summarize(obs)
+    })
+
+    assert obs.completed?, "Q6: turn did not complete: #{inspect(obs.terminal)}"
+    assert requests != [], "Q6: no approval request was raised for the Bash command"
+  end
+
+  # -- Q7: can a message reach the model mid-turn? (071) -----------------------------------
+
+  test "Q7 mid-turn message: Session.steer during a running command", %{ev: ev, dir: dir} do
+    steer = fn sid ->
+      Session.steer(sid, "reply STEERED when you can")
+    end
+
+    obs =
+      observe(
+        %{cwd: dir, model: "sonnet"},
+        "Run `sleep 20; echo done` in the foreground with the Bash tool, then reply FINISHED.",
+        approve: :all,
+        on_first_tool_call: steer
+      )
+
+    text =
+      obs.events
+      |> Enum.filter(&(&1.type == :output_text_delta))
+      |> Enum.map_join(&(&1.payload["text"] || ""))
+
+    record(ev, "q7", %{
+      "steer_result" => inspect(obs.steer),
+      "steer_accepted" => match?({:ok, _}, obs.steer),
+      "steered_text_in_output" => String.contains?(text, "STEERED"),
+      "final_text" => String.slice(text, -300, 300),
+      "summary" => summarize(obs)
+    })
+
+    assert obs.steer != nil, "Q7: the Bash tool_call was never seen, so steer was not tried"
+  end
+
   # -- harness driving --------------------------------------------------------------
 
   # Runs one session in a task so the task is the session owner (as PhaseSession will do):
@@ -238,7 +322,8 @@ defmodule Autonomous.HarnessContractTest do
       completed?: false,
       terminal: nil,
       ready: nil,
-      start_error: nil
+      start_error: nil,
+      steer: nil
     }
 
     request = Map.merge(%{approval_timeout_ms: 30_000}, request)
@@ -257,6 +342,7 @@ defmodule Autonomous.HarnessContractTest do
             acc = %{acc | events: [event | acc.events]}
             acc = if event.type == :session_ready, do: %{acc | ready: event.payload}, else: acc
             acc = answer(sid, event, acc, opts[:approve])
+            acc = steer_once(sid, event, acc, opts[:on_first_tool_call])
 
             cond do
               event.type == :turn_completed ->
@@ -303,6 +389,12 @@ defmodule Autonomous.HarnessContractTest do
   end
 
   defp answer(_sid, _event, acc, _policy), do: acc
+
+  # Q7 (071): run `fun` once, on the first tool call, and keep what it returns.
+  defp steer_once(sid, %{type: :tool_call}, %{steer: nil} = acc, fun) when is_function(fun, 1),
+    do: %{acc | steer: fun.(sid)}
+
+  defp steer_once(_sid, _event, acc, _fun), do: acc
 
   defp decide(:all, _tool), do: :approve
   defp decide({:deny_tools, names}, tool), do: if(tool in names, do: :deny, else: :approve)

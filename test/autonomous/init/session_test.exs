@@ -68,7 +68,7 @@ defmodule Autonomous.Init.SessionTest do
       assert {:ok, record} = run(ctx)
       assert record["harness"] == "claude"
       assert record["model"] == "opus"
-      assert FakeAcp.last_prompt() =~ "on the Bash call"
+      assert FakeAcp.last_prompt() =~ "the Bash call, keep it below the time left"
     end
 
     test "--harness/--model: the session runs there, with that harness's words and the model asked",
@@ -85,7 +85,7 @@ defmodule Autonomous.Init.SessionTest do
 
       assert record["harness"] == "stub"
       assert record["model"] == "fast"
-      assert FakeAcp.last_prompt() =~ "on the shell call"
+      assert FakeAcp.last_prompt() =~ "the shell call, keep it below the time left"
       assert [%{"model" => "fast"}] = FakeAcp.received()
     end
 

@@ -1165,6 +1165,42 @@ defmodule Autonomous.Web.MissionControlLiveTest do
     refute html =~ "bugfix_invalid"
   end
 
+  test "071: a parked run cut at its deadline names the deadline and the command", %{conn: conn} do
+    refute Process.whereis(Coordinator)
+
+    reason =
+      {:deadline_exceeded, :test,
+       %{
+         deadline_ms: 3_000_000,
+         running: %{name: "Bash", command: "npx playwright test", running_ms: 2_400_000}
+       }}
+
+    run_key = open_store_run([feat("023")])
+    :ok = Writer.record_feature_terminal(run_key, "023", :failed, reason, [])
+    :ok = Writer.park_run(run_key, %{stopped_by: "023", status: :failed, reason: reason})
+
+    {:ok, _view, html} = live(conn, "/")
+
+    assert html =~
+             "test deadline exceeded after 50 min " <>
+               "(last command still running for 40 min: npx playwright test)"
+
+    refute html =~ ":deadline_exceeded"
+  end
+
+  test "071: a pre-071 parked failure still shows its old text", %{conn: conn} do
+    refute Process.whereis(Coordinator)
+
+    run_key = open_store_run([feat("024")])
+    :ok = Writer.record_feature_terminal(run_key, "024", :failed, {:test, :error}, [])
+    :ok = Writer.park_run(run_key, %{stopped_by: "024", status: :failed, reason: {:test, :error}})
+
+    {:ok, _view, html} = live(conn, "/")
+
+    assert html =~ "{:test, :error}"
+    refute html =~ "deadline exceeded after"
+  end
+
   # 035 FR-006: a refused continue leaves the run parked, so the same controls
   # render and nothing is shown running.
   test "a refused continue keeps the parked controls and shows nothing running", %{conn: conn} do
