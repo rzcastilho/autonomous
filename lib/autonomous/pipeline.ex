@@ -102,6 +102,8 @@ defmodule Autonomous.Pipeline do
           optional(:backgrounded) => [String.t()],
           optional(:branch_drift) => Autonomous.BranchGuard.drift(),
           optional(:session_died) => %{kind: :start_failed | :ended_early, excerpt: String.t()},
+          # 071 — the session was cut at its deadline; `PhaseResult.put_deadline/2`.
+          optional(:deadline) => Autonomous.PhaseResult.deadline(),
           # 063 — dependency names from an unresolved `## NEEDS HUMAN` section left
           # in this feature's `spec.md` by an implement/converge session.
           optional(:missing_dependencies) => [String.t()],
@@ -171,8 +173,8 @@ defmodule Autonomous.Pipeline do
   itself, whatever the phase was meant to produce. Returns the terminal
   transition, or `nil` when the session passed and the phase's own gates decide.
 
-  Precedence: missing dependencies, branch drift, session death, backgrounded
-  command, outstanding work, any other error, missing artifact.
+  Precedence: missing dependencies, branch drift, session death, deadline,
+  backgrounded command, outstanding work, any other error, missing artifact.
   """
   @spec session_gate(phase(), outcome(), signals()) :: transition() | nil
   def session_gate(phase, outcome, signals) when phase in @session_phases,
@@ -201,6 +203,14 @@ defmodule Autonomous.Pipeline do
   # generic error; `signals.session_died` is `%{kind:, excerpt:}`.
   defp gate(phase, :error, %{session_died: d}) when is_map(d),
     do: {:failed, {:session_died, phase, d}}
+
+  # Deadline gate (071) — after session death (a dead session is not a deadline) and ahead of
+  # the background-wait, incomplete-session and generic error clauses: a session the
+  # orchestrator cut at its wall clock names the deadline and the command it was still
+  # running. Terminal status, retry and escalation are unchanged (FR-011): this cell was
+  # already `{:failed, {phase, :error}}`; only its reason term differs.
+  defp gate(phase, :error, %{deadline: %{} = d}),
+    do: {:failed, {:deadline_exceeded, phase, d}}
 
   # Background-wait gate (032, US1) — ahead of the plain incomplete-session
   # clause, which it also sets `outstanding_work?: true` alongside. A session that

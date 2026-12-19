@@ -13,4 +13,147 @@ defmodule Autonomous.PromptsTest do
   test "raises on an unknown pack" do
     assert_raise ArgumentError, ~r/no prompt pack/, fn -> Prompts.load("bogus") end
   end
+
+  describe "deadline awareness (071)" do
+    alias Autonomous.{BugDir, Feature, PhaseRequest, PromptText}
+    alias Autonomous.TaskPlan.TaskPhase
+
+    @now ~U[2026-12-19 14:52:30Z]
+
+    defp feature,
+      do: %Feature{id: "001", number: 1, slug: "core", path: "/abs/docs/breakdown/001-core.md"}
+
+    defp bug,
+      do: %Feature{
+        id: "014",
+        number: 14,
+        spec_number: 14,
+        slug: "login-timeout",
+        path: "/abs/docs/breakdown/014-login-timeout.md",
+        workflow: :bugfix
+      }
+
+    defp every_prompt do
+      opts = [now: @now, deadline_ms: 3_000_000]
+      task_phase = %TaskPhase{number: 1, title: "Setup", tasks: []}
+
+      sdd =
+        for phase <- [
+              :specify,
+              :clarify,
+              :plan,
+              :tasks,
+              :analyze,
+              :implement,
+              :converge,
+              :describe
+            ],
+            do: {phase, PhaseRequest.build(feature(), phase, opts).prompt}
+
+      bugfix =
+        for phase <- [:assess, :review, :fix, :test],
+            do: {phase, PhaseRequest.build(bug(), phase, opts).prompt}
+
+      sdd ++
+        bugfix ++
+        [
+          {:chunk,
+           PhaseRequest.build(feature(), :implement, [scope: {:task_phase, task_phase}] ++ opts).prompt},
+          {:whole_list,
+           PhaseRequest.build(feature(), :implement, [scope: :whole_list] ++ opts).prompt},
+          {:retry,
+           PhaseRequest.build(
+             feature(),
+             :implement,
+             [scope: :whole_list, background_retry: ["npm run test:e2e"]] ++ opts
+           ).prompt},
+          {:remediation,
+           PhaseRequest.build_remediation(feature(), "sonnet", [prompt: "fix it"] ++ opts).prompt},
+          {:init, PhaseRequest.build_init([cwd: "/wt/init"] ++ opts).prompt}
+        ]
+    end
+
+    test "session_budget and report_draft are registered, with every placeholder filled" do
+      budget = Prompts.load("session_budget")
+      draft = Prompts.load("report_draft")
+
+      assert PromptText.placeholders(budget) == []
+      assert budget =~ "{{END_UTC}}" and budget =~ "{{BUDGET_MIN}}"
+      assert draft =~ "{{REPORT_FILE}}"
+
+      for {name, prompt} <- every_prompt() do
+        refute prompt =~ "{{END_UTC}}", "#{name}"
+        refute prompt =~ "{{BUDGET_MIN}}", "#{name}"
+        refute prompt =~ "{{REPORT_FILE}}", "#{name}"
+      end
+    end
+
+    test "the headless note holds the one-third rule and the never-start rule" do
+      note = Prompts.render("headless_rule")
+
+      assert note =~ "about a third of the time left"
+      assert note =~ "write (or update) this phase's report or artifact first"
+      assert note =~ "Never start a command that cannot finish before the end time"
+      assert note =~ "keep it below the time left"
+      assert note =~ "`timeout` on\n  the Bash call"
+      assert note =~ "Never use `run_in_background`"
+    end
+
+    test "no rendered prompt advises an explicit long timeout (SC-003)" do
+      for {name, prompt} <- every_prompt() do
+        refute prompt =~ "explicit long", "#{name} prompt"
+      end
+
+      for path <- Path.wildcard("priv/prompts/**/*.md") do
+        refute File.read!(path) =~ "explicit long", path
+      end
+    end
+
+    test "the background-retry note keeps its command list and states the time-left rule" do
+      prompt =
+        PhaseRequest.build(feature(), :implement,
+          scope: :whole_list,
+          background_retry: ["npm run test:e2e", "make check"],
+          now: @now,
+          deadline_ms: 3_000_000
+        ).prompt
+
+      assert prompt =~ "Retry note:"
+      assert prompt =~ "- npm run test:e2e\n- make check"
+      assert prompt =~ "Run each of these in the\nforeground"
+      assert prompt =~ "keep it below the time left before the end time"
+    end
+
+    test "bugfix assess, review, fix and test carry the draft block naming their report file" do
+      for phase <- [:assess, :review, :fix, :test] do
+        prompt = PhaseRequest.build(bug(), phase, now: @now, deadline_ms: 3_000_000).prompt
+        file = BugDir.file(bug(), 1, BugDir.report_kind(phase))
+
+        assert prompt =~ "Write a draft of `#{file}` early", "#{phase}"
+        {draft, _} = :binary.match(prompt, "Write a draft of")
+        {headless, _} = :binary.match(prompt, "This session is headless. Ending your turn")
+        assert draft < headless, "#{phase}: draft block comes before the headless note"
+      end
+    end
+
+    test "analyze has no draft block, only the budget (it is read-only)" do
+      prompt = PhaseRequest.build(feature(), :analyze, now: @now, deadline_ms: 3_000_000).prompt
+
+      refute prompt =~ "Write a draft of"
+      assert prompt =~ "Time budget:"
+    end
+
+    test "sdd phases carry no draft block" do
+      for {name, prompt} <- every_prompt(),
+          name in [:specify, :plan, :tasks, :implement, :converge] do
+        refute prompt =~ "Write a draft of", "#{name}"
+      end
+    end
+
+    test "{{tool:Bash}} resolves in every rendered prompt" do
+      for {name, prompt} <- every_prompt() do
+        refute prompt =~ "{{tool:", "#{name}"
+      end
+    end
+  end
 end

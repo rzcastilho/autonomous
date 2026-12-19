@@ -3,6 +3,10 @@ defmodule Autonomous.Golden065Test do
   Feature 066, FR-012 / T004: bytes recorded at 065 that every later 066 change must keep.
   Run with `UPDATE_GOLDEN=1` only to re-record deliberately (never as part of a 066 change).
 
+  Re-recorded once, deliberately, by feature 071: its `headless_rule` text, retry note, report
+  draft block (bugfix phases) and the session budget block that ends every prompt are the
+  only differences from the 065 bytes. The clock is pinned (`@now`) so the budget is stable.
+
   Covers every built session request (prompt, model, phase, deadline, env without `PATH` and without the 068 orchestrator-only overlay),
   the raw `priv/prompts/*.md` files, the `run-defaults` JSON and the target image tag.
   """
@@ -13,6 +17,7 @@ defmodule Autonomous.Golden065Test do
   alias Autonomous.TaskPlan.TaskPhase
 
   @dir Path.expand("../fixtures/golden_065", __DIR__)
+  @now ~U[2026-12-19 14:52:30Z]
 
   @phases [:specify, :clarify, :plan, :tasks, :analyze, :implement, :converge, :describe]
 
@@ -68,8 +73,8 @@ defmodule Autonomous.Golden065Test do
   defp cases do
     plain = feature()
     rich = feature(attachments: [attachment()], issue: issue())
-    opts = [cwd: "/wt", container_engine: false]
-    engine = [cwd: "/wt", container_engine: true]
+    opts = [cwd: "/wt", container_engine: false, now: @now]
+    engine = [cwd: "/wt", container_engine: true, now: @now]
 
     tp = %TaskPhase{number: 2, title: "Core"}
 
@@ -104,13 +109,22 @@ defmodule Autonomous.Golden065Test do
           [resume_prompt: "fix it", background_retry: ["sleep 1"]] ++ opts
         ),
       "remediation" =>
-        PhaseRequest.build_remediation(plain, "sonnet", cwd: "/wt", prompt: "do the thing"),
+        PhaseRequest.build_remediation(plain, "sonnet",
+          cwd: "/wt",
+          prompt: "do the thing",
+          now: @now
+        ),
       "remediation_rich" =>
-        PhaseRequest.build_remediation(rich, "opus", cwd: "/wt", prompt: "do the thing"),
-      "init/1" => PhaseRequest.build_init(cwd: "/wt/init"),
+        PhaseRequest.build_remediation(rich, "opus",
+          cwd: "/wt",
+          prompt: "do the thing",
+          now: @now
+        ),
+      "init/1" => PhaseRequest.build_init(cwd: "/wt/init", now: @now),
       "init/2" =>
         PhaseRequest.build_init(
           cwd: "/wt/init",
+          now: @now,
           attempt: 2,
           fork: "abc123",
           feedback: "check 2 failed\n```\nx\n```"

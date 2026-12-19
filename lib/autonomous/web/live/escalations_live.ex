@@ -33,6 +33,7 @@ defmodule Autonomous.Web.EscalationsLive do
 
   alias Autonomous.{
     BugfixOutcome,
+    DeadlineOutcome,
     Config,
     ConsoleProjection,
     ConsoleReadModel,
@@ -848,7 +849,7 @@ defmodule Autonomous.Web.EscalationsLive do
   defp reason_text(reason),
     do:
       BugfixOutcome.describe(reason) || DeclaredCapabilityView.reason_line(reason) ||
-        format_value(reason)
+        DeadlineOutcome.describe(reason) || format_value(reason)
 
   # What the loop already tried, read from the checkpoint's optional
   # `analyze_remediation` key (017, SC-005) — so a reviewer sees the attempt

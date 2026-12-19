@@ -365,6 +365,53 @@ defmodule Autonomous.ChunkRunnerTest do
     assert [_, _] = captured_prompts()
   end
 
+  # 071 (research R6): a chunk cut at its deadline is judged stuck by the same row 4 as
+  # before, but the reason names the deadline and the command it was still running.
+  test "deadline (071): a cut chunk lifts the deadline signal and fails naming the command",
+       %{feature: feature, worktree: worktree, pid: pid} do
+    FakeAcp.use(:running_call, command: "npx playwright test")
+
+    for key <- [:phase_timeout, :implement_chunk_timeout_per_task] do
+      prior = Application.fetch_env(:autonomous, key)
+      Application.put_env(:autonomous, key, 1_500)
+
+      on_exit(fn ->
+        case prior do
+          {:ok, v} -> Application.put_env(:autonomous, key, v)
+          :error -> Application.delete_env(:autonomous, key)
+        end
+      end)
+    end
+
+    prior_limit = Application.fetch_env(:autonomous, :implement_no_progress_limit)
+    Application.put_env(:autonomous, :implement_no_progress_limit, 1)
+
+    on_exit(fn ->
+      case prior_limit do
+        {:ok, v} -> Application.put_env(:autonomous, :implement_no_progress_limit, v)
+        :error -> Application.delete_env(:autonomous, :implement_no_progress_limit)
+      end
+    end)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      send(
+        self(),
+        {:agent, ChunkRunner.run(ctx(%{pid: pid, feature: feature, worktree: worktree}))}
+      )
+    end)
+
+    assert_received {:agent, agent}
+
+    assert {:failed, {:deadline_exceeded, %Autonomous.TaskPhaseRef{title: "Setup"}, d}} =
+             agent.state.terminal_reason
+
+    # The chunk's scaled deadline: `max(Chunking.deadline_ms/2, ctx.timeout)`.
+    assert d.deadline_ms == 5_000
+    assert d.no_progress == 1
+    assert %{command: "npx playwright test", running_ms: ms} = d.running
+    assert ms > 0
+  end
+
   # 069 (issue #90): a drain stops the re-dispatch after an exhausted session. The
   # deadline cuts the stalled session; the drain latch is forced for the runner
   # process, as a real `Workers.drain/1` would set it while the session runs.

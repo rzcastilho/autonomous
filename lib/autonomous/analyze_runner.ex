@@ -531,6 +531,11 @@ defmodule Autonomous.AnalyzeRunner do
   defp remediation_failure(%{state: %{last_signals: %{session_died: %{} = d}}}, state),
     do: {:session_died, {:remediation, state.attempts_used}, d}
 
+  # 071: a remediation session cut at its deadline names the deadline and the command still
+  # running (a session death takes precedence). Same cell, same status, same retry.
+  defp remediation_failure(%{state: %{last_signals: %{deadline: %{} = d}}}, state),
+    do: {:deadline_exceeded, {:remediation, state.attempts_used}, d}
+
   defp remediation_failure(_agent, _state), do: :remediation_failed
 
   # Provenance, never budget (FR-015): recorded so an operator can see what was

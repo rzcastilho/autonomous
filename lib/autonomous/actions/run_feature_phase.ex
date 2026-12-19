@@ -154,6 +154,8 @@ defmodule Autonomous.Actions.RunFeaturePhase do
       |> put_artifact_absent_at_start(artifact_absent?)
       |> PhaseResult.reset_background(Map.get(state, :last_signals))
       |> PhaseResult.reset_session_died(Map.get(state, :last_signals))
+      |> PhaseResult.put_deadline(result)
+      |> PhaseResult.reset_deadline(Map.get(state, :last_signals))
 
     {amount, kind} = Cost.for_phase(phase, result)
     record_cost(state.ledger, amount, kind)

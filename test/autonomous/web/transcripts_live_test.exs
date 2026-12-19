@@ -640,6 +640,39 @@ defmodule Autonomous.Web.TranscriptsLiveTest do
     assert html =~ "deadline exceeded"
   end
 
+  test "071: a deadline-cut file names the command still running, from the file alone", %{
+    conn: conn,
+    repo: repo
+  } do
+    identity = %ConversationIdentity{
+      repo_id: "o:repo",
+      run_id: "r000001",
+      feature_id: "c9",
+      phase: :plan,
+      ordinal: 1,
+      kind: :phase,
+      transcript_root: transcript_root(repo)
+    }
+
+    {:ok, handle, _} = Conversation.open(identity, RunRequest.new!(%{prompt: "p", model: "opus"}))
+
+    Autonomous.ConversationEvents.feed(handle.pid, [
+      Autonomous.ConversationEvents.tool_call("t1", "Bash", %{}),
+      Autonomous.ConversationEvents.tool_input("t1", %{"command" => "npx playwright test"})
+    ])
+
+    ref =
+      Conversation.close(handle, %PhaseResult{status: :error, subtype: "orchestrator_deadline"})
+
+    run_id = seed_run(repo, [{"c9", :plan, nil, %{conversations: [ref]}}])
+
+    {:ok, view, html} = live(conn, "/transcripts?run_id=#{run_id}&feature=c9&attempt=0")
+
+    assert has_element?(view, ~s([data-kind="tool_call"][data-unfinished="true"]))
+    assert html =~ "deadline exceeded · last command still running for"
+    assert html =~ "npx playwright test"
+  end
+
   test "listings do no conversation file I/O (FR-021)", %{conn: conn, repo: repo} do
     ref = record_conversation(repo, "c8", 1, @ok)
     run_id = seed_run(repo, [{"c8", :plan, "b", %{conversations: [ref]}}])

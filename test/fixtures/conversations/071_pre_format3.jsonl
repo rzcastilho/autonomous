@@ -1,0 +1,8 @@
+{"format": "speckit.conversation", "version": 3, "conversation_id": "implement-1-071", "opened_at": "2026-12-19T14:00:00Z", "run_id": "r000001", "feature_id": "071", "phase": "implement", "ordinal": 1}
+{"seq": 0, "at": "2026-12-19T14:00:00.000Z", "kind": "start", "body": {"run_id": "r000001", "feature_id": "071", "phase": "implement", "model": "opus", "prompt": "Implement feature 071."}}
+{"seq": 1, "at": "2026-12-19T14:00:01.000Z", "kind": "text", "body": {"text": "Running the tests."}}
+{"seq": 2, "at": "2026-12-19T14:00:02.000Z", "kind": "tool_call", "body": {"call_id": "c1", "name": "Bash", "input": {}, "title": "Bash", "kind": "execute"}}
+{"seq": 3, "at": "2026-12-19T14:00:03.000Z", "kind": "tool_result", "body": {"call_id": "c1", "output": "a.txt\nb.txt", "is_error": false}}
+{"seq": 4, "at": "2026-12-19T14:00:04.000Z", "kind": "tool_call", "body": {"call_id": "c2", "name": "Bash", "input": {}, "title": "Bash", "kind": "execute"}}
+{"seq": 5, "at": "2026-12-19T14:00:05.000Z", "kind": "usage", "body": {"input_tokens": 120, "output_tokens": 45}}
+{"seq": 6, "at": "2026-12-19T14:45:00.000Z", "kind": "end", "body": {"outcome": "deadline_exceeded", "status": "deadline", "session_id": "s1", "drain_requested": false, "tokens": {"input_tokens": 120, "output_tokens": 45}}}

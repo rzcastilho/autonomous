@@ -3,9 +3,14 @@ defmodule Autonomous.Init.RequestTest do
 
   alias Autonomous.{Config, PhaseRequest, Prompts}
 
+  # The clock is pinned (071): every prompt ends with the session budget block.
+  @now ~U[2026-12-19 14:52:30Z]
+
   defp build(opts \\ []) do
-    PhaseRequest.build_init(Keyword.merge([cwd: "/wt/init", attempt: 1], opts))
+    PhaseRequest.build_init(Keyword.merge([cwd: "/wt/init", attempt: 1, now: @now], opts))
   end
+
+  defp without_budget(prompt), do: Regex.replace(~r/\n\n---\nTime budget:.*\z/s, prompt, "")
 
   test "uses the :init model and the worktree as cwd" do
     request = build()
@@ -33,14 +38,23 @@ defmodule Autonomous.Init.RequestTest do
         do: refute(Map.has_key?(request, key))
   end
 
-  test "the attempt 1 prompt is the init pack, the schema and the headless rule" do
+  test "the attempt 1 prompt is the init pack, the schema, the headless rule and the budget" do
     expected =
       Prompts.load("init") <>
         "\n\n---\n" <>
         Prompts.load("init_schema") <>
         "\n\n---\n" <> String.trim_trailing(Prompts.render("headless_rule"))
 
-    assert build().prompt == expected
+    assert without_budget(build().prompt) == expected
+
+    assert String.ends_with?(
+             build(deadline_ms: 3_000_000).prompt,
+             "\n\n---\nTime budget: this session is stopped at 2026-12-19 15:42 UTC " <>
+               "(50 min from its start).\n" <>
+               "Plan your work so that it is finished, and its report or artifact written, " <>
+               "before then.\n" <>
+               "Never start a command that cannot finish before 2026-12-19 15:42 UTC."
+           )
   end
 
   test "the prompt carries nothing derived from the options" do
@@ -68,7 +82,10 @@ defmodule Autonomous.Init.RequestTest do
           "```\ncheck 2 (file validates) failed:\nbad key\n```"
         )
 
-      assert retry().prompt == build().prompt <> "\n\n---\n" <> expected_tail
+      assert without_budget(retry().prompt) ==
+               without_budget(build().prompt) <> "\n\n---\n" <> expected_tail
+
+      assert retry().prompt =~ "Time budget:"
       refute retry().prompt =~ "{{"
     end
 

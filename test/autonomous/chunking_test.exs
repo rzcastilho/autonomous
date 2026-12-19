@@ -1006,4 +1006,76 @@ defmodule Autonomous.ChunkingTest do
                })
     end
   end
+
+  # ---- feature 071 — row 4 names the deadline when the last session was cut ---------
+
+  describe "row 4 with a :deadline signal (071)" do
+    @cut %{deadline_ms: 3_000_000, running: %{name: "Bash", command: "mix test", running_ms: 9}}
+
+    test "the stuck streak fails as deadline_exceeded carrying the no-progress limit" do
+      limit = Config.implement_no_progress_limit()
+      state = Chunking.start(five_phase_plan())
+      {:dispatch, {:task_phase, _tp1}, state1} = Chunking.next(state, %{})
+      {_scopes, brink} = fold_no_progress_to_brink(state1)
+
+      assert {:failed, {:deadline_exceeded, ref, d}, _state} =
+               Chunking.next(brink, %{outcome: :exhausted, progress?: false, deadline: @cut})
+
+      assert ref == %TaskPhaseRef{ordinal: 1, number: "1", title: "Phase 1"}
+      assert d == Map.put(@cut, :no_progress, limit)
+    end
+
+    test "same condition and moment as without the signal; the state is identical" do
+      state = Chunking.start(five_phase_plan())
+      {:dispatch, {:task_phase, _tp1}, state1} = Chunking.next(state, %{})
+      {_scopes, brink} = fold_no_progress_to_brink(state1)
+
+      assert {:failed, {:stuck_task_phase, _, _}, plain} =
+               Chunking.next(brink, %{outcome: :exhausted, progress?: false})
+
+      assert {:failed, {:deadline_exceeded, _, _}, cut} =
+               Chunking.next(brink, %{outcome: :exhausted, progress?: false, deadline: @cut})
+
+      assert plain == cut
+    end
+
+    test "before the limit the signal changes nothing: the scope is re-dispatched" do
+      state = Chunking.start(five_phase_plan())
+      {:dispatch, {:task_phase, tp1}, state1} = Chunking.next(state, %{})
+
+      signals = %{outcome: :exhausted, progress?: false}
+
+      assert Chunking.next(state1, Map.put(signals, :deadline, @cut)) ==
+               Chunking.next(state1, signals)
+
+      assert {:dispatch, {:task_phase, ^tp1}, _} = Chunking.next(state1, signals)
+    end
+
+    test "a cleared (nil) deadline is the pre-071 reason" do
+      state = Chunking.start(five_phase_plan())
+      {:dispatch, {:task_phase, _}, state1} = Chunking.next(state, %{})
+      {_scopes, brink} = fold_no_progress_to_brink(state1)
+
+      assert {:failed, {:stuck_task_phase, _, _}, _} =
+               Chunking.next(brink, %{outcome: :exhausted, progress?: false, deadline: nil})
+    end
+
+    test "progress with the signal still continues, never fails" do
+      state = Chunking.start(five_phase_plan())
+      {:dispatch, {:task_phase, _}, state1} = Chunking.next(state, %{})
+
+      assert {:dispatch, _, _} =
+               Chunking.next(state1, %{outcome: :exhausted, progress?: true, deadline: @cut})
+    end
+
+    test "failure_sentence/1 renders the deadline reason" do
+      ref = %TaskPhaseRef{ordinal: 3, number: "3", title: "Polish"}
+      d = Map.put(@cut, :no_progress, 2)
+
+      assert Chunking.failure_sentence({:deadline_exceeded, ref, d}) ==
+               ~s(task-phase 3 "Polish" deadline exceeded after 50 min ) <>
+                 "(last command still running for <1 min: mix test); " <>
+                 "no progress in 2 consecutive sessions"
+    end
+  end
 end

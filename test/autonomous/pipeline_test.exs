@@ -717,4 +717,58 @@ defmodule Autonomous.PipelineTest do
       assert_raise FunctionClauseError, fn -> Pipeline.next(phase, :ok, %{}) end
     end
   end
+
+  describe "deadline gate (071)" do
+    @cut %{deadline_ms: 3_000_000, running: %{name: "Bash", command: "mix test", running_ms: 1}}
+    @dead %{kind: :ended_early, excerpt: "boom"}
+
+    test "a cut session fails the phase naming the deadline, whatever the phase" do
+      for phase <- Pipeline.phases() do
+        assert Pipeline.next(phase, :error, %{deadline: @cut}) ==
+                 {:failed, {:deadline_exceeded, phase, @cut}}
+      end
+
+      for phase <- Pipeline.phases(:bugfix) do
+        assert Pipeline.session_gate(phase, :error, %{deadline: @cut}) ==
+                 {:failed, {:deadline_exceeded, phase, @cut}}
+      end
+    end
+
+    test "without the signal, or with it cleared, the error cell is unchanged" do
+      assert Pipeline.next(:plan, :error, %{}) == {:failed, {:plan, :error}}
+      assert Pipeline.next(:plan, :error, %{deadline: nil}) == {:failed, {:plan, :error}}
+    end
+
+    test "precedence: dependencies, drift and death beat the deadline; it beats the rest" do
+      drift = %{expected: "a", observed: "b"}
+
+      assert {:escalated, _} =
+               Pipeline.next(:implement, :error, %{deadline: @cut, missing_dependencies: ["x"]})
+
+      assert Pipeline.next(:plan, :error, %{deadline: @cut, branch_drift: drift}) ==
+               {:failed, {:branch_drift, :plan, drift}}
+
+      assert Pipeline.next(:plan, :error, %{deadline: @cut, session_died: @dead}) ==
+               {:failed, {:session_died, :plan, @dead}}
+
+      assert Pipeline.next(:plan, :error, %{
+               deadline: @cut,
+               backgrounded: ["mix test"],
+               outstanding_work?: true,
+               missing_artifact: "plan.md"
+             }) == {:failed, {:deadline_exceeded, :plan, @cut}}
+    end
+
+    test "session_gate/3 reaches bugfix phases through the same clause" do
+      assert Pipeline.session_gate(:test, :error, %{deadline: @cut}) ==
+               {:failed, {:deadline_exceeded, :test, @cut}}
+
+      assert Pipeline.session_gate(:test, :error, %{deadline: @cut, session_died: @dead}) ==
+               {:failed, {:session_died, :test, @dead}}
+    end
+
+    test "an ok session never reads the deadline" do
+      assert Pipeline.session_gate(:test, :ok, %{deadline: @cut}) == nil
+    end
+  end
 end

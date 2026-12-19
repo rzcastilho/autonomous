@@ -38,6 +38,28 @@ defmodule Autonomous.PhaseResultTest do
     assert r.event_count == 8
   end
 
+  test "a tool_input event (feature 071) is ignored by the fold" do
+    base = [
+      ev(:tool_call, %{"name" => "Bash", "input" => %{}, "call_id" => "t1"}, "s"),
+      ev(:tool_result, %{"output" => "ok", "call_id" => "t1", "is_error" => false}, "s"),
+      ev(:session_completed, %{"result" => "R", "is_error" => false}, "s")
+    ]
+
+    with_input =
+      List.insert_at(
+        base,
+        1,
+        ev(:tool_input, %{"call_id" => "t1", "input" => %{"command" => "ls"}}, "s")
+      )
+
+    a = PhaseResult.reduce(base)
+    b = PhaseResult.reduce(with_input)
+
+    assert b.tool_events == a.tool_events
+    assert b.status == a.status
+    assert b.final_text == a.final_text
+  end
+
   test "falls back to concatenated deltas when no completed result text" do
     events = [
       ev(:output_text_delta, %{"text" => "a"}, "s"),
@@ -454,6 +476,57 @@ defmodule Autonomous.PhaseResultTest do
     test "field defaults to nil" do
       assert %PhaseResult{}.untrusted_workspace == nil
       assert PhaseResult.reduce([]).untrusted_workspace == nil
+    end
+  end
+
+  describe "deadline (feature 071)" do
+    @running %{name: "Bash", command: "sleep 5", running_ms: 4_000}
+
+    test "deadline_exceeded/3 carries the deadline and the command still running" do
+      r = PhaseResult.deadline_exceeded(%PhaseResult{session_id: "s"}, 60_000, @running)
+
+      assert r.deadline == %{deadline_ms: 60_000, running: @running}
+      assert r.status == :error
+      assert r.subtype == "orchestrator_deadline"
+      assert r.error == {:deadline_exceeded, 60_000}
+      assert r.session_id == "s"
+      assert PhaseResult.exhausted?(r)
+      assert PhaseResult.deadline_exceeded?(r)
+    end
+
+    test "deadline_exceeded/2 and /3 with nil name no running command" do
+      assert PhaseResult.deadline_exceeded(nil, 1_000).deadline ==
+               %{deadline_ms: 1_000, running: nil}
+
+      assert PhaseResult.deadline_exceeded(nil, 1_000, nil) ==
+               PhaseResult.deadline_exceeded(nil, 1_000)
+    end
+
+    test "a result that was not cut has no deadline" do
+      assert %PhaseResult{}.deadline == nil
+      assert PhaseResult.reduce([]).deadline == nil
+    end
+
+    test "put_deadline/2 adds the signal only for a cut result" do
+      cut = PhaseResult.deadline_exceeded(nil, 5_000, @running)
+
+      assert PhaseResult.put_deadline(%{a: 1}, cut) ==
+               %{a: 1, deadline: %{deadline_ms: 5_000, running: @running}}
+
+      assert PhaseResult.put_deadline(%{a: 1}, %PhaseResult{status: :error}) == %{a: 1}
+      assert PhaseResult.put_deadline(%{a: 1}, nil) == %{a: 1}
+    end
+
+    test "reset_deadline/2 clears a stale deadline a retry would inherit" do
+      stale = %{deadline: %{deadline_ms: 1, running: nil}}
+
+      assert PhaseResult.reset_deadline(%{}, stale) == %{deadline: nil}
+
+      assert PhaseResult.reset_deadline(%{deadline: %{deadline_ms: 2}}, stale) ==
+               %{deadline: %{deadline_ms: 2}}
+
+      assert PhaseResult.reset_deadline(%{}, %{}) == %{}
+      assert PhaseResult.reset_deadline(%{}, nil) == %{}
     end
   end
 end

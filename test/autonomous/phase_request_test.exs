@@ -20,6 +20,10 @@ defmodule Autonomous.PhaseRequestTest do
     }
   end
 
+  # 071: every prompt ends with the session budget block, whose end time depends on the clock.
+  # Tests that compare prompts byte for byte compare them without it.
+  defp without_budget(prompt), do: Regex.replace(~r/\n\n---\nTime budget:.*\z/s, prompt, "")
+
   test "specify: slash command + breakdown ref, sonnet model" do
     r = PhaseRequest.build(feature(), :specify)
     assert String.starts_with?(r.prompt, "/speckit-specify")
@@ -92,7 +96,7 @@ defmodule Autonomous.PhaseRequestTest do
   end
 
   test "tasks and plan use their slash commands" do
-    assert PhaseRequest.build(feature(), :tasks).prompt == "/speckit-tasks"
+    assert without_budget(PhaseRequest.build(feature(), :tasks).prompt) == "/speckit-tasks"
 
     # Config ships a default plan_stack, so clear it for the no-stack assertion —
     # restoring the original so we don't pollute other tests' view of :plan_stack.
@@ -138,8 +142,9 @@ defmodule Autonomous.PhaseRequestTest do
     base = PhaseRequest.build(feature(), :implement)
     r = PhaseRequest.build(feature(), :implement, resume_prompt: "resolved: use integer cents")
 
-    assert r.prompt ==
-             base.prompt <> "\n\n---\nOperator guidance (resume): resolved: use integer cents"
+    assert without_budget(r.prompt) ==
+             without_budget(base.prompt) <>
+               "\n\n---\nOperator guidance (resume): resolved: use integer cents"
   end
 
   test "resume_prompt: blank/absent guidance leaves the prompt byte-identical" do
@@ -177,8 +182,8 @@ defmodule Autonomous.PhaseRequestTest do
           clarify_answers: "---\nOperator answers (authoritative, round 1):\nAnswer text\n"
         )
 
-      assert r.prompt ==
-               base.prompt <>
+      assert without_budget(r.prompt) ==
+               without_budget(base.prompt) <>
                  "\n\n---\nOperator guidance (resume): operator note" <>
                  "\n\n---\nOperator answers (authoritative, round 1):\nAnswer text\n"
     end
@@ -347,7 +352,8 @@ defmodule Autonomous.PhaseRequestTest do
       {before_note, _note} = String.split(r.prompt, "\n\n---\nRetry note:") |> List.to_tuple()
       assert before_note =~ "Operator guidance (resume): use the fast path"
       assert before_note =~ "Operator answers: yes"
-      assert String.ends_with?(r.prompt, "- mix test")
+      # 071: the budget block is the very last block; the note is the last before it.
+      assert String.ends_with?(without_budget(r.prompt), "- mix test")
     end
 
     test "each command is truncated to 200 chars" do
@@ -459,13 +465,15 @@ defmodule Autonomous.PhaseRequestTest do
           ] do
         off = PhaseRequest.build(feature(), :implement, container_engine: false, scope: scope)
         on = PhaseRequest.build(feature(), :implement, container_engine: true, scope: scope)
-        assert on.prompt == off.prompt <> note
+        assert without_budget(on.prompt) == without_budget(off.prompt) <> note
       end
 
       off = PhaseRequest.build(feature(), :converge, container_engine: false)
 
-      assert PhaseRequest.build(feature(), :converge, container_engine: true).prompt ==
-               off.prompt <> note
+      assert without_budget(
+               PhaseRequest.build(feature(), :converge, container_engine: true).prompt
+             ) ==
+               without_budget(off.prompt) <> note
 
       for phase <- @all_phases -- [:implement, :converge] do
         assert PhaseRequest.build(feature(), phase, container_engine: true).prompt ==
@@ -866,6 +874,130 @@ defmodule Autonomous.PhaseRequestTest do
       assert PhaseRequest.build(bug_feature(), :review).model == "opus"
       assert PhaseRequest.build(bug_feature(), :fix).model == "sonnet"
       assert PhaseRequest.build(bug_feature(), :test).model == "sonnet"
+    end
+  end
+
+  describe "session time budget (071)" do
+    @now ~U[2026-12-19 14:52:30Z]
+    @budget_block "---\nTime budget: this session is stopped at 2026-12-19 15:42 UTC " <>
+                    "(50 min from its start).\n" <>
+                    "Plan your work so that it is finished, and its report or artifact written, " <>
+                    "before then.\n" <>
+                    "Never start a command that cannot finish before 2026-12-19 15:42 UTC."
+
+    defp budgeted(builder_result), do: builder_result.prompt
+
+    defp builders(opts) do
+      opts = [now: @now, deadline_ms: 3_000_000] ++ opts
+      task_phase = %TaskPhase{number: 1, title: "Setup", tasks: []}
+
+      [
+        specify: PhaseRequest.build(feature(), :specify, opts),
+        plan: PhaseRequest.build(feature(), :plan, opts),
+        analyze: PhaseRequest.build(feature(), :analyze, opts),
+        implement: PhaseRequest.build(feature(), :implement, opts),
+        chunk:
+          PhaseRequest.build(feature(), :implement, [scope: {:task_phase, task_phase}] ++ opts),
+        converge: PhaseRequest.build(feature(), :converge, opts),
+        describe: PhaseRequest.build(feature(), :describe, opts),
+        assess: PhaseRequest.build(bug(), :assess, opts),
+        review: PhaseRequest.build(bug(), :review, opts),
+        fix: PhaseRequest.build(bug(), :fix, opts),
+        test: PhaseRequest.build(bug(), :test, opts),
+        remediation:
+          PhaseRequest.build_remediation(feature(), "sonnet", [prompt: "fix it"] ++ opts),
+        init: PhaseRequest.build_init([cwd: "/wt/init"] ++ opts)
+      ]
+    end
+
+    defp bug,
+      do: %Feature{
+        id: "014",
+        number: 14,
+        spec_number: 14,
+        slug: "login-timeout",
+        path: "/abs/docs/breakdown/014-login-timeout.md",
+        workflow: :bugfix
+      }
+
+    test "every builder's prompt ends with the budget block, end time floored to the minute" do
+      for {name, request} <- builders([]) do
+        assert String.ends_with?(budgeted(request), @budget_block), "#{name} does not end with it"
+      end
+    end
+
+    test "the block comes after resume, clarify answers and the background-retry note" do
+      request =
+        PhaseRequest.build(feature(), :plan,
+          now: @now,
+          deadline_ms: 3_000_000,
+          resume_prompt: "carry on",
+          clarify_answers: "---\nOperator answers: yes",
+          background_retry: ["npm run test:e2e"]
+        )
+
+      assert String.ends_with?(request.prompt, @budget_block)
+      {before, _} = :binary.match(request.prompt, "Operator guidance (resume)")
+      {answers, _} = :binary.match(request.prompt, "Operator answers: yes")
+      {retry, _} = :binary.match(request.prompt, "Retry note")
+      {budget, _} = :binary.match(request.prompt, "Time budget:")
+      assert before < answers and answers < retry and retry < budget
+    end
+
+    test "a chunk states its own (scaled) deadline" do
+      task_phase = %TaskPhase{number: 2, title: "Core", tasks: []}
+
+      request =
+        PhaseRequest.build(feature(), :implement,
+          scope: {:task_phase, task_phase},
+          now: @now,
+          deadline_ms: 5_400_000
+        )
+
+      assert request.deadline_ms == 5_400_000
+      assert request.prompt =~ "stopped at 2026-12-19 16:22 UTC (90 min from its start)"
+    end
+
+    test "with no :deadline_ms the budget is the configured phase timeout" do
+      request = PhaseRequest.build(feature(), :plan, now: @now)
+      minutes = div(Autonomous.Config.phase_timeout(), 60_000)
+
+      assert request.prompt =~ "(#{minutes} min from its start)"
+    end
+
+    test "a deadline under one minute reads <1" do
+      request = PhaseRequest.build(feature(), :plan, now: @now, deadline_ms: 30_000)
+
+      assert request.prompt =~ "(<1 min from its start)"
+      assert request.prompt =~ "stopped at 2026-12-19 14:53 UTC"
+    end
+
+    test "the end time is computed in UTC across a day boundary" do
+      request =
+        PhaseRequest.build(feature(), :plan,
+          now: ~U[2026-12-19 23:50:00Z],
+          deadline_ms: 3_000_000
+        )
+
+      assert request.prompt =~ "2026-12-20 00:40 UTC"
+    end
+
+    test "the launch env is unchanged by the budget (FR-018)" do
+      a = PhaseRequest.build(feature(), :implement, now: @now, deadline_ms: 3_000_000)
+
+      b =
+        PhaseRequest.build(feature(), :implement,
+          now: ~U[2030-01-01 00:00:00Z],
+          deadline_ms: 3_000_000
+        )
+
+      assert Map.take(a.env, ["BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"]) == %{
+               "BASH_DEFAULT_TIMEOUT_MS" => "1800000",
+               "BASH_MAX_TIMEOUT_MS" => "2700000"
+             }
+
+      assert a.env == b.env
+      assert a.deadline_ms == 3_000_000
     end
   end
 end

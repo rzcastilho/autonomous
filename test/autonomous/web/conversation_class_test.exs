@@ -8,6 +8,11 @@ defmodule Autonomous.Web.ConversationClassTest do
   defp sys(sub, data \\ %{}), do: c(:system, %{"subtype" => sub, "data" => data})
   defp oth(type), do: c(:other, %{"raw" => %{"type" => type}})
 
+  test "a tool_input (feature 071) is a signal with no row of its own" do
+    assert %{placement: :signal} = c(:tool_input, %{"call_id" => "c", "input" => %{}})
+    refute ConversationClass.visible?(c(:tool_input, %{}), false)
+  end
+
   test "table rows" do
     assert %{placement: :row_signal, row_class: :divider, fold: :open} = c(:start, %{})
     assert %{placement: :row, row_class: :context, fold: :line} = c(:prompt, %{})

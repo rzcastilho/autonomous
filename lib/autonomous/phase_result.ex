@@ -46,12 +46,13 @@ defmodule Autonomous.PhaseResult do
             model: nil,
             cost_kind: nil,
             harness: nil,
-            checks: @all_checks
+            checks: @all_checks,
+            deadline: nil
 
   @type tool_event :: %{kind: :call | :result, payload: map()}
 
   # `subtype` of a session the orchestrator cut at its own deadline
-  # (`deadline_exceeded/2`) — namespaced so it can never collide with a subtype
+  # (`deadline_exceeded/3`) — namespaced so it can never collide with a subtype
   # the harness itself emits (`error_max_turns`, …).
   @deadline_subtype "orchestrator_deadline"
 
@@ -74,7 +75,15 @@ defmodule Autonomous.PhaseResult do
           model: String.t() | nil,
           cost_kind: :actual | :tokens | :estimate | nil,
           harness: String.t() | nil,
-          checks: [atom()]
+          checks: [atom()],
+          deadline: deadline() | nil
+        }
+
+  # Feature 071: set only by `deadline_exceeded/3` — the deadline the session was cut at and
+  # the command it was still running (`nil` when no call was open or its input was unknown).
+  @type deadline :: %{
+          deadline_ms: pos_integer(),
+          running: Autonomous.RunningCalls.running() | nil
         }
 
   @type tokens :: %{
@@ -192,9 +201,14 @@ defmodule Autonomous.PhaseResult do
   orchestrator's own `subtype`, and `error: {:deadline_exceeded, ms}`. Cost,
   session id, tool events and text seen before the cut are preserved so the
   Ledger and the transcript still account for the partial session.
+
+  Feature 071: `running` is the command the session was still running when it was cut
+  (`RunningCalls.last/2`), or `nil`. It travels in `deadline`, which `put_deadline/2` turns
+  into the `:deadline` gate signal.
   """
-  @spec deadline_exceeded(t() | nil, pos_integer()) :: t()
-  def deadline_exceeded(partial, deadline_ms) do
+  @spec deadline_exceeded(t() | nil, pos_integer(), Autonomous.RunningCalls.running() | nil) ::
+          t()
+  def deadline_exceeded(partial, deadline_ms, running \\ nil) do
     base = partial || %__MODULE__{}
 
     %{
@@ -202,12 +216,34 @@ defmodule Autonomous.PhaseResult do
       | status: :error,
         subtype: @deadline_subtype,
         error: {:deadline_exceeded, deadline_ms},
+        deadline: %{deadline_ms: deadline_ms, running: running},
         final_text:
           String.trim(
             (base.final_text || "") <>
               "\n\n[orchestrator] session cut at its #{div(deadline_ms, 60_000)} min deadline"
           )
     }
+  end
+
+  @doc """
+  Add the `:deadline` gate signal (feature 071) to `signals` when `result` was cut at its
+  deadline; `signals` is returned untouched otherwise, so a phase's own signals are kept.
+  """
+  @spec put_deadline(map(), t() | nil) :: map()
+  def put_deadline(signals, %__MODULE__{deadline: %{} = d}), do: Map.put(signals, :deadline, d)
+  def put_deadline(signals, _result), do: signals
+
+  @doc """
+  Counterpart of `reset_session_died/2` for the `:deadline` signal (071). `last_signals` is
+  deep-merged into agent state, so a retry that was *not* cut would otherwise inherit the
+  previous attempt's deadline and be failed with the first attempt's reason.
+  """
+  @spec reset_deadline(map(), map() | nil) :: map()
+  def reset_deadline(signals, previous) do
+    case {Map.has_key?(signals, :deadline), Map.get(previous || %{}, :deadline)} do
+      {false, %{} = _stale} -> Map.put(signals, :deadline, nil)
+      _ -> signals
+    end
   end
 
   @doc """

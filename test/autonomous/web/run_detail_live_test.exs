@@ -1136,4 +1136,55 @@ defmodule Autonomous.Web.RunDetailLiveTest do
 
     assert first < second
   end
+
+  describe "071: deadline end reason" do
+    defp deadline_run(repo_id, reason) do
+      {:ok, run_id} =
+        Writer.open_run(repo_id, %{
+          features: [
+            %{
+              feature_id: "015",
+              slug: "slow-suite",
+              path: "specs/015",
+              number: 15,
+              group: :ad_hoc,
+              created_at: DateTime.utc_now(),
+              workflow: :bugfix
+            }
+          ],
+          settings: %{},
+          scope: :ad_hoc,
+          layout: %{}
+        })
+
+      :ok = Writer.record_feature_terminal({repo_id, run_id}, "015", :failed, reason, [])
+      run_id
+    end
+
+    test "names the deadline and the command still running", %{conn: conn, repo_id: repo_id} do
+      reason =
+        {:deadline_exceeded, :test,
+         %{
+           deadline_ms: 3_000_000,
+           running: %{name: "Bash", command: "npx playwright test", running_ms: 2_400_000}
+         }}
+
+      run_id = deadline_run(repo_id, reason)
+      {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+
+      assert html =~
+               "test deadline exceeded after 50 min " <>
+                 "(last command still running for 40 min: npx playwright test)"
+
+      refute html =~ "{:deadline_exceeded"
+    end
+
+    test "a pre-071 record renders its old text", %{conn: conn, repo_id: repo_id} do
+      run_id = deadline_run(repo_id, {:test, :error})
+      {:ok, _view, html} = live(conn, "/runs/#{run_id}")
+
+      assert html =~ "{:test, :error}"
+      refute html =~ "deadline exceeded after"
+    end
+  end
 end

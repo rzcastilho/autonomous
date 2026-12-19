@@ -143,6 +143,22 @@ defmodule Autonomous.FakeAcp do
 
   def scenario(:stall, _opts), do: session([%{text: "starting"}], stall: true)
 
+  # Feature 071: a Bash call whose input arrives on the update and whose result never does,
+  # then the session stalls until the deadline cuts it. `:before` steps run first (e.g. a
+  # `write_file` draft), `:command` is the running command.
+  def scenario(:running_call, opts) do
+    command = Keyword.get(opts, :command, "sleep 600")
+    before = Keyword.get(opts, :before, [])
+
+    session(
+      before ++
+        [
+          %{tool_call: %{id: "run-1", name: "Bash", kind: "execute", input: %{command: command}}}
+        ],
+      stall: true
+    )
+  end
+
   def scenario(:priced_tokens, _opts) do
     session([
       %{text: "done"},

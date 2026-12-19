@@ -12,8 +12,12 @@ defmodule Autonomous.Web.ConversationRows do
     `tool_use_id`): the call block is re-emitted under the same key, so a
     LiveView stream replaces it in place and parallel calls keep call order. A
     result whose call is not in the context is a standalone `:result` block.
+  * A `tool_input` entry (feature 071) replaces the body and `Tool(summary)` of its call
+    block, which is re-emitted under the same key; one for a call not in view is ignored.
   * A call with no result when the session's `:end` entry arrives is tagged
-    `unfinished?` — the shape a deadline cut leaves behind.
+    `unfinished?` — the shape a deadline cut leaves behind. A call the `end` entry lists in
+    `running` (071) also carries `running_at_end?: true`; one whose block is not in view
+    becomes a marker row. A pre-071 file has neither, so it renders as before.
   * A body over #{40} lines or #{4_000} chars is shown truncated with
     `omitted: %{lines:, chars:}`; the underlying entry is never changed, and
     `expand/2` renders it whole.
@@ -29,7 +33,7 @@ defmodule Autonomous.Web.ConversationRows do
   unfinished and that therefore need re-inserting.
   """
 
-  alias Autonomous.{ConversationEntry, ConversationOutcome, Report}
+  alias Autonomous.{ConversationEntry, ConversationOutcome, DeadlineOutcome, Report}
   alias Autonomous.Web.{ConversationClass, ToolSummary}
 
   @max_lines 40
@@ -128,6 +132,21 @@ defmodule Autonomous.Web.ConversationRows do
 
   # ---- per entry ----------------------------------------------------------
 
+  # Feature 071: a `tool_input` has no row; it replaces the body and summary of the call
+  # block it belongs to, which is re-emitted under its key (like a paired result). With
+  # `frames=all` the entry also shows as a raw frame.
+  defp one(%ConversationEntry{kind: :tool_input} = e, ctx, opts) do
+    {paired, ctx} = pair_input(e, ctx, opts)
+    c = ConversationClass.classify(e)
+
+    if ConversationClass.visible?(c, ctx.all_frames?) do
+      {raw, ctx} = build(e, c, ctx, opts)
+      {paired ++ raw, end_stderr_run(ctx, e)}
+    else
+      {paired, ctx}
+    end
+  end
+
   defp one(%ConversationEntry{} = e, ctx, opts) do
     c = ConversationClass.classify(e)
 
@@ -142,6 +161,31 @@ defmodule Autonomous.Web.ConversationRows do
   # A visible block of any other kind ends the stderr run; a notice does too.
   defp end_stderr_run(ctx, %ConversationEntry{kind: :stderr, body: %{"line" => _}}), do: ctx
   defp end_stderr_run(ctx, _e), do: %{ctx | stderr_run: nil}
+
+  defp pair_input(%ConversationEntry{body: %{"input" => input}} = e, ctx, opts)
+       when is_map(input) do
+    case Map.get(ctx.calls, call_id(e)) do
+      nil ->
+        {[], ctx}
+
+      call ->
+        {shown, omitted} =
+          if Keyword.get(opts, :expand, false),
+            do: {pretty(input), nil},
+            else: truncate(pretty(input))
+
+        call = %{
+          call
+          | body: shown,
+            omitted: omitted,
+            summary: ToolSummary.summary(call.tool_name, input)
+        }
+
+        {[call], %{ctx | calls: Map.put(ctx.calls, call.tool_use_id, call)}}
+    end
+  end
+
+  defp pair_input(_e, ctx, _opts), do: {[], ctx}
 
   defp build(%ConversationEntry{kind: :tool_call} = e, _c, ctx, opts) do
     id = call_id(e)
@@ -172,7 +216,9 @@ defmodule Autonomous.Web.ConversationRows do
         {[standalone_result(e, ctx, Keyword.get(opts, :expand, false))], ctx}
 
       call ->
-        call = %{call | result: part, unfinished?: false, flag: if(part.error?, do: :is_error)}
+        call =
+          %{call | result: part, unfinished?: false, flag: if(part.error?, do: :is_error)}
+          |> Map.delete(:running_at_end?)
 
         {[call],
          %{
@@ -206,8 +252,17 @@ defmodule Autonomous.Web.ConversationRows do
       |> raw_block(:end, "end", :mono, text)
       |> Map.merge(%{summary: text, outcome: text, chip: chip})
 
-    {stale, calls} = tag_unfinished(ctx.calls)
-    {[block], %{ctx | calls: calls, stale: stale}}
+    running = running_of(e)
+    {stale, calls} = tag_unfinished(ctx.calls, MapSet.new(running, & &1["call_id"]))
+
+    # A call the `end` entry lists as running whose block is not in view still shows once.
+    orphans =
+      running
+      |> Enum.with_index()
+      |> Enum.reject(fn {r, _i} -> Map.has_key?(ctx.calls, r["call_id"]) end)
+      |> Enum.map(fn {r, i} -> running_marker(e, r, i) end)
+
+    {orphans ++ [block], %{ctx | calls: calls, stale: stale}}
   end
 
   defp build(%ConversationEntry{kind: kind} = e, _c, ctx, opts)
@@ -403,12 +458,36 @@ defmodule Autonomous.Web.ConversationRows do
     end
   end
 
-  defp tag_unfinished(calls) do
+  # Feature 071: `end.running` (absent before 071) lists the calls still running at the end.
+  defp running_of(%ConversationEntry{body: %{"running" => list}}) when is_list(list),
+    do: Enum.filter(list, &(is_map(&1) and is_binary(&1["call_id"])))
+
+  defp running_of(_e), do: []
+
+  defp running_marker(%ConversationEntry{} = e, r, i) do
+    summary = "running at end · " <> ToolSummary.summary(r["name"], r["input"])
+
+    e
+    |> raw_block(:marker, "running at end", :mono, pretty(r))
+    |> Map.merge(%{
+      key: "entry-#{e.seq}-running-#{i}",
+      summary: summary,
+      tool_use_id: r["call_id"]
+    })
+  end
+
+  defp tag_unfinished(calls, running_ids) do
     stale =
       calls
       |> Map.values()
       |> Enum.filter(&(is_nil(&1.result) and not &1.unfinished?))
-      |> Enum.map(&%{&1 | unfinished?: true})
+      |> Enum.map(fn call ->
+        call = %{call | unfinished?: true}
+
+        if MapSet.member?(running_ids, call.tool_use_id),
+          do: Map.put(call, :running_at_end?, true),
+          else: call
+      end)
 
     {stale, Enum.reduce(stale, calls, &Map.put(&2, &1.tool_use_id, &1))}
   end
@@ -472,10 +551,41 @@ defmodule Autonomous.Web.ConversationRows do
   `SessionStatus`). Colour travels as a name only (`CoreComponents.status_class/1`).
   """
   @spec outcome(ConversationEntry.t()) :: {String.t(), String.t()}
-  def outcome(%ConversationEntry{body: body}) do
+  def outcome(%ConversationEntry{body: body} = e) do
     outcome = body["outcome"] |> to_string() |> ConversationOutcome.decode()
-    {Report.format_outcome(outcome), chip(outcome)}
+    {deadline_text(outcome, e) || Report.format_outcome(outcome), chip(outcome)}
   end
+
+  # Feature 071 (research R7): a deadline `end` that lists a running call names it, derived
+  # from the file alone (FR-008a). The most recently started call wins; M is `end.at` minus
+  # its `started_at`. With no `running` list, or an unreadable time, today's text stands.
+  defp deadline_text(:deadline_exceeded, %ConversationEntry{at: at} = e) do
+    with [_ | _] = running <- running_of(e),
+         call = Enum.max_by(running, &to_string(&1["started_at"])),
+         {:ok, ended, _} <- DateTime.from_iso8601(to_string(at)),
+         {:ok, started, _} <- DateTime.from_iso8601(to_string(call["started_at"])) do
+      ms = max(DateTime.diff(ended, started, :millisecond), 0)
+
+      "deadline exceeded · last command still running for #{DeadlineOutcome.minutes(ms)}" <>
+        running_command(call)
+    else
+      _ -> nil
+    end
+  end
+
+  defp deadline_text(_outcome, _entry), do: nil
+
+  defp running_command(%{"input" => input} = call) when is_map(input) and map_size(input) > 0 do
+    command =
+      case {call["name"], input} do
+        {"Bash", %{"command" => c}} when is_binary(c) and c != "" -> c
+        {name, input} -> ToolSummary.summary(name, input)
+      end
+
+    ": " <> DeadlineOutcome.shorten(command)
+  end
+
+  defp running_command(_call), do: ""
 
   defp chip(:completed), do: "done"
   defp chip({:backgrounded_command, _}), do: "blocked"

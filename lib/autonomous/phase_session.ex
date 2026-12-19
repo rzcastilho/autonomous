@@ -13,7 +13,7 @@ defmodule Autonomous.PhaseSession do
   session. On the deadline the parent stops the session through `Harness.stop/1`
   (SIGINT → SIGTERM → SIGKILL by the harness), the Task is given a short grace to
   fold whatever the cut stream yields (session id, cost so far, tool events), and the
-  result is marked `PhaseResult.deadline_exceeded/2`. `reduce/2` does the same for an
+  result is marked `PhaseResult.deadline_exceeded/3`. `reduce/2` does the same for an
   already-built stream (no handle to stop; the Task is shut down after the grace).
 
   **Session death (034).** The Task is started `async_nolink` under
@@ -30,7 +30,15 @@ defmodule Autonomous.PhaseSession do
 
   require Logger
 
-  alias Autonomous.{Harness, HarnessCatalog, PhaseResult, SessionExit, SessionRequest}
+  alias Autonomous.{
+    CredentialMask,
+    Harness,
+    HarnessCatalog,
+    PhaseResult,
+    RunningCalls,
+    SessionExit,
+    SessionRequest
+  }
 
   # Time granted, after the deadline, for the session to stop and the
   # cut stream to fold; and how much longer than the deadline an
@@ -138,21 +146,58 @@ defmodule Autonomous.PhaseSession do
         send(parent, {marker, :seen, new_sid})
       end
 
+      forward_tool(event, parent, marker)
+
       {[event], {true, new_sid}}
     end)
+  end
+
+  # Feature 071 (research R4): the parent learns which tool calls are open, with a monotonic
+  # stamp, so a deadline cut can name the command still running without the conversation
+  # recorder. Only what `RunningCalls` reads is sent (never a tool's output).
+  defp forward_tool(%{type: :tool_call, payload: %{"call_id" => id} = p}, parent, marker),
+    do:
+      tool_message(parent, marker, :tool_call, %{
+        "call_id" => id,
+        "name" => p["name"],
+        "input" => p["input"]
+      })
+
+  defp forward_tool(%{type: :tool_input, payload: %{"call_id" => id} = p}, parent, marker),
+    do: tool_message(parent, marker, :tool_input, %{"call_id" => id, "input" => p["input"]})
+
+  defp forward_tool(%{type: :tool_result, payload: %{"call_id" => id}}, parent, marker),
+    do: tool_message(parent, marker, :tool_result, %{"call_id" => id})
+
+  defp forward_tool(_event, _parent, _marker), do: :ok
+
+  defp tool_message(parent, marker, type, payload) do
+    send(
+      parent,
+      {marker, :tool, %{type: type, payload: payload}, System.monotonic_time(:millisecond)}
+    )
+
+    :ok
   end
 
   defp event_session_id(%{session_id: sid}) when is_binary(sid), do: sid
   defp event_session_id(_), do: nil
 
-  # What the fold Task reported before it ended: `%{started?, session_id, handle}`.
-  defp drain(marker, acc \\ %{started?: false, session_id: nil, handle: nil}) do
+  # What the fold Task reported before it ended: `%{started?, session_id, handle, calls}`.
+  # Every exit path drains, so the action process's mailbox never keeps a forwarded message.
+  defp drain(
+         marker,
+         acc \\ %{started?: false, session_id: nil, handle: nil, calls: RunningCalls.new()}
+       ) do
     receive do
       {^marker, :seen, sid} ->
         drain(marker, %{acc | started?: true, session_id: sid || acc.session_id})
 
       {^marker, :handle, handle} ->
         drain(marker, %{acc | handle: handle})
+
+      {^marker, :tool, event, at_ms} ->
+        drain(marker, %{acc | calls: RunningCalls.put(acc.calls, event, at_ms)})
     after
       0 -> acc
     end
@@ -206,6 +251,10 @@ defmodule Autonomous.PhaseSession do
   # ---- deadline cut -------------------------------------------------------
 
   defp cut(%Task{} = task, deadline_ms, seen, marker) do
+    # Snapshot the open call now: stopping the session may make the harness report the killed
+    # command's result, which would close it before we looked.
+    running = running_at_cut(seen.calls)
+
     if seen.handle, do: Harness.stop(seen.handle)
 
     # The handle may arrive between the first drain and the timeout; stop it too.
@@ -220,6 +269,19 @@ defmodule Autonomous.PhaseSession do
         _ -> nil
       end
 
-    PhaseResult.deadline_exceeded(partial, deadline_ms)
+    # Whatever the Task sent while it stopped is dropped, not left in the caller's mailbox.
+    drain(marker)
+
+    PhaseResult.deadline_exceeded(partial, deadline_ms, running)
   end
+
+  # The command is masked before it leaves this module (FR-009).
+  defp running_at_cut(calls) do
+    case RunningCalls.last(calls, System.monotonic_time(:millisecond)) do
+      nil -> nil
+      %{command: command} = running -> %{running | command: mask(command)}
+    end
+  end
+
+  defp mask(text), do: CredentialMask.mask(text, CredentialMask.pairs())
 end

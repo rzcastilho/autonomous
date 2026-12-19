@@ -183,6 +183,46 @@ defmodule Autonomous.Web.RunsLiveTest do
     assert row =~ ":critical_finding"
   end
 
+  test "071: a run parked on a deadline names the deadline in the stopped-by cell", %{
+    conn: conn,
+    repo_id: repo_id
+  } do
+    run_id = open(repo_id, ["001"])
+
+    reason =
+      {:deadline_exceeded, :implement,
+       %{
+         deadline_ms: 1_800_000,
+         running: %{name: "Bash", command: "mix test", running_ms: 61_000}
+       }}
+
+    :ok =
+      Writer.park_run({repo_id, run_id}, %{stopped_by: "001", status: :failed, reason: reason})
+
+    {:ok, _view, html} = live(conn, "/runs")
+
+    row = Regex.run(~r/<tr[^>]*data-run-row="#{run_id}".*?<\/tr>/s, html) |> hd()
+    assert row =~ "implement deadline exceeded after 30 min"
+    assert row =~ "(last command still running for 1 min: mix test)"
+  end
+
+  test "071: a run parked on a pre-071 reason keeps its old text", %{conn: conn, repo_id: repo_id} do
+    run_id = open(repo_id, ["001"])
+
+    :ok =
+      Writer.park_run({repo_id, run_id}, %{
+        stopped_by: "001",
+        status: :failed,
+        reason: {:implement, :error}
+      })
+
+    {:ok, _view, html} = live(conn, "/runs")
+
+    row = Regex.run(~r/<tr[^>]*data-run-row="#{run_id}".*?<\/tr>/s, html) |> hd()
+    assert row =~ "{:implement, :error}"
+    refute row =~ "deadline exceeded after"
+  end
+
   defp restore(key, nil), do: Application.delete_env(:autonomous, key)
   defp restore(key, v), do: Application.put_env(:autonomous, key, v)
 

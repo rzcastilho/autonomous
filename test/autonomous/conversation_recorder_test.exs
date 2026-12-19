@@ -7,6 +7,7 @@ defmodule Autonomous.ConversationRecorderTest do
     ConversationEvents,
     ConversationFile,
     ConversationIdentity,
+    FakeAcp,
     PhaseResult
   }
 
@@ -518,5 +519,191 @@ defmodule Autonomous.ConversationRecorderTest do
 
     assert ref.status in [:captured, :partial, :not_captured]
     assert ref.outcome == {:error, "CLI exited 1"}
+  end
+
+  describe "tool input and running calls (feature 071)" do
+    defp end_body(root, ref), do: root |> saved(ref) |> List.last() |> Map.fetch!(:body)
+
+    defp deadline_result,
+      do: PhaseResult.deadline_exceeded(%PhaseResult{status: :error}, 1_000)
+
+    test "a completed call has a tool_input entry between its call and its result",
+         %{identity: identity, request: request, root: root} do
+      {:ok, handle, _} = Conversation.open(identity, request)
+
+      send_events(handle.pid, [
+        ConversationEvents.tool_call("t1", "Bash", %{}),
+        ConversationEvents.tool_input("t1", %{"command" => "npx playwright test"}),
+        ConversationEvents.tool_result("t1", "ok")
+      ])
+
+      ref = Conversation.close(handle, ok_result())
+      entries = saved(root, ref)
+
+      assert Enum.map(entries, & &1.kind) == [:start, :tool_call, :tool_input, :tool_result, :end]
+
+      assert %{"call_id" => "t1", "input" => %{"command" => "npx playwright test"}} =
+               Enum.at(entries, 2).body
+
+      refute Map.has_key?(end_body(root, ref), "running")
+    end
+
+    test "a call still running at the end is in end.running with its input and started_at",
+         %{identity: identity, request: request, root: root} do
+      {:ok, handle, _} = Conversation.open(identity, request)
+
+      send_events(handle.pid, [
+        ConversationEvents.tool_call("t1", "Bash", %{}),
+        ConversationEvents.tool_input("t1", %{"command" => "npx playwright test"})
+      ])
+
+      ref = Conversation.close(handle, deadline_result())
+      entries = saved(root, ref)
+      call = Enum.find(entries, &(&1.kind == :tool_call))
+
+      assert %{"status" => "deadline", "running" => [running]} = end_body(root, ref)
+
+      assert running == %{
+               "call_id" => "t1",
+               "name" => "Bash",
+               "input" => %{"command" => "npx playwright test"},
+               "started_at" => call.at
+             }
+    end
+
+    test "end.running is ordered by started_at ascending and only lists open calls",
+         %{identity: identity, request: request, root: root} do
+      {:ok, handle, _} = Conversation.open(identity, request)
+
+      send_events(handle.pid, ConversationEvents.tool_call("a", "Bash", %{"command" => "one"}))
+      Process.sleep(5)
+      send_events(handle.pid, ConversationEvents.tool_call("b", "Bash", %{"command" => "two"}))
+      Process.sleep(5)
+      send_events(handle.pid, ConversationEvents.tool_call("c", "Bash", %{"command" => "three"}))
+      send_events(handle.pid, ConversationEvents.tool_result("b", "done"))
+
+      ref = Conversation.close(handle, deadline_result())
+      %{"running" => running} = end_body(root, ref)
+
+      assert Enum.map(running, & &1["call_id"]) == ["a", "c"]
+      starts = Enum.map(running, & &1["started_at"])
+      assert starts == Enum.sort(starts)
+    end
+
+    test "the same holds for a drain and for a session death",
+         %{identity: identity, request: request, root: root} do
+      for {result, opts} <- [
+            {ok_result(), [drain_requested: true]},
+            {%PhaseResult{status: :error, error: {:session_died, :ended_early, "x"}}, []}
+          ] do
+        identity = %{identity | ordinal: System.unique_integer([:positive])}
+        {:ok, handle, _} = Conversation.open(identity, request)
+        send_events(handle.pid, ConversationEvents.tool_call("t1", "Bash", %{"command" => "ls"}))
+        ref = Conversation.close(handle, result, opts)
+
+        assert %{"running" => [%{"call_id" => "t1", "input" => %{"command" => "ls"}}]} =
+                 end_body(root, ref)
+      end
+    end
+
+    test "a registry token in a command is masked in tool_input and end.running",
+         %{identity: identity, request: request, root: root} do
+      System.put_env("GH_TOKEN", "ghp_supersecret1234")
+      on_exit(fn -> System.delete_env("GH_TOKEN") end)
+
+      {:ok, handle, _} = Conversation.open(identity, request)
+
+      send_events(handle.pid, [
+        ConversationEvents.tool_call("t1", "Bash", %{}),
+        ConversationEvents.tool_input("t1", %{"command" => "curl -H ghp_supersecret1234 x"})
+      ])
+
+      ref = Conversation.close(handle, deadline_result())
+      contents = File.read!(ConversationFile.resolve(root, ref.path))
+
+      refute contents =~ "supersecret"
+      assert [%{"input" => %{"command" => cmd}}] = end_body(root, ref)["running"]
+      assert cmd =~ "[masked:GH_TOKEN]"
+
+      assert Enum.find(saved(root, ref), &(&1.kind == :tool_input)).body["input"]["command"] =~
+               "[masked:GH_TOKEN]"
+    end
+
+    test "recording does not change the outcome or the capture status",
+         %{identity: identity, request: request} do
+      {:ok, handle, _} = Conversation.open(identity, request)
+
+      send_events(handle.pid, [
+        ConversationEvents.tool_call("t1", "Bash", %{}),
+        ConversationEvents.tool_input("t1", %{"command" => "ls"}),
+        # an input for a call the recorder never saw is dropped, never a crash
+        ConversationEvents.tool_input("ghost", %{"command" => "x"})
+      ])
+
+      assert %ConversationRef{status: :captured, outcome: :deadline_exceeded} =
+               Conversation.close(handle, deadline_result())
+    end
+
+    test "FakeAcp: a late-input call completes and one is still running at the deadline",
+         %{identity: identity, root: root, tmp_dir: dir} do
+      on_exit(&FakeAcp.reset/0)
+
+      FakeAcp.configure(%{
+        sessions: [
+          %{
+            stop_reason: "end_turn",
+            steps: [
+              %{
+                tool_call: %{
+                  id: "c1",
+                  name: "Bash",
+                  kind: "execute",
+                  input: %{command: "echo done"}
+                }
+              },
+              %{tool_result: %{id: "c1", status: "completed", output: "done"}},
+              %{
+                tool_call: %{
+                  id: "c2",
+                  name: "Bash",
+                  kind: "execute",
+                  input: %{command: "sleep 60"}
+                }
+              },
+              %{sleep_ms: 30_000}
+            ]
+          }
+        ]
+      })
+
+      session =
+        Autonomous.SessionRequest.new!(
+          prompt: "go",
+          cwd: dir,
+          model: "sonnet",
+          env: %{},
+          deadline_ms: 2_000,
+          phase: :plan
+        )
+
+      {:ok, handle, _} = Conversation.open(identity, session)
+      result = Autonomous.PhaseSession.run(session, 2_000, recorder: handle.pid)
+      assert PhaseResult.deadline_exceeded?(result)
+      ref = Conversation.close(handle, result)
+
+      entries = saved(root, ref)
+
+      inputs =
+        for %{kind: :tool_input, body: b} <- entries, do: {b["call_id"], b["input"]["command"]}
+
+      assert {"c1", "echo done"} in inputs
+      assert {"c2", "sleep 60"} in inputs
+
+      assert %{"status" => "deadline", "running" => [%{"call_id" => "c2", "name" => "Bash"} = r]} =
+               end_body(root, ref)
+
+      assert r["input"] == %{"command" => "sleep 60"}
+      assert is_binary(r["started_at"])
+    end
   end
 end

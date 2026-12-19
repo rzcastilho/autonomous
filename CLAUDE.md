@@ -14,7 +14,7 @@ stacked sequential run over one feature at a time, and informational cost
 accounting (no budget — feature 039).
 
 Scope and history live in the numbered features under `specs/NNN-*/` (latest
-070); each section below summarizes one. The pipeline was validated end to end
+071); each section below summarizes one. The pipeline was validated end to end
 on the LedgerLite greenfield backlog (sibling target `../ledgerlite`, Python 3
 stdlib): features built with tests, the seeded clarify trap escalated with
 `## NEEDS HUMAN`, and `analyze` halted on a constitution Critical. Runs are
@@ -868,6 +868,39 @@ in `run.models` and `run.harness`. Recovery, resume and drain are per phase and 
 taken spec numbers. Store schema **v13**: `speckit_feature_run.workflow`, `speckit_phase_attempt.bugfix_attempt`,
 `speckit_checkpoint.bugfix_attempt`. Constitution 18.4.0. Opt-in real run:
 `test/integration/bugfix_contract_test.exs`. See `docs/runbook.md`, `docs/workflow.md`, `specs/070-bugfix-workflow/`.
+
+## Session deadline awareness (feature 071)
+
+A session cut at its wall clock used to leave `{phase, :error}` and no trace of what it was running (the
+r000020 post-mortem). Three changes, all additive. **Store schema stays v13; no constitution change** (18.4.0).
+
+- **Input recording.** `Harness.Events` emits a new normalized event `:tool_input` (`call_id`, merged non-empty
+  `input`) when a `tool_call_update` changes a call's input, before the terminal `:tool_result`; `PhaseResult.reduce/1`
+  ignores it. Conversation file stays format 3: a new `tool_input` entry kind (signal only, no row; `strip_binary/1`
+  then `CredentialMask`) and an optional `end.running` list (`call_id`, `name`, `input`, `started_at`, by `started_at`) for calls
+  with no result at the end. `ConversationRecorder` tracks `open_calls`. Pre-071 files render byte-identically.
+- **Deadline reason.** `RunningCalls` (pure) folds the `:tool_call|:tool_input|:tool_result` events `PhaseSession`
+  forwards from the fold Task (drained on every exit) into `last/2`; a cut puts `PhaseResult.deadline`
+  (`%{deadline_ms, running}`, via `deadline_exceeded/3`). `PhaseResult.put_deadline/2` lifts it into the `:deadline` gate
+  signal. `Pipeline.session_gate/3` order: missing dependencies, branch drift, session death, **deadline**, backgrounded,
+  outstanding work, other error, missing artifact; `Bugfix.next/3` row 0 inherits it. `Chunking.next/2` row 4 yields
+  `{:deadline_exceeded, ref, d + no_progress}` instead of `:stuck_task_phase` when the signal is set; remediation yields
+  `{:deadline_exceeded, {:remediation, n}, d}` (session death still wins). `DeadlineOutcome.describe/1` is the one
+  renderer (`Report`, Run Detail, Mission Control, Runs, Escalations, `Chunking.failure_sentence/1`);
+  `ConversationRows.outcome/1` derives the status-line sentence from the `end` entry. Status, retry and escalation
+  unchanged; the deadline still lives only in `PhaseSession.reduce/2`.
+- **Deadline-aware prompts.** `PhaseRequest` appends `priv/prompts/session_budget.md` (end time UTC floored to the minute,
+  whole minutes; `:now` pins it in tests) last in every builder including init and remediation. `headless_rule.md` drops
+  "explicit long timeout" for a one-third rule; the background retry note follows. Bugfix `assess|fix|test` get
+  `report_draft.md` (draft report early); **`analyze` is the exception** (read-only, reports in its final message, R9).
+  Shell caps (`ShellTimeouts`) untouched.
+- **Q6/Q7 (`docs/harness-contract.md`).** Q6 **workable with a limit**: the command is on the permission request's
+  `rawInput` before it runs, but read-only shell commands raise no request. Q7 **no**: `Session.steer/3` returns
+  `{:ok, turn_id}` yet the model never acts on the message. No runtime change (FR-018); remaining-time caps or a
+  wrap-up message are a later feature. Probes: `test/integration/harness_contract_test.exs`.
+
+Guards: `conversation_golden_071_test`, `deadline_outcome_test`, `running_calls_test`, `feature_runner_deadline_test`,
+`prompts_test`. See `docs/runbook.md`, `docs/harness-contract.md`, `specs/071-session-deadline-awareness/`.
 
 ## Test fixtures
 

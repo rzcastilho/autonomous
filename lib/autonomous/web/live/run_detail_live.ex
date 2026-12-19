@@ -19,6 +19,7 @@ defmodule Autonomous.Web.RunDetailLive do
 
   alias Autonomous.{
     BugfixOutcome,
+    DeadlineOutcome,
     Config,
     ConsoleProjection,
     Cost,
@@ -385,7 +386,7 @@ defmodule Autonomous.Web.RunDetailLive do
                 <dt>status</dt>
                 <dd>{f.checkpoint.status}</dd>
                 <dt>reason</dt>
-                <dd>{BugfixOutcome.describe(f.checkpoint.reason) || format_value(f.checkpoint.reason)}</dd>
+                <dd>{BugfixOutcome.describe(f.checkpoint.reason) || DeadlineOutcome.describe(f.checkpoint.reason) || format_value(f.checkpoint.reason)}</dd>
               </dl>
               <a
                 :if={diverted?(f)}
@@ -641,7 +642,7 @@ defmodule Autonomous.Web.RunDetailLive do
   defp format_reason(reason),
     do:
       PublishOutcome.describe(reason) || BugfixOutcome.describe(reason) ||
-        format_legacy_reason(reason)
+        DeadlineOutcome.describe(reason) || format_legacy_reason(reason)
 
   defp format_legacy_reason({:empty_checkpoint, phase}), do: "#{phase} committed no change"
 

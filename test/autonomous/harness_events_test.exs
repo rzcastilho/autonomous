@@ -116,7 +116,7 @@ defmodule Autonomous.HarnessEventsTest do
       assert out.payload["input"] == %{}
     end
 
-    test "non-terminal tool_result updates are dropped; the terminal one closes the call" do
+    test "non-terminal updates are dropped unless they change the input; the terminal one closes the call" do
       {out, _} =
         run([
           ev(:tool_call, %{"toolCallId" => "t1", "kind" => "execute", "rawInput" => %{}}),
@@ -133,7 +133,14 @@ defmodule Autonomous.HarnessEventsTest do
           })
         ])
 
-      assert [%{type: :tool_call}, %{type: :tool_result, payload: p}] = out
+      assert [
+               %{type: :tool_call},
+               %{
+                 type: :tool_input,
+                 payload: %{"call_id" => "t1", "input" => %{"command" => "ls"}}
+               },
+               %{type: :tool_result, payload: p}
+             ] = out
 
       assert p == %{
                "call_id" => "t1",
@@ -141,6 +148,118 @@ defmodule Autonomous.HarnessEventsTest do
                "is_error" => false,
                "input" => %{"command" => "ls"}
              }
+    end
+
+    # Feature 071, contracts/conversation-recording.md section 1.
+    test "a tool_call with an empty rawInput gives no tool_input" do
+      {out, _} = run([ev(:tool_call, %{"toolCallId" => "t1", "rawInput" => %{}})])
+      assert [%{type: :tool_call, payload: %{"input" => %{}}}] = out
+    end
+
+    test "a tool_call with a non-empty rawInput gives no tool_input" do
+      {out, _} =
+        run([ev(:tool_call, %{"toolCallId" => "t1", "rawInput" => %{"command" => "ls"}})])
+
+      assert [%{type: :tool_call, payload: %{"input" => %{"command" => "ls"}}}] = out
+    end
+
+    test "a non-terminal update that changes the merged input gives a tool_input" do
+      {out, _} =
+        run([
+          ev(:tool_call, %{"toolCallId" => "t1", "rawInput" => %{}}),
+          ev(:tool_result, %{
+            "toolCallId" => "t1",
+            "status" => "in_progress",
+            "rawInput" => %{"command" => "npx playwright test"}
+          })
+        ])
+
+      assert [
+               %{type: :tool_call},
+               %{
+                 type: :tool_input,
+                 session_id: "s1",
+                 payload: %{"call_id" => "t1", "input" => %{"command" => "npx playwright test"}}
+               }
+             ] = out
+    end
+
+    test "a non-terminal update that does not change the merged input gives nothing" do
+      upd = %{
+        "toolCallId" => "t1",
+        "status" => "in_progress",
+        "rawInput" => %{"command" => "ls"}
+      }
+
+      {out, _} =
+        run([
+          ev(:tool_call, %{"toolCallId" => "t1", "rawInput" => %{}}),
+          ev(:tool_result, upd),
+          ev(:tool_result, upd),
+          ev(:tool_result, %{"toolCallId" => "t1", "status" => "in_progress", "rawInput" => %{}})
+        ])
+
+      assert [%{type: :tool_call}, %{type: :tool_input}] = out
+    end
+
+    test "a terminal update that changes the input gives tool_input, then tool_result with it" do
+      {out, _} =
+        run([
+          ev(:tool_call, %{"toolCallId" => "t1", "rawInput" => %{}}),
+          ev(:tool_result, %{
+            "toolCallId" => "t1",
+            "status" => "completed",
+            "rawInput" => %{"command" => "ls"},
+            "rawOutput" => "a"
+          })
+        ])
+
+      assert [
+               %{type: :tool_call},
+               %{type: :tool_input, payload: %{"input" => %{"command" => "ls"}}},
+               %{type: :tool_result, payload: %{"input" => %{"command" => "ls"}}}
+             ] = out
+    end
+
+    test "a terminal update that does not change the input gives the tool_result only" do
+      {out, _} =
+        run([
+          ev(:tool_call, %{"toolCallId" => "t1", "rawInput" => %{"command" => "ls"}}),
+          ev(:tool_result, %{
+            "toolCallId" => "t1",
+            "status" => "completed",
+            "rawInput" => %{"command" => "ls"},
+            "rawOutput" => "a"
+          })
+        ])
+
+      assert [%{type: :tool_call}, %{type: :tool_result}] = out
+    end
+
+    test "with several updates the merged input grows, the last value of a key wins" do
+      {out, _} =
+        run([
+          ev(:tool_call, %{"toolCallId" => "t1", "rawInput" => %{}}),
+          ev(:tool_result, %{
+            "toolCallId" => "t1",
+            "status" => "in_progress",
+            "rawInput" => %{"command" => "a"}
+          }),
+          ev(:tool_result, %{
+            "toolCallId" => "t1",
+            "status" => "in_progress",
+            "rawInput" => %{"command" => "b", "timeout" => 5}
+          }),
+          ev(:tool_result, %{"toolCallId" => "t1", "status" => "completed", "rawOutput" => "x"})
+        ])
+
+      inputs = for %{type: :tool_input, payload: p} <- out, do: p["input"]
+      assert inputs == [%{"command" => "a"}, %{"command" => "b", "timeout" => 5}]
+
+      assert %{type: :tool_result, payload: %{"input" => %{"command" => "b", "timeout" => 5}}} =
+               List.last(out)
+
+      refute Enum.any?(inputs, &(&1 == %{}))
     end
 
     test "a failed result is an error; output falls back to the content text" do

@@ -208,5 +208,8 @@ defmodule Autonomous.Web.RunsLive do
   defp format_bytes(bytes) when bytes < 1_000_000, do: "#{div(bytes, 1000)} KB"
   defp format_bytes(bytes), do: "#{Float.round(bytes / 1_000_000, 1)} MB"
 
-  defp describe_reason(reason), do: PublishOutcome.describe(reason) || inspect(reason)
+  defp describe_reason(reason),
+    do:
+      PublishOutcome.describe(reason) || Autonomous.DeadlineOutcome.describe(reason) ||
+        inspect(reason)
 end
