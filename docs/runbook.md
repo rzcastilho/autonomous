@@ -1589,6 +1589,45 @@ with `{:session_died, phase, detail}`. A start failure costs $0.
    host (see `docs/container.md`).
 3. Re-run with `Autonomous.resume/2`.
 
+## Session cut at its deadline (071)
+
+**Symptom.** A feature fails with a reason such as
+`test deadline exceeded after 50 min (last command still running for 40 min: npx playwright test --project=chromium && …)`
+instead of the old `test: error` / `task-phase N "title" made no progress in L consecutive sessions`.
+
+**What it means.** The orchestrator cut the session at its wall clock (`Config.phase_timeout/0`, or the
+per-chunk deadline). The sentence names the phase (or task-phase / remediation attempt), the budget in
+whole minutes (`<1 min` below one), and, when a tool call had not returned, how long the most recently
+started one had been running and its command (first line, at most 120 characters, then `…`). With no
+open call it ends after the budget. A task-phase that hit its no-progress limit on a cut session adds
+`; no progress in L consecutive sessions`.
+
+**Where it shows.** The run report, Run Detail (feature reason, run stopped reason), Mission Control's
+parked banner, the Runs list and Escalations. The conversation status line (`/live`, Transcripts) shows
+`deadline exceeded · last command still running for M min: <command>`, derived from the `end` entry alone.
+
+**Reading the conversation file.**
+
+- `tool_input` entries carry a call's merged input (a call's input often arrives on later updates, so
+  the first `tool_call` has none). They add no row of their own; they fill the call block and its
+  `Tool(summary)`. Text is masked like every entry.
+- The `end` entry has `running`, present only when a call had no result at the end: `call_id`, `name`,
+  `input`, `started_at`, ordered by `started_at`. Its last item is the command the session was in.
+- Files written before 071 have neither and render as before (`deadline exceeded`, no command).
+
+**`{:deadline_exceeded, where, d}` records.** `d` is `%{deadline_ms, running, optional no_progress}`;
+`running` is `nil` or `%{name, command, running_ms}`. The term lands where `{phase, :error}`,
+`{:stuck_task_phase, …}` or `:remediation_failed` used to; records written earlier keep their old term.
+
+**Unchanged.** Terminal status, retry (`PhaseStep`, `SessionRetry.once/2`), escalation, drain rules
+(069) and shell timeouts. A session death or branch drift still takes precedence over a deadline.
+
+**Prevention.** Every session prompt ends with a budget block (end time in UTC and minutes); the headless
+note tells the model to write its report before a command that may take over a third of the time left, and
+bug-fix `assess|fix|test` write a draft report early. A draft is never read as a pass. Whether a running
+session can be told its time is running out is recorded in `docs/harness-contract.md` (Q6, Q7): a command is
+visible at permission time except for read-only ones; `Session.steer/3` is accepted but the model ignores it.
+
 ## Implement sweeps stall after a command moves to the background (032)
 
 **Symptom.** An implement chunk or sweep ends "successfully" with tasks

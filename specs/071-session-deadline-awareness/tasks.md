@@ -240,15 +240,15 @@ Single Elixir/OTP app. Source in `lib/autonomous/`, console in `lib/autonomous/w
 
 **Purpose**: Operator docs, project docs and the full validation sweep.
 
-- [ ] T048 [P] Add the operator guide to `docs/runbook.md`: the deadline reason sentence and where it shows (report, Run Detail, Mission Control, Escalations), the status line, `tool_input` entries and `end.running` in the conversation file, and how to read a `{:deadline_exceeded, …}` record. State that retry and escalation are unchanged.
-- [ ] T049 [P] Add a "Session deadline awareness (feature 071)" section to `/Users/castilho/code/github.com/rzcastilho/autonomous/CLAUDE.md`, following the style of 069/070: the new `:tool_input` event, the additive format-3 changes, `RunningCalls`, `DeadlineOutcome`, the `:deadline` signal and `session_gate/3` precedence, chunk row 4, the budget and draft blocks, the `analyze` exception and the Q6/Q7 result. Mention "store schema stays v13" and "no constitution change". Link `specs/071-session-deadline-awareness/`. Also fix the "latest 070" line.
-- [ ] T050 Run the full validation:
+- [X] T048 [P] Add the operator guide to `docs/runbook.md`: the deadline reason sentence and where it shows (report, Run Detail, Mission Control, Escalations), the status line, `tool_input` entries and `end.running` in the conversation file, and how to read a `{:deadline_exceeded, …}` record. State that retry and escalation are unchanged.
+- [X] T049 [P] Add a "Session deadline awareness (feature 071)" section to `/Users/castilho/code/github.com/rzcastilho/autonomous/CLAUDE.md`, following the style of 069/070: the new `:tool_input` event, the additive format-3 changes, `RunningCalls`, `DeadlineOutcome`, the `:deadline` signal and `session_gate/3` precedence, chunk row 4, the budget and draft blocks, the `analyze` exception and the Q6/Q7 result. Mention "store schema stays v13" and "no constitution change". Link `specs/071-session-deadline-awareness/`. Also fix the "latest 070" line.
+- [X] T050 Run the full validation:
   - `mise exec -- mix format --check-formatted`;
   - `mise exec -- mix compile --warnings-as-errors`;
   - `mise exec -- mix test`;
   - the guards by name: `design_contract_test`, `conversation_coverage_test`, `harness_boundary_guard_test`, `session_env_inheritance_test`, `session_env_isolation_test`, `prompt_terms_coverage_test`, `harness_name_guard_test`.
   Fix any regression here, not by loosening a guard.
-- [ ] T051 Walk through `quickstart.md` §1 (every proof row) and §2 (console check by hand: Run Detail, Mission Control, Escalations, Transcripts and `/live`). Run §4 (incident-shape replay, real CLI) only if the operator agrees, since it spends model cost; SC-004 is already proven hermetically by T024's draft case, so §4 checks only that a real model follows the prompt. Record skipped steps in the task result.
+- [X] T051 Walk through `quickstart.md` §1 (every proof row) and §2 (console check by hand: Run Detail, Mission Control, Escalations, Transcripts and `/live`). Run §4 (incident-shape replay, real CLI) only if the operator agrees, since it spends model cost; SC-004 is already proven hermetically by T024's draft case, so §4 checks only that a real model follows the prompt. Record skipped steps in the task result.
 
 ---
 
