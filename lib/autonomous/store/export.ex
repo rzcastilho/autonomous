@@ -150,11 +150,48 @@ defmodule Autonomous.Store.Export do
       end
 
     # 070: present only for a bugfix feature, so a spec-driven export is unchanged.
-    case Map.get(f, :workflow) do
-      :bugfix -> Map.put(base, "workflow", "bugfix")
-      _ -> base
+    base =
+      case Map.get(f, :workflow) do
+        :bugfix -> Map.put(base, "workflow", "bugfix")
+        _ -> base
+      end
+
+    # 072: present only when the feature has them, so older exports and spec-driven features
+    # are unchanged.
+    base
+    |> put_present("bugfix_outcomes", outcomes_document(Map.get(f, :bugfix_outcomes)))
+    |> put_present(
+      "verify_after_merge",
+      verify_after_merge_document(Map.get(f, :verify_after_merge))
+    )
+  end
+
+  defp put_present(document, _key, nil), do: document
+  defp put_present(document, key, value), do: Map.put(document, key, value)
+
+  defp outcomes_document([_ | _] = outcomes) do
+    for o <- outcomes do
+      %{
+        "attempt" => o.attempt,
+        "refix" => o.refix,
+        "route" => to_string(o.route),
+        "cause" => safe_term(o.cause),
+        "at" => iso8601(o.at)
+      }
     end
   end
+
+  defp outcomes_document(_none), do: nil
+
+  defp verify_after_merge_document(%{} = v) do
+    %{
+      "attempt" => v.attempt,
+      "checks" => safe_term(v.checks),
+      "at" => iso8601(v.at)
+    }
+  end
+
+  defp verify_after_merge_document(_none), do: nil
 
   defp issue_document(i) do
     %{
@@ -200,18 +237,23 @@ defmodule Autonomous.Store.Export do
   defp checkpoint_document(nil), do: nil
 
   defp checkpoint_document(%Records.Checkpoint{} = c) do
-    put_bugfix_attempt(
-      %{
-        "phase" => to_string(c.phase),
-        "last_completed_phase" => to_string(c.last_completed_phase),
-        "status" => to_string(c.status),
-        "reason" => safe_term(c.reason),
-        "implement_chunk" => safe_term(c.implement_chunk),
-        "analyze_remediation" => safe_term(c.analyze_remediation)
-      },
-      c.bugfix_attempt
-    )
+    %{
+      "phase" => to_string(c.phase),
+      "last_completed_phase" => to_string(c.last_completed_phase),
+      "status" => to_string(c.status),
+      "reason" => safe_term(c.reason),
+      "implement_chunk" => safe_term(c.implement_chunk),
+      "analyze_remediation" => safe_term(c.analyze_remediation)
+    }
+    |> put_bugfix_attempt(c.bugfix_attempt)
+    |> put_refix(c.bugfix_refix)
   end
+
+  # 072: present only while a re-fix is in progress.
+  defp put_refix(document, k) when is_integer(k) and k > 0,
+    do: Map.put(document, "bugfix_refix", k)
+
+  defp put_refix(document, _none), do: document
 
   defp escalation_document(%Records.Escalation{} = e) do
     %{

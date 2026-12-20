@@ -296,6 +296,20 @@ defmodule Autonomous.Config do
   @spec bugfix_max_attempts() :: pos_integer() | nil
   def bugfix_max_attempts, do: get(:bugfix_max_attempts, nil)
 
+  @doc """
+  The re-fix bound declared as `run.bugfix.max_refixes` (072); `nil` when the target declares
+  none (`Bugfix.default_max_refixes/0` then applies).
+  """
+  @spec bugfix_max_refixes() :: non_neg_integer() | nil
+  def bugfix_max_refixes, do: get(:bugfix_max_refixes, nil)
+
+  @doc """
+  Whether the target declared `run.bugfix.accept_deferred` (072); `nil` when it declares none
+  (off by default).
+  """
+  @spec bugfix_accept_deferred() :: boolean() | nil
+  def bugfix_accept_deferred, do: get(:bugfix_accept_deferred, nil)
+
   @doc "The `run.harness.default` declared in the target file (`nil` = none; 066)."
   @spec harness_default() :: String.t() | nil
   def harness_default, do: get(:harness_default, nil)

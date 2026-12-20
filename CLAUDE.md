@@ -18,7 +18,7 @@ Scope and history live in the numbered features under `specs/NNN-*/` (latest
 on the LedgerLite greenfield backlog (sibling target `../ledgerlite`, Python 3
 stdlib): features built with tests, the seeded clarify trap escalated with
 `## NEEDS HUMAN`, and `analyze` halted on a constitution Critical. Runs are
-strictly one feature at a time (feature 019). Current store schema: **v13**
+strictly one feature at a time (feature 019). Current store schema: **v14**
 (`Store.Migrations`). Ops guide: `docs/runbook.md`; workflow diagram:
 `docs/workflow.md`; container: `docs/container.md`.
 
@@ -901,6 +901,56 @@ r000020 post-mortem). Three changes, all additive. **Store schema stays v13; no 
 
 Guards: `conversation_golden_071_test`, `deadline_outcome_test`, `running_calls_test`, `feature_runner_deadline_test`,
 `prompts_test`. See `docs/runbook.md`, `docs/harness-contract.md`, `specs/071-session-deadline-awareness/`.
+
+## Bugfix attempt routing (feature 072)
+
+070's bugfix workflow reassessed (reverted source, restarted at `assess`) on any `test` result that was not
+a confirmed `verified`; the r000020/r000021 post-mortems showed two cheap cases that should not. All
+additive: **`max_refixes = 0` and `accept_deferred = false` reproduce 070/071 byte-for-byte** (transitions,
+prompts, records, surfaces; guarded by the parity sweep in `bugfix_test`, `prompts_test`). Store schema **v14**:
+`speckit_feature_run.bugfix_outcomes` (`[%{attempt, refix, route, cause, at}]`, `nil` reads `[]`) and
+`.verify_after_merge` (`%{attempt, checks, at}`), `speckit_checkpoint.bugfix_refix` (`nil` reads 0); written in
+the same transaction as the attempt row and checkpoint (`record_phase_attempt/2` `:bugfix_outcome`,
+`:verify_after_merge`; outcomes dedupe on `{attempt, refix}`). **Constitution 19.0.0** (Principle V, Development
+Workflow gate bullet).
+
+- **Cause visible everywhere.** Every ended attempt's cause is recorded and rendered by one function,
+  `BugfixOutcome.cause_text/1` (+ `verify_after_merge_text/1`): Mission Control/drawer sublabel
+  (`attempt 2/3 · attempt 1 ended: …`), Run Detail (`data-bugfix-outcomes`, `data-verify-after-merge`), the
+  `bugfix:` report line, one info log line per transition, PR `Earlier attempts:`. `ConsoleHydration`/
+  `ConsoleReadModel` rebuild it from the store. No surface composes its own wording.
+- **Re-fix (row 10a).** `Bugfix.next/3` returns `{:refix, {:test_only, checks}}` when reproduction and
+  regression pass, `Reassess: no`, and every other non-passing check names a `[fix-test: <path>]` that
+  `BugfixRoute.owned/2` (edge: `BugfixRoute.Scan`, fork-point diff minus the report dirs) confirms is in this
+  attempt's changes, while `refix_left > 0`. `FeatureRunner` then archives `fix.md`/`test.md` as
+  `fix.refix-<k>.md`/`test.refix-<k>.md` (`BugDir.archive_names/3`), reverts nothing, records the outcome
+  (`route: :refix`) and checkpoint `{:fix, attempt, bugfix_refix: k}` in one transaction, and re-runs `fix` in the
+  **same attempt**. Row 11 gains cause notes (`not_owned`, `refix_spent`, `refused`); the 3-tuple cause is
+  unchanged when none applies. The pure rule lives in `BugfixRoute.test_only?/2`.
+- **Verify after merge (row 10b, opt-in).** `accept_deferred`: reproduction and regression pass and every other
+  non-passing check carries an accepted `[deferred: <category> [<subject>]: <reason>]` ⇒
+  `{:done, {:verify_after_merge, accepted}}`, status `:done` with a decoration (`{:done, :verify_after_merge}`),
+  PR `### Verify after merge` checklist. `DeferralGuard.accept/3` (pure; edge `DeferralGuard.Scan` reads tracked
+  manifest/lockfiles) refuses what the container already provides: `docker = true` refuses every `environment`
+  deferral, any declared capability that is on (`Capability.match/2`, 067 — no second list), a project dependency,
+  an unknown category, a malformed marker; reproduction/regression are never deferrable.
+- **Reader and prompts.** `BugReport.parse_test/1` (still the only module that knows report wording) adds
+  `reassess`, per-check `fix_tests`/`deferral`; unknown or malformed wording is absent, never inferred.
+  `priv/prompts/bug_test_markers.md`, `bug_test_deferred.md`, `bug_fix_tests.md`, `bug_refix.md` are appended by
+  `PhaseRequest` before `session_budget.md`, only when the matching setting is on.
+- **Settings.** `run.bugfix.max_refixes` (0–3, default 1; run option `bugfix_max_refixes:`) and
+  `run.bugfix.accept_deferred` (default `false`; `bugfix_accept_deferred:`), validated by `target_file.py` and
+  `RunDefaults` (`run_defaults_parity_test`), same precedence/sources as `bugfix_max_attempts`, refused at start as
+  `{:preflight, [{:invalid_bugfix_max_refixes, v} | {:invalid_bugfix_accept_deferred, v}]}`; Trigger "Kind of work:
+  bug fix" exposes both.
+- **Guidance scope (FR-022).** `resume`/`continue_run` `:prompt` reaches only the resumed phase's sessions in the
+  resumed attempt (plus that attempt's re-fix `fix` when resumed at `test`); never a later attempt
+  (`RunFeaturePhase.resume_prompt_for/3`, `resume_attempt` agent state).
+
+Guards: `bugfix_route_test`, `deferral_guard_test`, `bugfix_test` (parity sweep, re-fix bound property),
+`feature_runner_bugfix_{outcomes,refix,deferred}_test`, `store/migration_v14_test`, `run_defaults_parity_test`,
+`design_contract_test`. Opt-in real probe: `test/integration/bugfix_contract_test.exs`. See `docs/runbook.md`,
+`docs/workflow.md`, `specs/072-bugfix-attempt-routing/`.
 
 ## Test fixtures
 

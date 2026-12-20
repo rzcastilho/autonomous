@@ -133,7 +133,9 @@ defmodule Autonomous.Store.Records do
       :spec_number,
       :attachments,
       :issue,
-      :workflow
+      :workflow,
+      :bugfix_outcomes,
+      :verify_after_merge
     ]
 
     @type t :: %__MODULE__{
@@ -165,7 +167,9 @@ defmodule Autonomous.Store.Records do
             spec_number: pos_integer() | nil,
             attachments: [map()] | nil,
             issue: map() | nil,
-            workflow: :sdd | :bugfix | nil
+            workflow: :sdd | :bugfix | nil,
+            bugfix_outcomes: [map()] | nil,
+            verify_after_merge: map() | nil
           }
   end
 
@@ -266,7 +270,8 @@ defmodule Autonomous.Store.Records do
       :implement_chunk,
       :analyze_remediation,
       :updated_at,
-      :bugfix_attempt
+      :bugfix_attempt,
+      :bugfix_refix
     ]
 
     @type t :: %__MODULE__{
@@ -280,7 +285,8 @@ defmodule Autonomous.Store.Records do
             implement_chunk: map() | nil,
             analyze_remediation: map() | nil,
             updated_at: DateTime.t(),
-            bugfix_attempt: nil | pos_integer()
+            bugfix_attempt: nil | pos_integer(),
+            bugfix_refix: nil | non_neg_integer()
           }
   end
 

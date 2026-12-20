@@ -46,7 +46,14 @@ defmodule Autonomous.ConsoleHydration do
 
   @diverted [:escalated, :halted, :failed]
   # 070: what a bug fix's row carries on top of a spec-driven one.
-  @bugfix_keys [:workflow, :bugfix_attempt, :bugfix_max_attempts]
+  @bugfix_keys [
+    :workflow,
+    :bugfix_attempt,
+    :bugfix_max_attempts,
+    :bugfix_outcomes,
+    :bugfix_refix,
+    :verify_after_merge
+  ]
 
   @default_row %{
     status: :pending,
@@ -114,9 +121,30 @@ defmodule Autonomous.ConsoleHydration do
 
     %{workflow: :bugfix, bugfix_attempt: attempt}
     |> Map.merge(Map.take(feature, [:bugfix_max_attempts]))
+    |> put_recorded_outcomes(feature)
+    |> put_refix(checkpoint)
+    |> put_annotation(feature)
   end
 
   defp bugfix_keys(_feature, _checkpoint, _attempts), do: %{}
+
+  # 072: present only once there is something to show, so a v13 or outcome-less row is unchanged.
+  defp put_recorded_outcomes(row, feature) do
+    case Map.get(feature, :bugfix_outcomes) do
+      [_ | _] = outcomes -> Map.put(row, :bugfix_outcomes, outcomes)
+      _ -> row
+    end
+  end
+
+  defp put_refix(row, %{bugfix_refix: k}) when is_integer(k) and k > 0,
+    do: Map.put(row, :bugfix_refix, k)
+
+  defp put_refix(row, _checkpoint), do: row
+
+  defp put_annotation(row, %{verify_after_merge: %{} = annotation}),
+    do: Map.put(row, :verify_after_merge, annotation)
+
+  defp put_annotation(row, _feature), do: row
 
   defp last_attempt_per_phase(phase_attempts) do
     ordered = MapSet.new(Pipeline.phases(:sdd) ++ Pipeline.phases(:bugfix))
@@ -229,6 +257,9 @@ defmodule Autonomous.ConsoleHydration do
     }
     |> Map.merge(Map.take(recorded, @bugfix_keys))
     |> Map.merge(Map.take(live, @bugfix_keys))
+    |> put_outcomes(
+      union_outcomes(Map.get(recorded, :bugfix_outcomes), Map.get(live, :bugfix_outcomes))
+    )
   end
 
   # ---- 4. apply_update/2 -----------------------------------------------------
@@ -268,6 +299,25 @@ defmodule Autonomous.ConsoleHydration do
       remediation: pick_present(update, :remediation, row)
     })
     |> Map.merge(Map.take(update, @bugfix_keys))
+    |> put_outcomes(
+      union_outcomes(Map.get(row, :bugfix_outcomes), Map.get(update, :bugfix_outcomes))
+    )
+  end
+
+  # 072: recorded and live outcome lists describe the same attempts; neither may drop the other's.
+  defp put_outcomes(row, []), do: row
+  defp put_outcomes(row, outcomes), do: Map.put(row, :bugfix_outcomes, outcomes)
+
+  @doc """
+  The union of two outcome lists (`nil` reads as none), one entry per `{attempt, refix}` — the
+  later list wins a collision — in attempt order (072).
+  """
+  @spec union_outcomes([map()] | nil, [map()] | nil) :: [map()]
+  def union_outcomes(first, second) do
+    (List.wrap(first) ++ List.wrap(second))
+    |> Enum.reduce(%{}, fn o, acc -> Map.put(acc, {o.attempt, o.refix}, o) end)
+    |> Enum.sort_by(fn {key, _outcome} -> key end)
+    |> Enum.map(fn {_key, outcome} -> outcome end)
   end
 
   # ---- shared helpers ---------------------------------------------------

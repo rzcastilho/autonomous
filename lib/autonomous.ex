@@ -313,7 +313,12 @@ defmodule Autonomous do
     sources = SettingSource.capture_sources(opts, RunDefaults.current(), [])
 
     if features_workflow(opts) == :bugfix,
-      do: Map.put_new(sources, "bugfix_max_attempts", "default"),
+      do:
+        Enum.reduce(
+          ~w(bugfix_max_attempts bugfix_max_refixes bugfix_accept_deferred),
+          sources,
+          &Map.put_new(&2, &1, "default")
+        ),
       else: sources
   end
 
@@ -376,12 +381,24 @@ defmodule Autonomous do
   # same way) before any work starts. Refusals surface in the same
   # `{:error, {:preflight, problems}}` shape as every other launch refusal.
   # 070: the bugfix attempt limit, from a run option, the record or the file.
-  defp preflight_bugfix_limit(%RunContext{bugfix_max_attempts: nil}), do: :ok
+  # 072: the re-fix bound and the verify-after-merge opt-in are checked the same way; every
+  # problem is reported at once.
+  defp preflight_bugfix_limit(%RunContext{} = context) do
+    problems =
+      Enum.flat_map(
+        [
+          {context.bugfix_max_attempts, &Bugfix.valid_max_attempts?/1,
+           :invalid_bugfix_max_attempts},
+          {context.bugfix_max_refixes, &Bugfix.valid_max_refixes?/1, :invalid_bugfix_max_refixes},
+          {context.bugfix_accept_deferred, &is_boolean/1, :invalid_bugfix_accept_deferred}
+        ],
+        fn
+          {nil, _valid?, _tag} -> []
+          {value, valid?, tag} -> if valid?.(value), do: [], else: [{tag, value}]
+        end
+      )
 
-  defp preflight_bugfix_limit(%RunContext{bugfix_max_attempts: value}) do
-    if Bugfix.valid_max_attempts?(value),
-      do: :ok,
-      else: {:error, {:preflight, [{:invalid_bugfix_max_attempts, value}]}}
+    if problems == [], do: :ok, else: {:error, {:preflight, problems}}
   end
 
   # 070: a run holding a bug fix records the limit it uses even when that is the default, so a
@@ -390,7 +407,9 @@ defmodule Autonomous do
     if features_workflow(opts) == :bugfix,
       do: %{
         run_context
-        | bugfix_max_attempts: run_context.bugfix_max_attempts || Bugfix.default_max_attempts()
+        | bugfix_max_attempts: run_context.bugfix_max_attempts || Bugfix.default_max_attempts(),
+          bugfix_max_refixes: run_context.bugfix_max_refixes || Bugfix.default_max_refixes(),
+          bugfix_accept_deferred: run_context.bugfix_accept_deferred || false
       },
       else: run_context
   end
@@ -3469,11 +3488,37 @@ defmodule Autonomous do
       feature: feature,
       attempt: attempt,
       limit: max(attempt, Bugfix.default_max_attempts()),
-      severity: branch_severity(feature, attempt, branch)
+      severity: branch_severity(feature, attempt, branch),
+      outcomes: store_bugfix_outcomes(feature.id),
+      verify_after_merge: store_verify_after_merge(feature.id)
     })
   end
 
   defp bugfix_note(_feature, _branch), do: ""
+
+  # 072: why each earlier attempt ended, from the run record (empty when none is recorded).
+  defp store_bugfix_outcomes(feature_id) do
+    with run_key when run_key != nil <- current_run_key(),
+         {:ok, detail} <- Store.run(run_key),
+         %{bugfix_outcomes: [_ | _] = outcomes} <-
+           Enum.find(detail.features, &(&1.feature_id == feature_id)) do
+      outcomes
+    else
+      _ -> []
+    end
+  end
+
+  # 072: the checks a verify-after-merge `done` accepted, from the run record (`nil` when none).
+  defp store_verify_after_merge(feature_id) do
+    with run_key when run_key != nil <- current_run_key(),
+         {:ok, detail} <- Store.run(run_key),
+         %{verify_after_merge: %{} = annotation} <-
+           Enum.find(detail.features, &(&1.feature_id == feature_id)) do
+      annotation
+    else
+      _ -> nil
+    end
+  end
 
   defp store_bugfix_attempt(feature_id) do
     with run_key when run_key != nil <- current_run_key(),

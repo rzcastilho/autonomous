@@ -214,6 +214,48 @@ defmodule Autonomous.Store.Query do
     end
   end
 
+  @doc """
+  `%{feature_id => [outcome]}` of a run's bug fixes that recorded attempt outcomes (072), in the
+  order they were written.
+  """
+  @spec bugfix_outcomes(tuple()) :: %{optional(String.t()) => [map()]}
+  def bugfix_outcomes(run_key) do
+    case Mnesia.transaction(fn ->
+           :speckit_feature_run
+           |> Mnesia.index_read(run_key, :run_key)
+           |> index_decode(:speckit_feature_run)
+         end) do
+      {:ok, features} ->
+        for %{feature_id: id, bugfix_outcomes: [_ | _] = outcomes} <- features, into: %{} do
+          {id, outcomes}
+        end
+
+      {:error, _reason} ->
+        %{}
+    end
+  end
+
+  @doc """
+  `%{feature_id => annotation}` of a run's bug fixes that were accepted as verify-after-merge
+  (072, FR-019); a feature with none is absent.
+  """
+  @spec bugfix_verify_after_merge(tuple()) :: %{optional(String.t()) => map()}
+  def bugfix_verify_after_merge(run_key) do
+    case Mnesia.transaction(fn ->
+           :speckit_feature_run
+           |> Mnesia.index_read(run_key, :run_key)
+           |> index_decode(:speckit_feature_run)
+         end) do
+      {:ok, features} ->
+        for %{feature_id: id, verify_after_merge: %{} = annotation} <- features, into: %{} do
+          {id, annotation}
+        end
+
+      {:error, _reason} ->
+        %{}
+    end
+  end
+
   @doc "On-demand retrieval of one phase attempt's transcript, verbatim (FR-029)."
   @spec transcript(tuple()) ::
           {:ok, map()} | {:error, :absent} | {:error, {:damaged, term(), term()}}
@@ -440,6 +482,8 @@ defmodule Autonomous.Store.Query do
       attachments: f.attachments || [],
       issue: f.issue,
       workflow: f.workflow || :sdd,
+      bugfix_outcomes: f.bugfix_outcomes || [],
+      verify_after_merge: f.verify_after_merge,
       phase_attempts:
         :speckit_phase_attempt
         |> Mnesia.index_read(f.key, :feature_key)

@@ -20,7 +20,8 @@ defmodule Autonomous.RunContext do
 
   070: `bugfix_max_attempts` (`run.bugfix.max_attempts`) stays `nil` unless something sets it —
   the facade records the default only for a run holding a bugfix feature, so a spec-driven
-  record is unchanged.
+  record is unchanged. 072 adds `bugfix_max_refixes` (`run.bugfix.max_refixes`) and
+  `bugfix_accept_deferred` (`run.bugfix.accept_deferred`) on the same terms.
   """
 
   alias Autonomous.Config
@@ -38,7 +39,9 @@ defmodule Autonomous.RunContext do
             clarify_max_rounds: nil,
             harness_default: nil,
             harness_routes: nil,
-            bugfix_max_attempts: nil
+            bugfix_max_attempts: nil,
+            bugfix_max_refixes: nil,
+            bugfix_accept_deferred: nil
 
   @type t :: %__MODULE__{
           plan_stack: [String.t()] | nil,
@@ -54,7 +57,9 @@ defmodule Autonomous.RunContext do
           clarify_max_rounds: pos_integer() | nil,
           harness_default: String.t() | nil,
           harness_routes: %{String.t() => String.t()} | nil,
-          bugfix_max_attempts: pos_integer() | nil
+          bugfix_max_attempts: pos_integer() | nil,
+          bugfix_max_refixes: non_neg_integer() | nil,
+          bugfix_accept_deferred: boolean() | nil
         }
 
   @keys [
@@ -71,7 +76,9 @@ defmodule Autonomous.RunContext do
     :clarify_max_rounds,
     :harness_default,
     :harness_routes,
-    :bugfix_max_attempts
+    :bugfix_max_attempts,
+    :bugfix_max_refixes,
+    :bugfix_accept_deferred
   ]
 
   @doc "The recorded setting keys, in capture order — the console's allowlist (033)."
@@ -111,7 +118,10 @@ defmodule Autonomous.RunContext do
       clarify_max_rounds: Keyword.get(opts, :clarify_max_rounds, Config.clarify_max_rounds()),
       harness_default: Keyword.get(opts, :harness_default, Config.harness_default()),
       harness_routes: capture_routes(opts),
-      bugfix_max_attempts: Keyword.get(opts, :bugfix_max_attempts, Config.bugfix_max_attempts())
+      bugfix_max_attempts: Keyword.get(opts, :bugfix_max_attempts, Config.bugfix_max_attempts()),
+      bugfix_max_refixes: Keyword.get(opts, :bugfix_max_refixes, Config.bugfix_max_refixes()),
+      bugfix_accept_deferred:
+        Keyword.get(opts, :bugfix_accept_deferred, Config.bugfix_accept_deferred())
     }
   end
 
@@ -162,7 +172,9 @@ defmodule Autonomous.RunContext do
     for {key, value} <- [
           {"harness_default", ctx.harness_default},
           {"harness_routes", ctx.harness_routes},
-          {"bugfix_max_attempts", ctx.bugfix_max_attempts}
+          {"bugfix_max_attempts", ctx.bugfix_max_attempts},
+          {"bugfix_max_refixes", ctx.bugfix_max_refixes},
+          {"bugfix_accept_deferred", ctx.bugfix_accept_deferred}
         ],
         value != nil,
         into: base,
@@ -192,7 +204,9 @@ defmodule Autonomous.RunContext do
       clarify_max_rounds: Map.get(map, "clarify_max_rounds"),
       harness_default: Map.get(map, "harness_default"),
       harness_routes: Map.get(map, "harness_routes"),
-      bugfix_max_attempts: Map.get(map, "bugfix_max_attempts")
+      bugfix_max_attempts: Map.get(map, "bugfix_max_attempts"),
+      bugfix_max_refixes: Map.get(map, "bugfix_max_refixes"),
+      bugfix_accept_deferred: Map.get(map, "bugfix_accept_deferred")
     }
   end
 

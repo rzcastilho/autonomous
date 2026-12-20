@@ -69,7 +69,12 @@ defmodule Autonomous.Web.RunDefaultsView do
       row(
         "run.bugfix.max_attempts",
         Config.bugfix_max_attempts() || Bugfix.default_max_attempts()
-      )
+      ),
+      row(
+        "run.bugfix.max_refixes",
+        Config.bugfix_max_refixes() || Bugfix.default_max_refixes()
+      ),
+      row("run.bugfix.accept_deferred", Config.bugfix_accept_deferred() || false)
     ]
   end
 

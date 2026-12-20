@@ -33,6 +33,23 @@ defmodule Autonomous.BugReport do
     "Regression suite": "regression suite"
   ]
 
+  @reassess_values %{"no" => :no, "yes" => :yes}
+
+  # Feature 072 (contracts/test-report-markers.md): the post-merge categories a `test` session may
+  # defer a check under. A category outside this map is kept as its raw string, which the deferral
+  # guard refuses (`:unknown_category`).
+  @deferral_categories %{
+    "ci" => :ci,
+    "production" => :production,
+    "repeated-runs" => :repeated_runs,
+    "external-service" => :external_service,
+    "environment" => :environment
+  }
+
+  @fix_test ~r/\[fix-test:\s*([^\]]*)\]/
+  @deferred_token ~r/\[deferred:([^\]]*)\]/
+  @deferred_body ~r/\A\s*([^\s:]+)(?:\s+([^:]+?))?\s*:\s*(\S.*?)\s*\z/s
+
   @marker ~r/\[NEEDS CLARIFICATION(?::\s*([^\]]*))?\]/
   @reassess ~r/re-?(run|assess)|speckit[.-]bug[.-]assess/i
 
@@ -48,9 +65,19 @@ defmodule Autonomous.BugReport do
           reassess?: boolean(),
           deviations: String.t()
         }
-  @type check :: %{check: String.t(), result: :pass | :fail | :skipped | :not_run | :unknown}
+  @type deferral ::
+          %{category: atom() | String.t(), subject: String.t() | nil, reason: String.t()}
+          | {:malformed, String.t()}
+  @type check :: %{
+          check: String.t(),
+          result: :pass | :fail | :skipped | :not_run | :unknown,
+          kind: :reproduction | :new_tests | :regression | :other,
+          fix_tests: [String.t()],
+          deferral: deferral() | nil
+        }
   @type verification :: %{
           result: :verified | :partial | :failed,
+          reassess: :yes | :no | :unknown,
           checks: [check()],
           unconfirmed: [String.t()]
         }
@@ -107,7 +134,15 @@ defmodule Autonomous.BugReport do
 
     with {:ok, result} <- field(text, "Result", @results) do
       checks = text |> section("Checks Performed") |> checks()
-      {:ok, %{result: result, checks: checks, unconfirmed: unconfirmed(checks)}}
+
+      reassess =
+        case field(text, "Reassess", @reassess_values) do
+          {:ok, value} -> value
+          :unfilled -> :unknown
+        end
+
+      {:ok,
+       %{result: result, reassess: reassess, checks: checks, unconfirmed: unconfirmed(checks)}}
     end
   end
 
@@ -194,7 +229,7 @@ defmodule Autonomous.BugReport do
     |> Enum.filter(&String.starts_with?(&1, "|"))
     |> Enum.map(&cells/1)
     |> Enum.flat_map(fn
-      [check, _action, result | _] -> check_row(check, result)
+      [check, _action, result | rest] -> check_row(check, result, List.first(rest, ""))
       _ -> []
     end)
   end
@@ -208,11 +243,82 @@ defmodule Autonomous.BugReport do
     |> Enum.map(&String.trim/1)
   end
 
-  defp check_row(check, result) do
+  defp check_row(check, result, notes) do
     cond do
-      check == "Check" -> []
-      Regex.match?(~r/\A:?-+:?\z/, check) -> []
-      true -> [%{check: check, result: Map.get(@check_results, clean(result), :unknown)}]
+      check == "Check" ->
+        []
+
+      Regex.match?(~r/\A:?-+:?\z/, check) ->
+        []
+
+      true ->
+        [
+          %{
+            check: check,
+            result: Map.get(@check_results, clean(result), :unknown),
+            kind: kind(check),
+            fix_tests: fix_tests(notes),
+            deferral: deferral(notes)
+          }
+        ]
+    end
+  end
+
+  # The same row-prefix rule the confirmation uses (`@required_checks`).
+  defp kind(check) do
+    down = String.downcase(check)
+
+    Enum.find_value(
+      [
+        reproduction: "reproduction",
+        new_tests: "new / updated tests",
+        regression: "regression suite"
+      ],
+      :other,
+      fn {kind, prefix} -> if String.starts_with?(down, prefix), do: kind end
+    )
+  end
+
+  # `[fix-test: <path>]`, repeatable; an empty path is not a marker.
+  defp fix_tests(notes) do
+    for [_, path] <- Regex.scan(@fix_test, notes), (path = String.trim(path)) != "", do: path
+  end
+
+  # At most one `[deferred: …]` per row; a second, or one that does not match the grammar, is
+  # malformed and never accepted (FR-015).
+  defp deferral(notes) do
+    case Regex.scan(@deferred_token, notes) do
+      [] -> nil
+      [[raw, body]] -> parse_deferral(raw, body)
+      [[raw | _] | _] -> {:malformed, raw}
+    end
+  end
+
+  defp parse_deferral(raw, body) do
+    case Regex.run(@deferred_body, body) do
+      [_, category, subject, reason] ->
+        %{
+          category: Map.get(@deferral_categories, category, category),
+          subject: subject(subject),
+          reason: reason
+        }
+
+      [_, category, reason] ->
+        %{
+          category: Map.get(@deferral_categories, category, category),
+          subject: nil,
+          reason: reason
+        }
+
+      _ ->
+        {:malformed, raw}
+    end
+  end
+
+  defp subject(text) do
+    case text |> String.split() |> Enum.join(" ") do
+      "" -> nil
+      subject -> subject
     end
   end
 

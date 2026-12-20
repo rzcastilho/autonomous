@@ -212,7 +212,9 @@ defmodule Autonomous.Store.Writer do
           optional(:cost) => %{amount_usd: float(), kind: :actual | :estimate} | nil,
           optional(:checkpoint) => map() | nil,
           optional(:transcript) => binary() | nil,
-          optional(:advanced_with_findings) => map() | nil
+          optional(:advanced_with_findings) => map() | nil,
+          optional(:bugfix_outcome) => map() | nil,
+          optional(:verify_after_merge) => map() | nil
         }) :: :ok | {:error, term()}
   def record_phase_attempt({repo_id, run_id} = run_key, %{attempt: attempt} = payload) do
     run_transaction(fn ->
@@ -250,6 +252,8 @@ defmodule Autonomous.Store.Writer do
       write_checkpoint(run_key, feature_key, Map.get(payload, :checkpoint))
       write_transcript(attempt_id, Map.get(payload, :transcript))
       write_advanced_with_findings(feature_key, Map.get(payload, :advanced_with_findings))
+      write_bugfix_outcome(feature_key, Map.get(payload, :bugfix_outcome))
+      write_verify_after_merge(feature_key, Map.get(payload, :verify_after_merge))
 
       :ok
     end)
@@ -1356,7 +1360,8 @@ defmodule Autonomous.Store.Writer do
         implement_chunk: Map.get(checkpoint, :implement_chunk),
         analyze_remediation: Map.get(checkpoint, :analyze_remediation),
         updated_at: DateTime.utc_now(),
-        bugfix_attempt: Map.get(checkpoint, :bugfix_attempt)
+        bugfix_attempt: Map.get(checkpoint, :bugfix_attempt),
+        bugfix_refix: Map.get(checkpoint, :bugfix_refix)
       })
     )
   end
@@ -1368,11 +1373,35 @@ defmodule Autonomous.Store.Writer do
   defp write_advanced_with_findings(_feature_key, nil), do: :ok
 
   defp write_advanced_with_findings(feature_key, record) do
+    update_feature_run(feature_key, &%{&1 | advanced_with_findings: record})
+  end
+
+  # Feature 072, data-model.md "Attempt outcome": appended in the boundary transaction. A
+  # re-written boundary (same `{attempt, refix}`) replaces its entry, never duplicates it.
+  defp write_bugfix_outcome(_feature_key, nil), do: :ok
+
+  defp write_bugfix_outcome(feature_key, %{attempt: attempt, refix: refix} = outcome) do
+    update_feature_run(feature_key, fn feature ->
+      kept =
+        for %{attempt: a, refix: r} = o <- feature.bugfix_outcomes || [],
+            {a, r} != {attempt, refix},
+            do: o
+
+      %{feature | bugfix_outcomes: kept ++ [outcome]}
+    end)
+  end
+
+  defp write_verify_after_merge(_feature_key, nil), do: :ok
+
+  defp write_verify_after_merge(feature_key, record),
+    do: update_feature_run(feature_key, &%{&1 | verify_after_merge: record})
+
+  defp update_feature_run(feature_key, fun) do
     case Mnesia.read(:speckit_feature_run, feature_key, :write) do
       [tuple] ->
         case Records.decode(:speckit_feature_run, tuple) do
           {:ok, feature} ->
-            write_masked(Records.encode(%{feature | advanced_with_findings: record}))
+            write_masked(Records.encode(fun.(feature)))
 
           {:error, damaged} ->
             Mnesia.abort(damaged)

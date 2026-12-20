@@ -1,5 +1,27 @@
 <!--
 Sync Impact Report
+Version change: 18.4.0 → 19.0.0
+Bump rationale: MAJOR. Feature 072 (bugfix attempt outcome routing). A MUST is
+  weakened: a bugfix feature could not reach `:done` without a confirmed
+  `verified` result and any non-verified test result started a reassessment. Now a
+  test failure confined to the fix's own tests re-runs `fix` in the same attempt
+  (bounded, no revert), and a run that opts in may finish `done` with checks
+  deferred to after the merge. Same governance class as 3.0.0 / 4.0.0.
+Modified principles:
+  - V Human-in-the-Loop Escalation: the bugfix paragraph moves the test-result
+    clause out of the review bullet into its own bullet with the bounded re-fix
+    exception; the `:done` bullet gains the opt-in verify-after-merge exception
+    (recorded, surfaced as a PR checklist, never a status); a closing sentence
+    requires every ended attempt's cause to be recorded and shown.
+Modified sections:
+  - Development Workflow: the gate bullet places the re-fix below the
+    verification gate, as the reassessment sits below the review gate.
+Added sections: none.
+Removed sections: none.
+Templates requiring updates: none.
+Follow-up TODOs: none.
+
+Prior report (18.4.0):
 Version change: 18.3.0 → 18.4.0
 Bump rationale: MINOR. Feature 070 (bugfix workflow). Guidance is materially
   expanded: a second workflow kind gets its own gates. Nothing is removed or made
@@ -1163,18 +1185,34 @@ each decided from the attempt's committed reports:
 - an assessment with verdict `invalid`, or with any open
   `[NEEDS CLARIFICATION]` marker, MUST escalate before any source change;
 - a review session (the human stand-in, a session distinct from assess) MUST
-  approve the assessment before fix runs. A reject, a fix that reports the
-  assessment was wrong, and a test result that is not a `verified` backed by
-  passing reproduction, new-test and regression checks start a **reassessment**:
-  the failed attempt's source changes are reverted and assess runs again with
-  that evidence. The reassessment sits below the review gate the way
+  approve the assessment before fix runs. A reject and a fix that reports the
+  assessment was wrong start a **reassessment** (and, below, so does a test
+  result that is not a `verified`): the failed attempt's source changes are
+  reverted and assess runs again with that evidence. The reassessment sits below the review gate the way
   auto-remediation sits below the analyze gate; it is bounded by a per-run attempt
   limit (1–5, default 2), every attempt is recorded, and the attempt that reaches
   the limit MUST escalate. That escalation is the gate's diversion and is never
   retried past the human;
+- a test result that is not a `verified` backed by passing reproduction,
+  new-test and regression checks starts a reassessment, except: when the only
+  non-passing checks are tests the fix itself added or changed (confirmed
+  against the attempt's own changes) and the report states the assessment
+  holds, `fix` runs again in the same attempt without revert, bounded per
+  attempt by a per-run re-fix limit (0–3, default 1; 0 restores the
+  reassessment exactly). A re-fix never consumes an attempt and is recorded
+  with the attempt;
 - a fix reporting `partial` or `not-applied` without asking for reassessment
   MUST escalate;
-- a bugfix feature MUST NOT reach `:done` without a confirmed `verified` result.
+- a bugfix feature MUST NOT reach `:done` without a confirmed `verified` result,
+  except where the run has opted into **verify after merge** (off by default):
+  reproduction and regression passed in session, every other non-passing check
+  is deferred under a fixed post-merge category, and no deferral blames
+  something the declared environment provides. The deferred checks MUST be
+  recorded durably and surfaced to the run report, the console and the PR body
+  as a checklist; this is a decoration on `:done`, never a status of its own.
+
+Every ended attempt's cause MUST be recorded durably and shown on every surface
+that shows the attempt.
 
 Escalated and halted features MUST retain their worktree for post-mortem;
 only `:done` features remove it. A human resolution path (`resolve/1`) MUST
@@ -1501,7 +1539,8 @@ four permitted keyframes.
 - The clarify gate (human stand-in) and the deterministic analyze gate are
   mandatory quality gates, and for a bugfix feature the review gate (human
   stand-in) and the verification gate are; the bounded reassessment below the
-  review gate (Principle V) is not a retry past it; a phase MAY auto-retry a transient failure, but a gate
+  review gate and the bounded re-fix below the verification gate (Principle V)
+  are not retries past them; a phase MAY auto-retry a transient failure, but a gate
   diversion (`:escalated` / `:halted`) MUST NOT be retried past the human. A
   clarify re-run carrying a human's answers from an interactive clarify round
   (Principle V) is the human's resolution, not a retry past them.
@@ -1526,4 +1565,4 @@ deviation already is. Reviews and PRs MUST verify compliance with these
 principles; the constitution and the feature plans together are the
 runtime guidance for autonomous and human contributors alike.
 
-**Version**: 18.4.0 | **Ratified**: 2026-07-11 | **Last Amended**: 2026-12-17
+**Version**: 19.0.0 | **Ratified**: 2026-07-11 | **Last Amended**: 2026-12-20

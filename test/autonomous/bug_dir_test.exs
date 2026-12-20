@@ -67,6 +67,27 @@ defmodule Autonomous.BugDirTest do
     end
   end
 
+  describe "archive_names/3 — the reports a re-fix keeps (072)" do
+    test "fix.md and test.md move to their re-fix names, in the same attempt directory" do
+      assert BugDir.archive_names(@feature, 1, 1) == [
+               {BugDir.file(@feature, 1, :fix), ".specify/bugs/014-login-timeout/fix.refix-1.md"},
+               {BugDir.file(@feature, 1, :test),
+                ".specify/bugs/014-login-timeout/test.refix-1.md"}
+             ]
+
+      assert [{_, "." <> _ = fix_to}, {_, test_to}] = BugDir.archive_names(@feature, 2, 3)
+      assert fix_to == ".specify/bugs/014-login-timeout-2/fix.refix-3.md"
+      assert test_to == ".specify/bugs/014-login-timeout-2/test.refix-3.md"
+    end
+
+    test "the archived names are under the kept prefix and are never cleared" do
+      for {_from, to} <- BugDir.archive_names(@feature, 1, 1) do
+        assert String.starts_with?(to, BugDir.keep_prefix())
+        refute to in BugDir.clear_from(@feature, 1, :assess)
+      end
+    end
+  end
+
   test "report_kind/1 names the report each phase writes" do
     assert Enum.map([:assess, :review, :fix, :test], &BugDir.report_kind/1) ==
              [:assessment, :review, :fix, :test]

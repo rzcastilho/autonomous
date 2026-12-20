@@ -70,6 +70,9 @@ defmodule Autonomous.Web.TriggerLive do
        description: "",
        # 070: the kind of work a single-spec start runs.
        workflow: :sdd,
+       # 072: the two bug-fix settings a start may override (`""` = leave to the file/default).
+       bugfix_max_refixes: "",
+       bugfix_accept_deferred: false,
        preview: nil,
        issue_form: IssueForm.init(),
        field_error: nil,
@@ -276,9 +279,46 @@ defmodule Autonomous.Web.TriggerLive do
     end
   end
 
-  defp workflow_changed(socket, %{"workflow" => "bugfix"}), do: assign(socket, workflow: :bugfix)
+  defp workflow_changed(socket, %{"workflow" => "bugfix"} = params),
+    do: socket |> assign(workflow: :bugfix) |> bugfix_settings_changed(params)
+
   defp workflow_changed(socket, %{"workflow" => "sdd"}), do: assign(socket, workflow: :sdd)
-  defp workflow_changed(socket, _params), do: socket
+  defp workflow_changed(socket, params), do: bugfix_settings_changed(socket, params)
+
+  # 072: the form posts both fields on every change (a hidden "false" precedes the checkbox).
+  defp bugfix_settings_changed(socket, params) do
+    socket =
+      case params do
+        %{"bugfix_max_refixes" => value} when is_binary(value) ->
+          assign(socket, bugfix_max_refixes: String.trim(value))
+
+        _ ->
+          socket
+      end
+
+    case params do
+      %{"bugfix_accept_deferred" => value} ->
+        assign(socket, bugfix_accept_deferred: value == "true")
+
+      _ ->
+        socket
+    end
+  end
+
+  # 072: only what the operator set is passed, so the file value and the default still apply.
+  defp bugfix_opts(%{workflow: :bugfix} = assigns) do
+    refixes =
+      case Integer.parse(assigns.bugfix_max_refixes) do
+        _ when assigns.bugfix_max_refixes == "" -> []
+        {n, ""} -> [bugfix_max_refixes: n]
+        _ -> [bugfix_max_refixes: assigns.bugfix_max_refixes]
+      end
+
+    deferred = if assigns.bugfix_accept_deferred, do: [bugfix_accept_deferred: true], else: []
+    [workflow: :bugfix] ++ refixes ++ deferred
+  end
+
+  defp bugfix_opts(_assigns), do: []
 
   defp start_single_spec_text(socket, description) do
     cond do
@@ -357,10 +397,7 @@ defmodule Autonomous.Web.TriggerLive do
         opts = if issue, do: Keyword.merge(opts, [issue: issue] ++ issue_seam_opts()), else: opts
 
         # 070: passed only when chosen, so a spec-driven start is unchanged.
-        opts =
-          if socket.assigns.workflow == :bugfix,
-            do: Keyword.put(opts, :workflow, :bugfix),
-            else: opts
+        opts = Keyword.merge(opts, bugfix_opts(socket.assigns))
 
         wait = if issue, do: @issue_run_wait_ms
 
@@ -845,6 +882,36 @@ defmodule Autonomous.Web.TriggerLive do
             <label class="option-row">
               <input type="radio" name="workflow" value="bugfix" checked={@workflow == :bugfix} />
               <span class="option-name">Bug fix</span>
+            </label>
+          </fieldset>
+
+          <fieldset
+            :if={@workflow == :bugfix}
+            class="option-group"
+            data-option-group="bugfix-settings"
+          >
+            <legend class="sr-only">bug fix settings</legend>
+            <label class="field-label" data-field="bugfix-max-refixes">
+              bugfix_max_refixes
+              <input
+                type="number"
+                name="bugfix_max_refixes"
+                class="console-input"
+                min="0"
+                max="3"
+                placeholder="0–3, default 1"
+                value={@bugfix_max_refixes}
+              />
+            </label>
+            <input type="hidden" name="bugfix_accept_deferred" value="false" />
+            <label class="option-row">
+              <input
+                type="checkbox"
+                name="bugfix_accept_deferred"
+                value="true"
+                checked={@bugfix_accept_deferred}
+              />
+              <span class="option-name">bugfix_accept_deferred (verify after merge)</span>
             </label>
           </fieldset>
 

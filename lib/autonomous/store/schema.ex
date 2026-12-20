@@ -103,7 +103,9 @@ defmodule Autonomous.Store.Schema do
           :spec_number,
           :attachments,
           :issue,
-          :workflow
+          :workflow,
+          :bugfix_outcomes,
+          :verify_after_merge
         ],
         type: :set,
         storage: :disc_copies,
@@ -150,7 +152,8 @@ defmodule Autonomous.Store.Schema do
           :implement_chunk,
           :analyze_remediation,
           :updated_at,
-          :bugfix_attempt
+          :bugfix_attempt,
+          :bugfix_refix
         ],
         type: :set,
         storage: :disc_copies,

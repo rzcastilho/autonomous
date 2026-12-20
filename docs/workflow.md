@@ -201,14 +201,26 @@ flowchart TD
     F -->|asks to reassess| N
     F -->|partial / not applied| E
     T -->|verified and confirmed| D((done))
+    T -->|only the fix's own new tests fail, re-fix left, 072 row 10a| F
+    T -->|deferred checks accepted, 072 row 10b| V((done, verify after merge))
     T -->|anything else| N
     N -->|yes: revert failed source, keep reports| A
     N -->|no| E
 ```
 
-The shared session gates (missing dependencies, branch drift, session death, backgrounded
-command, outstanding work, session error, missing report) apply to every bugfix phase. See
-`docs/runbook.md` → "Bug fix from a report or an issue (070)".
+The shared session gates (missing dependencies, branch drift, session death, deadline,
+backgrounded command, outstanding work, session error, missing report) apply to every bugfix
+phase. Feature 072 inserts two `test` rows ahead of the reassess row (11):
+
+| Row | Condition | Transition |
+|---|---|---|
+| 10 | `verified`, nothing unconfirmed | done |
+| 10a | only tests the fix added/changed fail, reproduction and regression pass, `Reassess: no`, paths owned by this attempt, `max_refixes` not spent | back to `fix`, same attempt, no revert |
+| 10b | `accept_deferred` and every non-passing check is an accepted deferral | done, verify after merge |
+| 11 | otherwise | reassess (or exhausted) |
+
+`max_refixes = 0` and `accept_deferred = false` reproduce 070 exactly. See `docs/runbook.md` →
+"Bug fix from a report or an issue (070)" and its 072 subsections.
 
 ## Retired settings are refused, not ignored
 

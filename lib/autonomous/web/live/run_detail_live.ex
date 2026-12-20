@@ -232,6 +232,16 @@ defmodule Autonomous.Web.RunDetailLive do
 
   # ---- advanced-with-findings (021, contracts/advanced-record.md §4.2) ------
 
+  # 072: `ci`, or `environment postgres` — the category the check was deferred under.
+  defp verify_kind(%{category: category} = check) do
+    label = category |> to_string() |> String.replace("_", "-")
+
+    case Map.get(check, :subject) do
+      subject when subject in [nil, ""] -> label
+      subject -> "#{label} #{subject}"
+    end
+  end
+
   defp finding_severity(finding), do: Map.get(finding, "severity", "unknown")
 
   defp finding_text(finding),
@@ -462,6 +472,29 @@ defmodule Autonomous.Web.RunDetailLive do
                 <span class="attachment-meta" title={row.sha}>sha256 {row.sha_short}</span>
               </div>
               <div class="attachment-meta">branch: {f.branch}</div>
+            </div>
+
+            <div :if={Map.get(f, :bugfix_outcomes, []) not in [nil, []]} data-bugfix-outcomes>
+              <div class="run-context-label">Earlier attempts</div>
+              <ul class="bugfix-outcomes">
+                <li
+                  :for={o <- f.bugfix_outcomes}
+                  data-attempt={o.attempt}
+                  data-refix={o.refix}
+                  data-route={o.route}
+                >
+                  {BugfixOutcome.outcome_text(o, :detail)}
+                </li>
+              </ul>
+            </div>
+
+            <div :if={Map.get(f, :verify_after_merge)} data-verify-after-merge>
+              <div class="run-context-label">Verify after merge</div>
+              <div :for={c <- f.verify_after_merge.checks} class="run-context" data-verify-check>
+                <span class="run-context-chip">{c.check}</span>
+                <span class="run-context-chip" data-verify-category>{verify_kind(c)}</span>
+                <span class="verify-reason">{c.reason}</span>
+              </div>
             </div>
 
             <div :if={f.advanced_with_findings} data-advanced-with-findings>

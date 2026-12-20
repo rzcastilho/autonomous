@@ -117,4 +117,44 @@ defmodule Autonomous.CoordinatorBugfixReportTest do
     refute status_text(report) =~ "bugfix"
     assert status_text(report) == status_text(Map.delete(report, :bugfix))
   end
+
+  test "an ended attempt's outcome joins the report entry and the status line (072)" do
+    features = [feat("003", 3, :bugfix)]
+    run_key = open_run(features)
+
+    now = DateTime.utc_now()
+
+    :ok =
+      Writer.record_phase_attempt(run_key, %{
+        attempt: %{
+          feature_id: "003",
+          phase: :review,
+          ordinal: 1,
+          step: 2,
+          label: "review",
+          started_at: now,
+          ended_at: now,
+          duration_ms: 1,
+          outcome: :ok,
+          model: "opus",
+          cost_usd: 0.1,
+          cost_kind: :actual,
+          bugfix_attempt: 1
+        },
+        bugfix_outcome: %{
+          attempt: 1,
+          refix: 0,
+          route: :reassess,
+          cause: {:rejected, "wrong module"},
+          at: now
+        }
+      })
+
+    report = finish(features, run_key)
+
+    assert %{"003" => %{attempts: 1, outcomes: [%{attempt: 1, route: :reassess}]}} = report.bugfix
+
+    assert status_text(report) =~
+             "bugfix: 003 attempts=1 · attempt 1 ended: review rejected the assessment: wrong module"
+  end
 end

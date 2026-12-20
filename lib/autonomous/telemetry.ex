@@ -106,6 +106,10 @@ defmodule Autonomous.Telemetry do
       `kind` is the normalized reason's `:empty_branch | :push_failed |
       :pr_failed` tag.
 
+    * `[:speckit, :bugfix, :outcome]` — (072) measurements `%{}`, metadata
+      `%{feature_id, outcome}`: a bug fix's attempt ended (or a re-fix started); `outcome` is the
+      entry written to the run record (`attempt`, `refix`, `route`, `cause`, `at`).
+
   Call `attach_default_logger/0` from `iex` to log every event.
   """
 
@@ -136,6 +140,7 @@ defmodule Autonomous.Telemetry do
     [:speckit, :store, :write_failed],
     [:speckit, :store, :capacity_refused],
     [:speckit, :store, :pruned],
+    [:speckit, :bugfix, :outcome],
     [:speckit, :publish, :opened],
     [:speckit, :publish, :failed],
     [:speckit, :engine, :cleanup]

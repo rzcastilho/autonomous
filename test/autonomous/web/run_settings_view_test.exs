@@ -56,7 +56,9 @@ defmodule Autonomous.Web.RunSettingsViewTest do
                    "containment_profile",
                    "harness_default",
                    "harness_routes",
-                   "bugfix_max_attempts"
+                   "bugfix_max_attempts",
+                   "bugfix_max_refixes",
+                   "bugfix_accept_deferred"
                  ])
              )
 
@@ -156,5 +158,22 @@ defmodule Autonomous.Web.RunSettingsViewTest do
       assert Enum.map(RunSettingsView.rows(@full, nil), fn {k, v, _} -> {k, v} end) ==
                RunSettingsView.rows(@full)
     end
+  end
+
+  test "a record holding the bug fix settings shows both, after the attempt limit (072)" do
+    rows =
+      RunSettingsView.rows(
+        Map.merge(@legacy, %{
+          "bugfix_max_attempts" => 2,
+          "bugfix_max_refixes" => 0,
+          "bugfix_accept_deferred" => false
+        })
+      )
+
+    assert Enum.take(rows, -3) == [
+             {"bugfix_max_attempts", "2"},
+             {"bugfix_max_refixes", "0"},
+             {"bugfix_accept_deferred", "false"}
+           ]
   end
 end

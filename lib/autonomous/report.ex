@@ -120,8 +120,14 @@ defmodule Autonomous.Report do
       %{bugfix: %{} = by_feature} when map_size(by_feature) > 0 ->
         by_feature
         |> Enum.sort_by(fn {id, _} -> id end)
-        |> Enum.map_join("\n", fn {id, %{attempts: n}} ->
-          "bugfix: " <> BugfixNote.report_line(id, [%{bugfix_attempt: n}])
+        |> Enum.map_join("\n", fn {id, %{attempts: n} = bugfix} ->
+          "bugfix: " <>
+            BugfixNote.report_line(
+              id,
+              [%{bugfix_attempt: n}],
+              Map.get(bugfix, :outcomes, []),
+              Map.get(bugfix, :verify_after_merge)
+            )
         end)
 
       _ ->
@@ -350,6 +356,13 @@ defmodule Autonomous.Report do
   # 070: the bugfix attempt limit is out of range.
   def format_reason({:invalid_bugfix_max_attempts, value}),
     do: "bugfix_max_attempts #{inspect(value)} is not an integer from 1 to 5"
+
+  # 072: the re-fix bound and the verify-after-merge opt-in.
+  def format_reason({:invalid_bugfix_max_refixes, value}),
+    do: "bugfix_max_refixes #{inspect(value)} is not an integer from 0 to 3"
+
+  def format_reason({:invalid_bugfix_accept_deferred, value}),
+    do: "bugfix_accept_deferred #{inspect(value)} is not a boolean"
 
   # 070: a resume named a phase the feature's workflow does not have. The term carries only
   # the phase, so the workflow it was refused for is the other one.

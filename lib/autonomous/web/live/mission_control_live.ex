@@ -377,6 +377,7 @@ defmodule Autonomous.Web.MissionControlLive do
                       workflow={f[:workflow] || :sdd}
                       attempt={f[:bugfix_attempt]}
                       attempt_limit={f[:bugfix_max_attempts]}
+                      outcomes={f[:bugfix_outcomes]}
                     />
                   </td>
                   <td class="cell-secondary">{format_elapsed(f.elapsed_ms)}</td>

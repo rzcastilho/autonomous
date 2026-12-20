@@ -21,21 +21,23 @@ defmodule Autonomous.FeatureRunner do
 
   alias Autonomous.{
     AnalyzeRunner,
-    Attachment,
     BugDir,
     Bugfix,
+    BugfixOutcome,
+    BugfixRoute,
+    Capability,
     Checkpoint,
     ChunkRunner,
     Config,
     ContainerEngine,
     ConversationSite,
     Cost,
+    DeferralGuard,
     Describe,
     FeatureAgent,
     HarnessRoute,
     InteractiveClarify,
     NeedsHuman,
-    PhaseRequest,
     PhaseResult,
     PhaseSession,
     PhaseStep,
@@ -83,6 +85,10 @@ defmodule Autonomous.FeatureRunner do
       assessed one in the worktree, else 1 — so a resume carries on where it stopped.
     * `:bugfix_max_attempts` — (070) how many attempts a bug fix gets; default: the run
       context's limit, else `Bugfix.default_max_attempts/0`.
+    * `:bugfix_max_refixes` / `:bugfix_accept_deferred` — (072) the re-fix bound and the
+      verify-after-merge opt-in; default: the run context's value, else
+      `Bugfix.default_max_refixes/0` / `false`.
+    * `:bugfix_refix` — (072) the re-fix a resumed bug fix starts in; default: the checkpoint's.
     * `:start_phase` — phase to begin the loop at (default: the workflow's first phase),
       for resuming a halted/escalated feature at its stopped phase.
     * `:resume_prompt` — optional operator note carried into agent state
@@ -152,6 +158,14 @@ defmodule Autonomous.FeatureRunner do
           do: start_bugfix_attempt(opts, run_key, feature, worktree)
         ),
       bugfix_max_attempts: bugfix_max_attempts(opts, run_context),
+      # 072: the re-fix in progress (resumed from the checkpoint) and the two routing settings.
+      bugfix_refix:
+        if(feature.workflow == :bugfix,
+          do: start_bugfix_refix(opts, run_key, feature, start_phase)
+        ) || 0,
+      bugfix_max_refixes: bugfix_max_refixes(opts, run_context),
+      bugfix_accept_deferred: bugfix_accept_deferred(opts, run_context),
+      capabilities: Keyword.get(opts, :capabilities, :declared),
       start_task_phase: Keyword.get(opts, :start_task_phase),
       reset_implement_sessions: Keyword.get(opts, :reset_implement_sessions, false),
       remediation_settings: remediation_settings!(run_context),
@@ -185,6 +199,7 @@ defmodule Autonomous.FeatureRunner do
               run_key: run_key,
               phase: start_phase,
               resume_prompt: resume_prompt,
+              resume_attempt: step_opts.bugfix_attempt,
               remediation_prompt: remediation_prompt,
               remediation_model: remediation_model,
               run_context: run_context
@@ -405,7 +420,7 @@ defmodule Autonomous.FeatureRunner do
 
       agent = PhaseStep.ensure_recorded(before, agent, :remediation)
       entry = List.first(agent.state.history) || %{}
-      record_attempt(run_key, feature, :remediation, 0, 1, started_at, agent, nil, nil, nil)
+      record_attempt(run_key, feature, :remediation, 0, 1, started_at, agent, nil, %{}, nil)
 
       Logger.info("feature #{feature.id} remediation -> #{inspect(Map.get(entry, :outcome))}")
 
@@ -474,7 +489,11 @@ defmodule Autonomous.FeatureRunner do
       end
 
     st = agent.state
-    gate_sigs = gate_signals(phase, st, step_opts)
+
+    gate_sigs =
+      phase
+      |> gate_signals(st, step_opts)
+      |> put_route_signals(phase, feature, worktree, layout, step_opts)
 
     transition = terminal_override(st) || next_transition(feature, phase, st, gate_sigs)
     decorated = decorate(transition, phase, st)
@@ -518,9 +537,17 @@ defmodule Autonomous.FeatureRunner do
         {:reassess, cause} ->
           reassess(cause, feature, phase, worktree, layout, step_opts)
 
+        # 072: a failure confined to the fix's own tests runs `fix` again in this attempt.
+        {:refix, _cause} ->
+          refix(feature, phase, worktree, step_opts)
+
         other ->
           other
       end
+
+    # 072: an ended attempt's cause is written in the boundary transaction below.
+    outcome = bugfix_outcome(transition, decorated, step_opts)
+    verify = verify_after_merge(decorated, step_opts)
 
     # One store transaction per phase-attempt boundary (FR-006, R7): the
     # attempt, its cost, the checkpoint this boundary leaves (or the
@@ -533,13 +560,20 @@ defmodule Autonomous.FeatureRunner do
       phase,
       step,
       # 070: attempt rows key on phase + ordinal, so a later bugfix attempt keeps its own.
-      step_opts.bugfix_attempt || attempt_ordinal(st),
+      row_ordinal(step_opts, attempt_ordinal(st)),
       started_at,
       agent,
       boundary_checkpoint(decorated, phase, st, step_opts),
-      if(phase == :analyze, do: mark),
+      %{
+        advanced_with_findings: if(phase == :analyze, do: mark),
+        bugfix_outcome: outcome,
+        verify_after_merge: verify
+      },
       step_opts.bugfix_attempt
     )
+
+    # 072 (FR-005, R11): the log line follows the write, once per transition.
+    log_bugfix_outcome(feature, outcome)
 
     case decorated do
       {:cont, next} ->
@@ -593,7 +627,36 @@ defmodule Autonomous.FeatureRunner do
               worktree,
               run_context,
               layout,
-              %{step_opts | bugfix_attempt: attempt},
+              %{step_opts | bugfix_attempt: attempt, bugfix_refix: 0},
+              run_key,
+              mark,
+              clarify_rounds_used
+            )
+        end
+
+      # 072: re-run `fix` of the same attempt. Drain and store health are checked as at a
+      # next attempt; the checkpoint just written resumes at this `fix`.
+      {:next_refix, k} ->
+        cond do
+          Workers.drain_requested?() ->
+            {:halted, :superseded, agent}
+
+          store_unwritable?(run_key) ->
+            {:halted, {:persistence_failed, store_health_reason()}, agent}
+
+          true ->
+            fix = :fix
+
+            loop(
+              pid,
+              feature,
+              fix,
+              Pipeline.step_of(fix, :bugfix),
+              timeout,
+              worktree,
+              run_context,
+              layout,
+              %{step_opts | bugfix_refix: k},
               run_key,
               mark,
               clarify_rounds_used
@@ -602,6 +665,10 @@ defmodule Autonomous.FeatureRunner do
 
       {:done, :done} ->
         {:done, done_reason(mark), agent}
+
+      # 072: a decoration on `:done`, never a status of its own.
+      {:done, {:verify_after_merge, _accepted}} ->
+        {:done, {:done, :verify_after_merge}, agent}
 
       # 029: intercepted strictly after the pure `Pipeline`/`Checkpoint`
       # boundary above has already run — the standard `record_attempt/9`
@@ -650,6 +717,44 @@ defmodule Autonomous.FeatureRunner do
     Keyword.get(opts, :bugfix_max_attempts) ||
       (run_context && Map.get(run_context, :bugfix_max_attempts)) ||
       Bugfix.default_max_attempts()
+  end
+
+  defp bugfix_max_refixes(opts, run_context) do
+    first_set([
+      Keyword.get(opts, :bugfix_max_refixes),
+      run_context && Map.get(run_context, :bugfix_max_refixes),
+      Bugfix.default_max_refixes()
+    ])
+  end
+
+  defp bugfix_accept_deferred(opts, run_context) do
+    first_set([
+      Keyword.get(opts, :bugfix_accept_deferred),
+      run_context && Map.get(run_context, :bugfix_accept_deferred),
+      false
+    ])
+  end
+
+  # `false` and `0` are values here, so only `nil` falls through.
+  defp first_set(candidates), do: Enum.find(candidates, &(not is_nil(&1)))
+
+  # A resumed re-fix carries on in the re-fix its checkpoint names — only when the run resumes in
+  # the phases of that re-fix; an earlier start phase begins the attempt over.
+  defp start_bugfix_refix(opts, run_key, feature, start_phase) do
+    case Keyword.get(opts, :bugfix_refix) do
+      k when is_integer(k) -> k
+      nil when start_phase in [:fix, :test] -> recorded_refix(run_key, feature.id) || 0
+      nil -> 0
+    end
+  end
+
+  defp recorded_refix(nil, _feature_id), do: nil
+
+  defp recorded_refix(run_key, feature_id) do
+    case Store.checkpoint(run_key, feature_id) do
+      {:ok, %{bugfix_refix: k}} when is_integer(k) -> k
+      _ -> nil
+    end
   end
 
   # A resumed bug fix carries on in the attempt its checkpoint names. Without one (recovery
@@ -718,11 +823,7 @@ defmodule Autonomous.FeatureRunner do
 
     # What the orchestrator itself put on the branch: the reports, the bug report every
     # attempt reads and its attachments.
-    keep = [
-      BugDir.keep_prefix(),
-      PhaseRequest.report_ref(feature, layout),
-      Attachment.directory(feature) <> "/"
-    ]
+    keep = BugfixRoute.keep_prefixes(feature, layout)
 
     # Never the `merge_base/2` fallback to `HEAD`: a revert to `HEAD` would do nothing.
     with {:ok, base} <- Worktree.fork_point(worktree, step_opts.stack_base || Config.pr_base()),
@@ -735,14 +836,102 @@ defmodule Autonomous.FeatureRunner do
     end
   end
 
+  # 072, contracts/bugfix-transitions.md "Runner handling of {:refix, cause}", steps 1-3: commit,
+  # archive the attempt's `fix` and `test` reports under the re-fix's name (the next `fix` session
+  # clears the canonical ones) and commit that; never a revert. A git failure ends the run.
+  defp refix(feature, phase, worktree, %{bugfix_attempt: attempt, bugfix_refix: done}) do
+    k = done + 1
+
+    with :ok <- commit_boundary(feature, phase, worktree),
+         :ok <- archive_reports(feature, attempt, k, worktree) do
+      {:next_refix, k}
+    end
+  end
+
+  defp archive_reports(_feature, _attempt, _k, nil), do: :ok
+
+  defp archive_reports(feature, attempt, k, %Worktree{path: path} = worktree) do
+    moved =
+      Enum.reduce_while(BugDir.archive_names(feature, attempt, k), :ok, fn {from, to}, :ok ->
+        case File.rename(Path.join(path, from), Path.join(path, to)) do
+          :ok -> {:cont, :ok}
+          {:error, :enoent} -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:failed, {:commit_failed, {:archive, reason}}}}
+        end
+      end)
+
+    with :ok <- moved do
+      case Worktree.commit(worktree, "speckit: #{feature.id} archive reports for re-fix #{k}") do
+        {:error, reason} -> {:failed, {:commit_failed, reason}}
+        _committed_or_noop -> :ok
+      end
+    end
+  end
+
+  # A bug fix's rows are keyed by attempt; a re-fix re-runs `fix` and `test` inside the attempt, so
+  # its rows take `attempt + 100 * k` (attempts are at most 5) rather than replace the earlier
+  # sessions' rows, their cost and their conversation files. Anything else: `fallback`.
+  defp row_ordinal(%{bugfix_attempt: nil}, fallback), do: fallback
+
+  defp row_ordinal(%{bugfix_attempt: attempt, bugfix_refix: k}, _fallback),
+    do: attempt + 100 * k
+
+  # 072 (data-model.md "Verify-after-merge annotation"): what a verify-after-merge `done` accepted.
+  defp verify_after_merge({:done, {:verify_after_merge, accepted}}, %{bugfix_attempt: attempt}),
+    do: %{attempt: attempt, checks: accepted, at: DateTime.utc_now()}
+
+  defp verify_after_merge(_decorated, _step_opts), do: nil
+
+  # 072 (data-model.md "Attempt outcome"): what ended attempt `n`, for a reassessment or the
+  # exhausting boundary. `nil` for every other transition — and for a spec-driven feature.
+  defp bugfix_outcome({:reassess, cause}, {:next_attempt, _next}, %{bugfix_attempt: attempt}),
+    do: %{attempt: attempt, refix: 0, route: :reassess, cause: cause, at: DateTime.utc_now()}
+
+  defp bugfix_outcome(
+         {:reassess, _cause},
+         {:escalated, {:bugfix_exhausted, attempt, cause}},
+         _step_opts
+       ),
+       do: %{attempt: attempt, refix: 0, route: :exhausted, cause: cause, at: DateTime.utc_now()}
+
+  # A re-fix does not end the attempt; it is recorded with it (US2 AS5).
+  defp bugfix_outcome({:refix, cause}, {:next_refix, k}, %{bugfix_attempt: attempt}),
+    do: %{attempt: attempt, refix: k, route: :refix, cause: cause, at: DateTime.utc_now()}
+
+  defp bugfix_outcome(_transition, _decorated, _step_opts), do: nil
+
+  defp log_bugfix_outcome(_feature, nil), do: :ok
+
+  defp log_bugfix_outcome(feature, outcome) do
+    Logger.info("bugfix #{feature.id}: " <> BugfixOutcome.outcome_text(outcome, :detail))
+
+    :telemetry.execute([:speckit, :bugfix, :outcome], %{}, %{
+      feature_id: feature.id,
+      outcome: outcome
+    })
+  end
+
   defp boundary_checkpoint({:next_attempt, attempt}, phase, st, _step_opts) do
     {:cont, Pipeline.first(:bugfix)}
     |> checkpoint_for(phase, st)
     |> Map.put(:bugfix_attempt, attempt)
+    |> Map.put(:bugfix_refix, 0)
+  end
+
+  # 072: resumes at the re-fix's `fix`, with the bound it has left.
+  defp boundary_checkpoint({:next_refix, k}, phase, st, step_opts) do
+    {:cont, :fix}
+    |> checkpoint_for(phase, st)
+    |> Map.put(:bugfix_attempt, step_opts.bugfix_attempt)
+    |> Map.put(:bugfix_refix, k)
   end
 
   defp boundary_checkpoint(transition, phase, st, step_opts),
-    do: transition |> checkpoint_for(phase, st) |> put_bugfix_attempt(step_opts.bugfix_attempt)
+    do:
+      transition
+      |> checkpoint_for(phase, st)
+      |> put_bugfix_attempt(step_opts.bugfix_attempt)
+      |> put_bugfix_refix(step_opts)
 
   defp put_bugfix_attempt(nil, _attempt), do: nil
   defp put_bugfix_attempt(checkpoint, nil), do: checkpoint
@@ -750,8 +939,16 @@ defmodule Autonomous.FeatureRunner do
   defp put_bugfix_attempt(checkpoint, attempt),
     do: Map.put(checkpoint, :bugfix_attempt, attempt)
 
+  # 072: a checkpoint inside a re-fix names it, so a resume at `test` keeps the count.
+  defp put_bugfix_refix(nil, _step_opts), do: nil
+
+  defp put_bugfix_refix(checkpoint, %{bugfix_refix: k}) when is_integer(k) and k > 0,
+    do: Map.put(checkpoint, :bugfix_refix, k)
+
+  defp put_bugfix_refix(checkpoint, _step_opts), do: checkpoint
+
   defp commit_final_report(
-         {:done, :done},
+         {:done, _} = done,
          %{workflow: :bugfix} = feature,
          phase,
          %Worktree{} = wt
@@ -759,7 +956,7 @@ defmodule Autonomous.FeatureRunner do
     case Worktree.commit(wt, "speckit: #{feature.id} checkpoint after #{phase}") do
       # Fail rather than end `done` without the report that says why.
       {:error, reason} -> {:failed, {:commit_failed, reason}}
-      _committed_or_noop -> {:done, :done}
+      _committed_or_noop -> done
     end
   end
 
@@ -1102,7 +1299,7 @@ defmodule Autonomous.FeatureRunner do
 
   # `:done` deletes the checkpoint (Store.Writer.record_feature_terminal/4) —
   # no checkpoint row to leave behind.
-  defp checkpoint_for({:done, :done}, _phase, _st), do: nil
+  defp checkpoint_for({:done, _}, _phase, _st), do: nil
 
   defp checkpoint_for({status, reason}, phase, st)
        when status in [:escalated, :halted, :failed] do
@@ -1172,7 +1369,10 @@ defmodule Autonomous.FeatureRunner do
       timeout: timeout,
       bugfix_attempt: step_opts.bugfix_attempt,
       bugfix_max_attempts: step_opts.bugfix_max_attempts,
-      ordinal: step_opts.bugfix_attempt || 1
+      bugfix_refix: step_opts.bugfix_refix,
+      bugfix_max_refixes: step_opts.bugfix_max_refixes,
+      bugfix_accept_deferred: step_opts.bugfix_accept_deferred,
+      ordinal: row_ordinal(step_opts, 1)
     )
   end
 
@@ -1549,7 +1749,7 @@ defmodule Autonomous.FeatureRunner do
          _started_at,
          _agent,
          _checkpoint,
-         _mark,
+         _extras,
          _bugfix_attempt
        ),
        do: :ok
@@ -1568,7 +1768,7 @@ defmodule Autonomous.FeatureRunner do
          _started_at,
          %{state: %{analyze_attempt_recorded?: true}},
          checkpoint,
-         _mark,
+         _extras,
          _bugfix_attempt
        ) do
     _ = checkpoint && Writer.record_checkpoint(run_key, feature.id, checkpoint)
@@ -1584,7 +1784,7 @@ defmodule Autonomous.FeatureRunner do
          started_at,
          agent,
          checkpoint,
-         mark,
+         extras,
          bugfix_attempt
        ) do
     st = agent.state
@@ -1618,7 +1818,9 @@ defmodule Autonomous.FeatureRunner do
         cost: %{amount_usd: cost_amount, kind: cost_kind},
         checkpoint: checkpoint,
         transcript: result && result.final_text,
-        advanced_with_findings: mark
+        advanced_with_findings: Map.get(extras, :advanced_with_findings),
+        bugfix_outcome: Map.get(extras, :bugfix_outcome),
+        verify_after_merge: Map.get(extras, :verify_after_merge)
       })
 
     :ok
@@ -1649,7 +1851,63 @@ defmodule Autonomous.FeatureRunner do
     end
   end
 
+  # 072: the re-fix bound and the opt-in reach the pure table as a signal (`Bugfix.next/3`).
+  defp gate_signals(:test, st, %{bugfix_attempt: attempt} = step_opts) when is_integer(attempt) do
+    max = step_opts.bugfix_max_refixes
+
+    Map.put(st.last_signals || %{}, :bugfix_route, %{
+      refix_left: max(max - step_opts.bugfix_refix, 0),
+      max_refixes: max,
+      accept_deferred: step_opts.bugfix_accept_deferred
+    })
+  end
+
   defp gate_signals(_phase, st, _step_opts), do: st.last_signals
+
+  # 072: the facts the table cannot read — whether the fix owns the failing tests, and which
+  # deferrals the environment lets stand — are read here, once, at the `test` boundary of a bug
+  # fix, and only when a setting could use them. Nothing is read with both settings off.
+  defp put_route_signals(signals, :test, %{workflow: :bugfix} = feature, worktree, layout, opts) do
+    case signals do
+      %{bug: %{checks: _} = bug} ->
+        deferred = deferred_signal(bug, worktree, opts)
+
+        signals =
+          if opts.bugfix_accept_deferred, do: Map.put(signals, :deferred, deferred), else: signals
+
+        if opts.bugfix_max_refixes > 0 and BugfixRoute.test_only?(bug, deferred) do
+          changes = BugfixRoute.Scan.changes(worktree, feature, layout, opts.stack_base)
+          Map.put(signals, :owned, BugfixRoute.owned(bug, changes))
+        else
+          signals
+        end
+
+      _no_report ->
+        signals
+    end
+  end
+
+  defp put_route_signals(signals, _phase, _feature, _worktree, _layout, _opts), do: signals
+
+  # 072 (research R4): which `[deferred: …]` markers the environment lets stand. `:capabilities`
+  # is a test seam for the declared capabilities; the manifests are read only when a deferral
+  # names the environment.
+  defp deferred_signal(_bug, _worktree, %{bugfix_accept_deferred: false}), do: []
+
+  defp deferred_signal(bug, worktree, opts) do
+    caps =
+      case Map.get(opts, :capabilities, :declared) do
+        :declared -> Capability.declared()
+        given -> given
+      end
+
+    manifests =
+      if Enum.any?(bug.checks, &match?(%{deferral: %{category: :environment}}, &1)),
+        do: DeferralGuard.Scan.manifests(worktree),
+        else: []
+
+    DeferralGuard.evaluate(bug, caps, manifests)
+  end
 
   # Almost every phase runs exactly once per feature run, so its attempt is
   # ordinal 1. `:analyze` is the exception: `AnalyzeRunner`'s bounded loop can

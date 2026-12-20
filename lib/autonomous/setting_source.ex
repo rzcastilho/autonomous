@@ -29,11 +29,13 @@ defmodule Autonomous.SettingSource do
     interactive_clarify: "run.clarify.interactive",
     clarify_answer_timeout_s: "run.clarify.answer_timeout_s",
     clarify_max_rounds: "run.clarify.max_rounds",
-    bugfix_max_attempts: "run.bugfix.max_attempts"
+    bugfix_max_attempts: "run.bugfix.max_attempts",
+    bugfix_max_refixes: "run.bugfix.max_refixes",
+    bugfix_accept_deferred: "run.bugfix.accept_deferred"
   }
 
   # 070: keys that carry a source only once set — a spec-driven run's sources are unchanged.
-  @optional_keys [:bugfix_max_attempts]
+  @optional_keys [:bugfix_max_attempts, :bugfix_max_refixes, :bugfix_accept_deferred]
 
   @type stored :: String.t()
   @type shown :: :run_option | :recorded | :file | :default | :live_edit

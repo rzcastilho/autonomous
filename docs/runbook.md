@@ -473,6 +473,8 @@ test = "sonnet"
 
 [run.bugfix]
 max_attempts = 2        # 1 to 5; default 2
+max_refixes = 1         # 0 to 3; default 1 (072); 0 = off, 070 routing
+accept_deferred = false # 072: accept "verify after merge" deferrals; default off
 
 [run.harness]
 review = "claude"
@@ -525,6 +527,51 @@ Autonomous.resume("003", from: :review, prompt: "look at the parser")
 spec-driven phase is refused naming the bugfix phases. A drain ends the run at the next session
 boundary; after a drain at a reassessment boundary, resume starts attempt n+1 without reverting
 again.
+
+**Guidance scope (072, FR-022).** Guidance given to `resume/2` or `continue_run/1` with `:prompt` on
+a bug fix reaches only the sessions of the phase you resume, in the attempt you resume: resumed at
+`test` of attempt 1, the `test` session and any re-fix `fix`/`test` of attempt 1 receive it; resumed
+at `fix`, every `fix` session of that attempt does. No session of a later attempt receives it — a new
+attempt starts from a reverted tree, and the earlier attempt's reports are its evidence.
+
+### Why each attempt ended (072)
+
+Every ended attempt's cause is recorded in the store (schema v14, `bugfix_outcomes`) and shown with
+the same wording everywhere (`BugfixOutcome.cause_text/1`):
+
+- Mission Control row and feature drawer: `attempt 2/3 · attempt 1 ended: <cause>`; a re-fix in
+  progress adds `· re-fix 1/1`.
+- Run Detail: `data-bugfix-outcomes` list, one entry per outcome (`attempt`, `refix`, `route`).
+- Status report: the `bugfix:` line, extended with ` · attempt n ended: …` per outcome.
+- Log: one info line per transition (`bugfix 014: attempt 1 ended (reassess): …`).
+- Pull request body: `Earlier attempts:` list inside `## Bug fix`.
+
+The text survives a console restart (rebuilt from the store); a pre-v14 record renders as before.
+
+### Re-fix inside an attempt (072)
+
+When `test.md` leaves only tests the fix itself added or changed non-passing — reproduction and
+regression pass, `Reassess: no`, and every failing check names a `[fix-test: <path>]` that git
+confirms is in this attempt's changes — the next session is `fix` again in the **same attempt**:
+no revert, no new assessment. The failed reports are archived as `fix.refix-<k>.md` and
+`test.refix-<k>.md` and kept on the branch. At most `run.bugfix.max_refixes` re-fixes (0–3, default
+1) per attempt; once spent, or with `max_refixes = 0`, the 070 reassessment applies (the cause then
+carries a `refix_spent` note when the bound was non-zero). Run option `bugfix_max_refixes:`.
+
+### Verify after merge (072, opt-in)
+
+With `run.bugfix.accept_deferred = true` (default `false`; run option `bugfix_accept_deferred:`),
+a `test.md` whose reproduction and regression pass and whose every other non-passing check carries
+`[deferred: <category> [<subject>]: <reason>]` (category `ci | production | repeated-runs |
+external-service | environment`; `environment` needs a subject) ends the feature `:done` with a *verify after merge*
+annotation: `done — verify after merge (<n> checks)` in the report, a `data-verify-after-merge`
+block in Run Detail, and a `### Verify after merge` checklist in the pull request body. The status
+stays `done`. A deferral is **refused** (and the attempt routes as in 070, with a `refused` note)
+when the subject is a declared capability that is on (an `environment` deferral is never accepted
+with `docker = true` — bring the service up through the engine), a project dependency the committed
+manifest/lockfile declares, an unknown category, or a malformed marker; reproduction and regression
+are never deferrable. With both settings at `0` / `false`, every report, prompt and record is
+identical to 070/071.
 
 ## Stacked sequential PR workflow (always on)
 

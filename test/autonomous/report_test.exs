@@ -643,4 +643,74 @@ defmodule Autonomous.ReportTest do
       assert Report.format_reason(:deadline_exceeded) == "deadline exceeded"
     end
   end
+
+  describe "bugfix line with attempt outcomes (072)" do
+    defp bugfix_snapshot(bugfix),
+      do: %{
+        per_feature: %{},
+        totals: %{},
+        spend: 0.0,
+        finished?: true,
+        report: %{bugfix: bugfix}
+      }
+
+    test "each ended attempt follows the attempt count; an exhausted feature lists every attempt" do
+      out =
+        Report.format_status(
+          bugfix_snapshot(%{
+            "014" => %{
+              attempts: 2,
+              outcomes: [
+                %{attempt: 1, refix: 0, route: :reassess, cause: {:rejected, "no"}, at: nil},
+                %{
+                  attempt: 2,
+                  refix: 0,
+                  route: :exhausted,
+                  cause: {:test, :partial, ["Regression suite"]},
+                  at: nil
+                }
+              ]
+            },
+            "015" => %{attempts: 1}
+          })
+        )
+
+      assert out =~
+               "bugfix: 014 attempts=2 · attempt 1 ended: review rejected the assessment: no · " <>
+                 "attempt 2 ended: test result partial (unconfirmed: Regression suite)"
+
+      assert out =~ "bugfix: 015 attempts=1\n" or String.ends_with?(out, "bugfix: 015 attempts=1")
+    end
+  end
+
+  describe "verify after merge (072)" do
+    test "the terminal reason is a decoration on done" do
+      assert Report.format_reason({:done, :verify_after_merge}) == "done — verify after merge"
+    end
+
+    test "the bugfix line lists the accepted checks" do
+      out =
+        Report.format_status(%{
+          per_feature: %{},
+          totals: %{},
+          spend: 0.0,
+          finished?: true,
+          report: %{
+            bugfix: %{
+              "016" => %{
+                attempts: 1,
+                verify_after_merge: %{
+                  attempt: 1,
+                  checks: [%{check: "CI leg duration under 10 min", category: :ci, reason: "r"}],
+                  at: nil
+                }
+              }
+            }
+          }
+        })
+
+      assert out =~
+               "bugfix: 016 attempts=1 · done, verify after merge: CI leg duration under 10 min (ci)"
+    end
+  end
 end
