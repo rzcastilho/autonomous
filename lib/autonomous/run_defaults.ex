@@ -45,7 +45,7 @@ defmodule Autonomous.RunDefaults do
           analyze: %{atom() => term()},
           clarify: %{atom() => term()},
           limits: %{atom() => pos_integer()},
-          bugfix: %{atom() => pos_integer()},
+          bugfix: %{atom() => non_neg_integer() | boolean()},
           harness: %{default: String.t() | nil, routes: %{String.t() => String.t()}}
         }
 
@@ -53,7 +53,7 @@ defmodule Autonomous.RunDefaults do
               auto_remediation_model auto_remediation_exhaustion_policy)
   @clarify ~w(interactive answer_timeout_s max_rounds)
   @limits ~w(phase_timeout_min implement_chunk_timeout_per_task_min)
-  @bugfix ~w(max_attempts)
+  @bugfix ~w(max_attempts max_refixes accept_deferred)
 
   # 065: a setting the session contract cannot honour is refused by name, not ignored.
   @retired_limits %{
@@ -313,6 +313,14 @@ defmodule Autonomous.RunDefaults do
       else: {:error, "is not an integer from 1 to 5"}
   end
 
+  defp check("bugfix", "max_refixes", v) do
+    if Bugfix.valid_max_refixes?(v),
+      do: {:ok, v},
+      else: {:error, "is not an integer from 0 to 3"}
+  end
+
+  defp check("bugfix", "accept_deferred", v), do: boolean(v)
+
   defp boolean(v) when is_boolean(v), do: {:ok, v}
   defp boolean(_), do: {:error, "is not a boolean"}
 
@@ -383,7 +391,9 @@ defmodule Autonomous.RunDefaults do
       harness_routes: if(t.harness.routes == %{}, do: nil, else: t.harness.routes),
       phase_timeout: minutes(t.limits[:phase_timeout_min]),
       implement_chunk_timeout_per_task: minutes(t.limits[:implement_chunk_timeout_per_task_min]),
-      bugfix_max_attempts: t.bugfix[:max_attempts]
+      bugfix_max_attempts: t.bugfix[:max_attempts],
+      bugfix_max_refixes: t.bugfix[:max_refixes],
+      bugfix_accept_deferred: t.bugfix[:accept_deferred]
     ]
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
   end

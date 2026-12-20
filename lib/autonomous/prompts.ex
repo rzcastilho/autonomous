@@ -9,7 +9,7 @@ defmodule Autonomous.Prompts do
   @prompts_dir Path.join([__DIR__, "..", "..", "priv", "prompts"])
 
   for name <-
-        ~w(clarify plan analyze analyze_remediation converge describe headless_rule fixed_environment capabilities container_engine attachments attachments_specify attachments_clarify issue issue_specify init init_schema init_retry bug_assess bug_review bug_fix bug_test bug_evidence issue_bugfix fixed_environment_bugfix session_budget report_draft) do
+        ~w(clarify plan analyze analyze_remediation converge describe headless_rule fixed_environment capabilities container_engine attachments attachments_specify attachments_clarify issue issue_specify init init_schema init_retry bug_assess bug_review bug_fix bug_test bug_evidence bug_test_markers bug_test_deferred bug_fix_tests bug_refix issue_bugfix fixed_environment_bugfix session_budget report_draft) do
     path = Path.join(@prompts_dir, "#{name}.md")
     @external_resource path
     contents = File.read!(path)

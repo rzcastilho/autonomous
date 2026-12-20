@@ -71,6 +71,20 @@ defmodule Autonomous.BugDir do
     |> Enum.max(fn -> nil end)
   end
 
+  @doc """
+  The `fix` and `test` reports of the attempt and the names they are kept under for re-fix `k`
+  (feature 072, research R5): `[{from, to}]`, `fix.md → fix.refix-<k>.md` and
+  `test.md → test.refix-<k>.md`. A re-fix session clears the canonical names before it starts,
+  so the report it has to address is archived first.
+  """
+  @spec archive_names(Feature.t(), pos_integer(), pos_integer()) :: [{String.t(), String.t()}]
+  def archive_names(feature, attempt, k) when is_integer(k) and k >= 1 do
+    for kind <- [:fix, :test] do
+      from = file(feature, attempt, kind)
+      {from, Path.rootname(from) <> ".refix-#{k}.md"}
+    end
+  end
+
   @doc "The directory holding every report; nothing under it is ever reverted."
   @spec keep_prefix() :: String.t()
   def keep_prefix, do: @root

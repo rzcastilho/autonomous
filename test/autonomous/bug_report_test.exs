@@ -225,4 +225,171 @@ defmodule Autonomous.BugReportTest do
       assert BugReport.parse_test(fixture("test_missing_field.md")) == :unfilled
     end
   end
+
+  describe "parse_test/1 markers (feature 072, contracts/test-report-markers.md)" do
+    defp checks_by_kind(checks), do: Map.new(checks, &{&1.kind, &1})
+
+    test "the r000020 replay: a failing new test carries its fix-test path and Reassess: no" do
+      assert {:ok, %{result: :partial, reassess: :no, checks: checks, unconfirmed: unconfirmed}} =
+               BugReport.parse_test(fixture("test_only_new_test.md"))
+
+      assert unconfirmed == ["New / updated tests"]
+      by = checks_by_kind(checks)
+      assert by.new_tests.fix_tests == ["tests/test_retry.py"]
+      assert by.new_tests.result == :fail
+      assert by.reproduction.fix_tests == []
+      assert by.regression.deferral == nil
+    end
+
+    test "Reassess is :unknown when absent and follows yes/no otherwise" do
+      assert {:ok, %{reassess: :unknown}} =
+               BugReport.parse_test(fixture("test_only_no_reassess_field.md"))
+
+      assert {:ok, %{reassess: :yes}} = BugReport.parse_test(fixture("test_only_reassess_yes.md"))
+      assert {:ok, %{reassess: :no}} = BugReport.parse_test(fixture("test_only_new_test.md"))
+
+      assert {:ok, %{reassess: :unknown}} =
+               BugReport.parse_test("- **Result**: partial\n- **Reassess**: maybe\n")
+    end
+
+    test "the unmarked and the regression-failed fixtures keep their facts" do
+      assert {:ok, %{checks: checks}} =
+               BugReport.parse_test(fixture("test_only_unmarked_extra.md"))
+
+      lint = Enum.find(checks, &(&1.check =~ "Lint"))
+      assert %{result: :fail, kind: :other, fix_tests: [], deferral: nil} = lint
+
+      assert {:ok, %{unconfirmed: unconfirmed}} =
+               BugReport.parse_test(fixture("test_only_regression_failed.md"))
+
+      assert unconfirmed == ["New / updated tests", "Regression suite"]
+
+      assert {:ok, %{unconfirmed: ["New / updated tests", "Regression suite"], checks: [_, _]}} =
+               BugReport.parse_test(fixture("test_only_missing_regression.md"))
+    end
+
+    test "a deferral names category and reason; the r000021 replay" do
+      assert {:ok, %{checks: checks}} = BugReport.parse_test(fixture("test_deferred_ci.md"))
+      ci = Enum.find(checks, &(&1.check =~ "CI leg"))
+
+      assert ci.deferral == %{
+               category: :ci,
+               subject: nil,
+               reason: "only observable on the CI runner"
+             }
+
+      assert ci.result == :not_run
+      assert ci.kind == :other
+    end
+
+    test "an environment deferral keeps a multi-word subject, whitespace collapsed" do
+      assert {:ok, %{checks: checks}} =
+               BugReport.parse_test(fixture("test_deferred_environment_docker.md"))
+
+      assert %{
+               category: :environment,
+               subject: "docker compose",
+               reason: "compose stack not started"
+             } =
+               Enum.find(checks, & &1.deferral).deferral
+
+      text = """
+      - **Result**: partial
+
+      ## Checks Performed
+
+      | Check | Command / Action | Result | Notes |
+      |-------|------------------|--------|-------|
+      | DB | x | not-run | [deferred: environment   container    engine : no daemon] |
+      """
+
+      assert {:ok, %{checks: [%{deferral: %{subject: "container engine", reason: "no daemon"}}]}} =
+               BugReport.parse_test(text)
+    end
+
+    test "the postgres and lockfile fixtures parse as environment deferrals" do
+      for {file, subject} <- [
+            {"test_deferred_environment_postgres.md", "postgres"},
+            {"test_deferred_environment_lockfile.md", "poetry"}
+          ] do
+        assert {:ok, %{checks: checks}} = BugReport.parse_test(fixture(file))
+
+        assert %{category: :environment, subject: ^subject} =
+                 Enum.find(checks, & &1.deferral).deferral
+      end
+    end
+
+    test "an unknown category is kept as written; a malformed token is malformed" do
+      assert {:ok, %{checks: checks}} =
+               BugReport.parse_test(fixture("test_deferred_unknown_category.md"))
+
+      assert %{category: "weekends"} = Enum.find(checks, & &1.deferral).deferral
+
+      assert {:ok, %{checks: checks}} =
+               BugReport.parse_test(fixture("test_deferred_malformed.md"))
+
+      assert {:malformed, "[deferred: ci only observable on the CI runner]"} =
+               Enum.find(checks, & &1.deferral).deferral
+    end
+
+    test "a deferral without a reason, and a second deferral on one row, are malformed" do
+      text = fn notes ->
+        """
+        - **Result**: partial
+
+        ## Checks Performed
+
+        | Check | Command / Action | Result | Notes |
+        |-------|------------------|--------|-------|
+        | X | x | not-run | #{notes} |
+        """
+      end
+
+      for notes <- ["[deferred: ci:]", "[deferred: ci: a] [deferred: production: b]"] do
+        assert {:ok, %{checks: [%{deferral: {:malformed, _}}]}} =
+                 BugReport.parse_test(text.(notes))
+      end
+    end
+
+    test "a deferral on the reproduction row is parsed (the guard refuses it, not the reader)" do
+      assert {:ok, %{checks: [%{kind: :reproduction, deferral: %{category: :production}} | _]}} =
+               BugReport.parse_test(fixture("test_deferred_reproduction.md"))
+    end
+
+    test "both markers on one report" do
+      assert {:ok, %{checks: checks}} = BugReport.parse_test(fixture("test_only_and_deferred.md"))
+      assert Enum.any?(checks, &(&1.fix_tests == ["tests/test_retry.py"]))
+      assert Enum.any?(checks, &match?(%{deferral: %{category: :ci}}, &1))
+    end
+
+    test "several fix-test tokens in one cell; other text is ignored; an empty path is not a marker" do
+      text = """
+      - **Result**: partial
+
+      ## Checks Performed
+
+      | Check | Command / Action | Result | Notes |
+      |-------|------------------|--------|-------|
+      | New / updated tests | x | fail | see [fix-test: a.py] and [fix-test:  b/c.py ] [fix-test: ] |
+      """
+
+      assert {:ok, %{checks: [%{fix_tests: ["a.py", "b/c.py"]}]}} = BugReport.parse_test(text)
+    end
+
+    test "every 070 fixture's 070 fields are unchanged" do
+      for {file, result, unconfirmed} <- [
+            {"test_verified.md", :verified, []},
+            {"test_partial.md", :partial, ["Regression suite"]},
+            {"test_failed.md", :failed, ["Reproduction (post-fix)"]},
+            {"test_verified_skipped_regression.md", :verified, ["Regression suite"]},
+            {"test_bom.md", :verified, []}
+          ] do
+        assert {:ok,
+                %{result: ^result, unconfirmed: ^unconfirmed, reassess: :unknown, checks: checks}} =
+                 BugReport.parse_test(fixture(file))
+
+        assert Enum.all?(checks, &(&1.fix_tests == [] and &1.deferral == nil))
+      end
+    end
+  end
 end

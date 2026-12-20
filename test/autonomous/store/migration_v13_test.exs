@@ -80,15 +80,14 @@ defmodule Autonomous.Store.MigrationV13Test do
     |> Jason.decode!()
   end
 
-  test "the v13 migration is registered and appends the last attribute of three tables" do
-    assert Migrations.current_version() == 13
+  test "the v13 migration is registered and appended its attribute to three tables" do
     assert {13, description, fun} = List.keyfind(Migrations.all(), 13, 0)
     assert description == "append feature workflow and bugfix attempt"
     assert is_function(fun, 0)
 
-    assert List.last(Schema.table(:speckit_feature_run).attributes) == :workflow
+    assert :workflow in Schema.table(:speckit_feature_run).attributes
     assert List.last(Schema.table(:speckit_phase_attempt).attributes) == :bugfix_attempt
-    assert List.last(Schema.table(:speckit_checkpoint).attributes) == :bugfix_attempt
+    assert :bugfix_attempt in Schema.table(:speckit_checkpoint).attributes
 
     assert %Records.FeatureRun{}.workflow == nil
     assert %Records.PhaseAttempt{}.bugfix_attempt == nil
@@ -101,11 +100,22 @@ defmodule Autonomous.Store.MigrationV13Test do
           {:speckit_phase_attempt, Records.PhaseAttempt, :bugfix_attempt},
           {:speckit_checkpoint, Records.Checkpoint, :bugfix_attempt}
         ] do
-      v12 = Schema.table(table).attributes -- [field]
+      # Attributes later migrations appended (v14) are not part of the v13 tuple.
+      later = [:bugfix_outcomes, :verify_after_merge, :bugfix_refix]
+      v13 = Schema.table(table).attributes -- later
+      v12 = v13 -- [field]
       tuple = List.to_tuple([table | Enum.map(v12, fn _ -> nil end)])
       migrated = Tuple.insert_at(tuple, tuple_size(tuple), nil)
 
-      assert {:ok, %^module{} = record} = Records.decode(table, migrated)
+      # ...plus the v14 trailing nils, so the tuple is what the current schema decodes.
+      current =
+        Enum.reduce(later, migrated, fn name, t ->
+          if name in Schema.table(table).attributes,
+            do: Tuple.insert_at(t, tuple_size(t), nil),
+            else: t
+        end)
+
+      assert {:ok, %^module{} = record} = Records.decode(table, current)
       assert Map.fetch!(record, field) == nil
       assert {:error, {:damaged, _, _}} = Records.decode(table, tuple)
     end

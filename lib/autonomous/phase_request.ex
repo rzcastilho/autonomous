@@ -87,6 +87,11 @@ defmodule Autonomous.PhaseRequest do
       directory and the slug the command is given.
     * `:evidence` — (070) earlier attempts' report paths, listed for `:assess`; `[]` (default)
       adds nothing.
+    * `:bugfix_refix` — (072) the re-fix of the attempt this `fix` session is (default 0): from 1
+      the session also gets the re-fix evidence block naming the archived reports.
+    * `:bugfix_max_refixes` — (072) the run's re-fix bound (default 0 here: no marker or test-file
+      fragment); `:bugfix_accept_deferred` — (072) whether `test` is told it may defer a check
+      (default `false`). With both off every bugfix prompt is byte-identical to 071.
     * `:now` — (071) the `DateTime` the session's time budget is counted from (default
       `DateTime.utc_now/0`); tests pin it. Every prompt ends with the budget block
       (`priv/prompts/session_budget.md`), computed from the resolved `:deadline_ms`.
@@ -107,6 +112,7 @@ defmodule Autonomous.PhaseRequest do
         |> append_bugfix_environment(feature, phase, attempt)
         |> append_capabilities(phase, capabilities(opts), container_engine)
         |> append_container_engine(phase, container_engine)
+        |> append_bugfix_routing(feature, phase, attempt, opts)
         |> append_attachments(feature, phase, harness)
         |> append_issue(feature, phase)
         |> append_resume_prompt(Keyword.get(opts, :resume_prompt))
@@ -458,6 +464,43 @@ defmodule Autonomous.PhaseRequest do
   end
 
   defp append_bugfix_environment(prompt, _feature, _phase, _attempt), do: prompt
+
+  # 072: the marker and test-file fragments (re-fix on), the deferral fragment (verify after merge
+  # on) and the re-fix evidence for a `fix` session that is itself a re-fix. A run with both
+  # settings off, or a spec-driven feature, gets nothing — byte-identical to 071.
+  defp append_bugfix_routing(prompt, feature, phase, attempt, opts)
+       when phase in @bugfix_phases do
+    max_refixes = Keyword.get(opts, :bugfix_max_refixes) || 0
+    refix = Keyword.get(opts, :bugfix_refix) || 0
+    accept_deferred? = Keyword.get(opts, :bugfix_accept_deferred) == true
+
+    fragments =
+      List.flatten([
+        if(phase == :test and max_refixes > 0, do: ["bug_test_markers"], else: []),
+        if(phase == :test and accept_deferred?, do: ["bug_test_deferred"], else: []),
+        if(phase == :fix and max_refixes > 0, do: ["bug_fix_tests"], else: []),
+        if(phase == :fix and refix > 0, do: ["bug_refix"], else: [])
+      ])
+
+    Enum.reduce(fragments, prompt, fn name, acc ->
+      acc <> "\n\n" <> routing_fragment(name, feature, attempt, refix)
+    end)
+  end
+
+  defp append_bugfix_routing(prompt, _feature, _phase, _attempt, _opts), do: prompt
+
+  defp routing_fragment(name, feature, attempt, refix) do
+    [{_, archived_fix}, {_, archived_test}] =
+      BugDir.archive_names(feature, attempt, max(refix, 1))
+
+    name
+    |> Prompts.load()
+    |> String.replace("{{REPORT_DIR}}", BugDir.path(feature, attempt))
+    |> String.replace("{{REFIX}}", Integer.to_string(refix))
+    |> String.replace("{{FIX_REPORT}}", archived_fix)
+    |> String.replace("{{TEST_REPORT}}", archived_test)
+    |> String.trim_trailing()
+  end
 
   # 067 — same scope as the fixed-environment note. `engine_note?` is true only when the
   # container-engine note follows, so docker usage rules are stated once.

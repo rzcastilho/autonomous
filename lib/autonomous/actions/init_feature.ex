@@ -19,6 +19,8 @@ defmodule Autonomous.Actions.InitFeature do
       # the declared type, so `nil` (a valid, intended default) trips
       # "expected string, got: nil". `{:or, [nil, :string]}` accepts both.
       resume_prompt: [type: {:or, [nil, :string]}, default: nil],
+      # 072: the attempt a resumed bug fix carries on in; `nil` for a spec-driven feature.
+      resume_attempt: [type: {:or, [nil, :pos_integer]}, default: nil],
       remediation_prompt: [type: {:or, [nil, :string]}, default: nil],
       remediation_model: [type: {:or, [nil, :string]}, default: nil],
       run_context: [type: :any, default: nil]
@@ -41,6 +43,7 @@ defmodule Autonomous.Actions.InitFeature do
        phase: phase,
        resume_phase: phase,
        resume_prompt: params.resume_prompt,
+       resume_attempt: Map.get(params, :resume_attempt),
        remediation_prompt: params.remediation_prompt,
        remediation_model: params.remediation_model,
        run_context: Map.get(params, :run_context),

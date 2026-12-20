@@ -205,6 +205,15 @@ defmodule Autonomous.ConsoleProjection do
     broadcast_feed(state, model)
   end
 
+  defp broadcast_diff(state, [:speckit, :bugfix, :outcome], model, %{feature_id: id}) do
+    broadcast(
+      state,
+      {:console, :feature_updated, %{id: id, feature: Map.get(model.features, id)}}
+    )
+
+    broadcast_feed(state, model)
+  end
+
   # A new run may have dropped every feature slice; open LiveViews reseed from
   # it on the next reconcile tick.
   defp broadcast_diff(state, [:speckit, :run, :start], model, _metadata),

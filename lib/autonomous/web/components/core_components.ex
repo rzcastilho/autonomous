@@ -211,19 +211,39 @@ defmodule Autonomous.Web.CoreComponents do
   # read here; `nil` adds nothing.
   attr(:attempt, :integer, default: nil)
   attr(:attempt_limit, :integer, default: nil)
+  # 072: why the attempts before this one ended; the latest attempt-ending one is named here.
+  attr(:outcomes, :list, default: nil)
 
   def phase_position_label(assigns) do
     {phase, n, total} = phase_position(assigns.phases, assigns[:workflow])
-    attempt = bugfix_sublabel(assigns[:attempt], assigns[:attempt_limit])
+
+    attempt =
+      List.wrap(bugfix_sublabel(assigns[:attempt], assigns[:attempt_limit])) ++
+        List.wrap(refix_sublabel(assigns[:attempt], assigns[:outcomes]))
 
     assigns =
       assign(assigns,
-        position: Enum.join(["#{phase} · #{n}/#{total}" | List.wrap(attempt)], " · ")
+        position: Enum.join(["#{phase} · #{n}/#{total}" | attempt], " · "),
+        ended: ended_text(assigns[:outcomes])
       )
 
     ~H"""
     <span class="phase-position" data-phase-position>{@position}</span>
+    <span :if={@ended} class="phase-position cell-truncate bugfix-cause" data-bugfix-ended title={@ended}>
+      {@ended}
+    </span>
     """
+  end
+
+  # The latest outcome that ended an attempt (`refix == 0`), in the one wording (072, FR-002).
+  defp ended_text(outcomes) do
+    case Enum.filter(outcomes || [], &(&1.refix == 0)) do
+      [] ->
+        nil
+
+      ended ->
+        ended |> List.last() |> Autonomous.BugfixOutcome.outcome_text(:report)
+    end
   end
 
   defp remediation_sublabel(%{attempt: attempt, limit: limit})
@@ -238,6 +258,17 @@ defmodule Autonomous.Web.CoreComponents do
   end
 
   defp bugfix_sublabel(_attempt, _limit), do: nil
+
+  # 072: the re-fix the shown attempt is in — the highest one recorded for it. A re-fix of an
+  # earlier attempt is history, not position.
+  defp refix_sublabel(attempt, outcomes) when is_integer(attempt) do
+    case for(%{attempt: ^attempt, refix: k} when k > 0 <- outcomes || [], do: k) do
+      [] -> nil
+      ks -> "re-fix #{Enum.max(ks)}"
+    end
+  end
+
+  defp refix_sublabel(_attempt, _outcomes), do: nil
 
   defp chunk_sublabel(nil), do: nil
   defp chunk_sublabel(%{scope: :whole_list}), do: nil

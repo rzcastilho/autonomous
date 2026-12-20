@@ -3,11 +3,11 @@ defmodule Autonomous.Store.MigrationsTest do
 
   alias Autonomous.Store.Migrations
 
-  test "current_version/0 is 13 (… + phase_attempt.harness + the bugfix fields)" do
-    assert Migrations.current_version() == 13
+  test "current_version/0 is 14 (… + the bugfix fields + the bugfix routing fields)" do
+    assert Migrations.current_version() == 14
   end
 
-  test "all/0 is the v2 refusal, the v3 pr_url transform, the v4 advanced_with_findings transform, the v5 spec_number transform, the v6 clarify_round create, the v7 continue_restore_failure transform, the v8 conversations transform, the v9 attachments transform, the v10 issue transform, the v11 run_settings sources transform, the v12 phase_attempt harness transform, and the v13 bugfix fields transform" do
+  test "all/0 is the v2 refusal, the v3 pr_url transform, the v4 advanced_with_findings transform, the v5 spec_number transform, the v6 clarify_round create, the v7 continue_restore_failure transform, the v8 conversations transform, the v9 attachments transform, the v10 issue transform, the v11 run_settings sources transform, the v12 phase_attempt harness transform, the v13 bugfix fields transform, and the v14 bugfix routing fields transform" do
     assert [
              {2, v2_description, v2_fun},
              {3, v3_description, v3_fun},
@@ -20,7 +20,8 @@ defmodule Autonomous.Store.MigrationsTest do
              {10, v10_description, v10_fun},
              {11, v11_description, v11_fun},
              {12, v12_description, v12_fun},
-             {13, v13_description, v13_fun}
+             {13, v13_description, v13_fun},
+             {14, v14_description, v14_fun}
            ] = Migrations.all()
 
     assert v2_description =~ "019 clean break"
@@ -59,6 +60,9 @@ defmodule Autonomous.Store.MigrationsTest do
 
     assert v13_description =~ "workflow and bugfix attempt"
     assert is_function(v13_fun, 0)
+
+    assert v14_description =~ "bugfix outcomes"
+    assert is_function(v14_fun, 0)
   end
 
   describe "apply_pending/1" do
@@ -88,18 +92,16 @@ defmodule Autonomous.Store.MigrationsTest do
       alias Autonomous.Store.{Mnesia, Records, Schema}
 
       v10 = Schema.table(:speckit_feature_run).attributes
-      v4 = v10 -- [:spec_number, :attachments, :issue, :workflow]
+      v4 =
+        v10 --
+          [:spec_number, :attachments, :issue, :workflow, :bugfix_outcomes, :verify_after_merge]
 
       # Reshape the live table back into the v4 record it would have on disk
-      # (spec_number, attachments, issue and workflow are the four trailing
-      # attributes), then write two rows through that older shape.
+      # (spec_number, attachments, issue, workflow, bugfix_outcomes and verify_after_merge
+      # are the six trailing attributes), then write two rows through that older shape.
       Mnesia.transform_table(
         :speckit_feature_run,
-        &(&1
-          |> Tuple.delete_at(tuple_size(&1) - 1)
-          |> Tuple.delete_at(tuple_size(&1) - 2)
-          |> Tuple.delete_at(tuple_size(&1) - 3)
-          |> Tuple.delete_at(tuple_size(&1) - 4)),
+        fn t -> t |> Tuple.to_list() |> Enum.drop(-6) |> List.to_tuple() end,
         v4
       )
 
@@ -120,8 +122,14 @@ defmodule Autonomous.Store.MigrationsTest do
       )
 
       # ...and the checkpoint table back to its v12 shape for migration 13.
-      cp_v12 = List.delete(Schema.table(:speckit_checkpoint).attributes, :bugfix_attempt)
-      Mnesia.transform_table(:speckit_checkpoint, &Tuple.delete_at(&1, tuple_size(&1) - 1), cp_v12)
+      cp_v12 =
+        Schema.table(:speckit_checkpoint).attributes -- [:bugfix_attempt, :bugfix_refix]
+
+      Mnesia.transform_table(
+        :speckit_checkpoint,
+        fn t -> t |> Tuple.to_list() |> Enum.drop(-2) |> List.to_tuple() end,
+        cp_v12
+      )
 
       # ...and run_settings back to its v10 shape for migration 11.
       rs_v10 = List.delete(Schema.table(:speckit_run_settings).attributes, :sources)
@@ -169,7 +177,7 @@ defmodule Autonomous.Store.MigrationsTest do
 
     assert output =~ "BOOT_OK"
     assert output =~ "SECOND_BOOT_OK"
-    assert output =~ "VERSION_AFTER [{:speckit_meta, :schema_version, 13}]"
+    assert output =~ "VERSION_AFTER [{:speckit_meta, :schema_version, 14}]"
     # Nothing dropped or truncated; each row's spec_number equals its own
     # :number (FR-007) — a backfill, not an invented value.
     assert output =~ ~s(MIGRATED {"001", 1, 1, :done})
@@ -230,14 +238,13 @@ defmodule Autonomous.Store.MigrationsTest do
       boot_script(dir, """
       alias Autonomous.Store.{Mnesia, Records, Schema}
 
-      v8 = Schema.table(:speckit_feature_run).attributes -- [:attachments, :issue, :workflow]
+      v8 =
+        Schema.table(:speckit_feature_run).attributes --
+          [:attachments, :issue, :workflow, :bugfix_outcomes, :verify_after_merge]
 
       Mnesia.transform_table(
         :speckit_feature_run,
-        &(&1
-          |> Tuple.delete_at(tuple_size(&1) - 1)
-          |> Tuple.delete_at(tuple_size(&1) - 2)
-          |> Tuple.delete_at(tuple_size(&1) - 3)),
+        fn t -> t |> Tuple.to_list() |> Enum.drop(-5) |> List.to_tuple() end,
         v8
       )
 

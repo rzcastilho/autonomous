@@ -3132,6 +3132,29 @@ textarea {
   white-space: nowrap;
 }
 
+.bugfix-cause {
+  font-family: var(--font-sans);
+}
+
+.bugfix-outcomes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+}
+
+.bugfix-outcomes li + li {
+  margin-top: var(--sp-4);
+}
+
+/* A deferral's reason is prose (sans); the check and its category stay mono chips. */
+.verify-reason {
+  font-family: var(--font-sans);
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+}
+
 .cell-progress {
   min-width: var(--phase-strip-min);
 }

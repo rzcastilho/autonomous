@@ -75,8 +75,8 @@ defmodule Autonomous.RunContextHarnessTest do
       assert ctx.harness_routes == nil
     end
 
-    test "the recorded keys number fourteen (070 added the bugfix attempt limit)" do
-      assert length(RunContext.keys()) == 14
+    test "the recorded keys number sixteen (070 added the bugfix attempt limit, 072 two more)" do
+      assert length(RunContext.keys()) == 16
       assert :harness_default in RunContext.keys()
       assert :harness_routes in RunContext.keys()
     end

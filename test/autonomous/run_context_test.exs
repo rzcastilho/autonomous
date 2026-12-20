@@ -271,7 +271,7 @@ defmodule Autonomous.RunContextTest do
       assert Keyword.get(merged, :auto_remediation_threshold) == "high"
       assert Keyword.get(merged, :clarify_max_rounds) == 1
       # eleven recorded keys + the two harness keys (066), minus the two the record supplied
-      assert length(fell_back) == 12
+      assert length(fell_back) == 14
       assert :harness_routes in fell_back
     end
 
@@ -356,7 +356,7 @@ defmodule Autonomous.RunContextTest do
 
       assert Keyword.fetch(merged, :pr_base) == :error
       assert :pr_base in fell_back
-      assert length(fell_back) == 14
+      assert length(fell_back) == 16
     end
 
     test "explicit opt > recorded > absent precedence holds for the auto-remediation fields too" do
@@ -458,5 +458,73 @@ defmodule Autonomous.RunContextBugfixTest do
     ctx = RunContext.capture(bugfix_max_attempts: 1)
     assert RunContext.to_map(ctx)["bugfix_max_attempts"] == 1
     assert RunContext.from_map(RunContext.to_map(ctx)).bugfix_max_attempts == 1
+  end
+
+  # Feature 072: the re-fix bound and the verify-after-merge opt-in follow the same rules.
+  describe "bugfix_max_refixes and bugfix_accept_deferred (072)" do
+    setup do
+      keys = [:bugfix_max_refixes, :bugfix_accept_deferred]
+      prior = for k <- keys, do: {k, Application.fetch_env(:autonomous, k)}
+      Enum.each(keys, &Application.delete_env(:autonomous, &1))
+
+      on_exit(fn ->
+        for {k, p} <- prior do
+          case p do
+            {:ok, v} -> Application.put_env(:autonomous, k, v)
+            :error -> Application.delete_env(:autonomous, k)
+          end
+        end
+      end)
+    end
+
+    test "not declared: nothing is recorded" do
+      map = RunContext.to_map(RunContext.capture([]))
+      refute Map.has_key?(map, "bugfix_max_refixes")
+      refute Map.has_key?(map, "bugfix_accept_deferred")
+    end
+
+    test "run option > recorded > file, and false is a real value" do
+      Application.put_env(:autonomous, :bugfix_max_refixes, 2)
+      Application.put_env(:autonomous, :bugfix_accept_deferred, true)
+      assert RunContext.capture([]).bugfix_max_refixes == 2
+      assert RunContext.capture([]).bugfix_accept_deferred == true
+
+      recorded =
+        RunContext.from_map(%{"bugfix_max_refixes" => 0, "bugfix_accept_deferred" => false})
+
+      {merged, _, taken} = RunContext.merge_detailed([], recorded)
+      assert :bugfix_max_refixes in taken and :bugfix_accept_deferred in taken
+      assert RunContext.capture(merged).bugfix_max_refixes == 0
+      assert RunContext.capture(merged).bugfix_accept_deferred == false
+
+      {merged, _} = RunContext.merge([bugfix_max_refixes: 3], recorded)
+      assert RunContext.capture(merged).bugfix_max_refixes == 3
+    end
+
+    test "round-trips through the recorded map, false included" do
+      ctx = RunContext.capture(bugfix_max_refixes: 0, bugfix_accept_deferred: false)
+      map = RunContext.to_map(ctx)
+      assert map["bugfix_max_refixes"] == 0
+      assert map["bugfix_accept_deferred"] == false
+      restored = RunContext.from_map(map)
+      assert restored.bugfix_max_refixes == 0
+      assert restored.bugfix_accept_deferred == false
+    end
+
+    test "the validators and the report wording" do
+      assert Autonomous.Bugfix.valid_max_refixes?(0)
+      assert Autonomous.Bugfix.valid_max_refixes?(3)
+      refute Autonomous.Bugfix.valid_max_refixes?(4)
+      refute Autonomous.Bugfix.valid_max_refixes?(-1)
+      refute Autonomous.Bugfix.valid_max_refixes?("1")
+      assert Autonomous.Bugfix.default_max_refixes() == 1
+
+      assert Autonomous.Report.format_reason(
+               {:preflight,
+                [{:invalid_bugfix_max_refixes, 4}, {:invalid_bugfix_accept_deferred, "yes"}]}
+             ) ==
+               "preflight failed: bugfix_max_refixes 4 is not an integer from 0 to 3; " <>
+                 ~s|bugfix_accept_deferred "yes" is not a boolean|
+    end
   end
 end

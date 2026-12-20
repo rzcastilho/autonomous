@@ -322,13 +322,34 @@ defmodule Autonomous.Coordinator do
     }
   end
 
-  # 070: `%{feature_id => %{attempts: n}}` for the run's bug fixes, `nil` when it has none.
+  # 070: `%{feature_id => %{attempts: n, outcomes: [...]}}` for the run's bug fixes, `nil` when it
+  # has none. 072: `outcomes` (why each attempt ended) is present only once one is recorded.
   defp bugfix_report(%__MODULE__{run_key: nil}), do: nil
 
   defp bugfix_report(%__MODULE__{run_key: run_key}) do
     case Query.bugfix_attempts(run_key) do
-      attempts when attempts == %{} -> nil
-      attempts -> Map.new(attempts, fn {id, n} -> {id, %{attempts: n}} end)
+      attempts when attempts == %{} ->
+        nil
+
+      attempts ->
+        outcomes = Query.bugfix_outcomes(run_key)
+        verify = Query.bugfix_verify_after_merge(run_key)
+
+        # `outcomes` and `verify_after_merge` join the entry only once recorded, so a bug fix
+        # that never ended an attempt reports exactly what it did before 072.
+        Map.new(attempts, fn {id, n} ->
+          entry = %{attempts: n}
+
+          entry =
+            if list = Map.get(outcomes, id), do: Map.put(entry, :outcomes, list), else: entry
+
+          entry =
+            if annotation = Map.get(verify, id),
+              do: Map.put(entry, :verify_after_merge, annotation),
+              else: entry
+
+          {id, entry}
+        end)
     end
   end
 

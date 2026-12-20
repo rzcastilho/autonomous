@@ -32,7 +32,8 @@ defmodule Autonomous.Web.RunSettingsView do
   # unchanged — the harness rows appear only once a route exists. 070: the bugfix attempt
   # limit likewise appears only on a record that holds it.
   defp shown?(key, nil)
-       when key in ~w(harness_default harness_routes bugfix_max_attempts),
+       when key in ~w(harness_default harness_routes bugfix_max_attempts bugfix_max_refixes
+                      bugfix_accept_deferred),
        do: false
 
   defp shown?(_key, _value), do: true

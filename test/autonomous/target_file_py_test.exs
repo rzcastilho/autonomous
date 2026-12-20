@@ -784,6 +784,27 @@ defmodule Autonomous.TargetFilePyTest do
       assert {0, ""} = check(repo, @run_full)
     end
 
+    test "[run.bugfix] accepts the 072 keys at their bounds (feature 072)", %{repo: repo} do
+      for body <- [
+            "max_refixes = 0\naccept_deferred = false\n",
+            "max_refixes = 3\naccept_deferred = true\n"
+          ] do
+        assert {0, ""} = check(repo, "version = 1\n[run.bugfix]\nmax_attempts = 2\n" <> body)
+      end
+    end
+
+    test "[run.bugfix] refuses an out-of-range re-fix bound and a non-boolean opt-in by key",
+         %{repo: repo} do
+      assert {2, out} =
+               check(
+                 repo,
+                 "version = 1\n[run.bugfix]\nmax_refixes = 4\naccept_deferred = \"yes\"\n"
+               )
+
+      assert out =~ "run.bugfix.max_refixes: must be an integer from 0 to 3"
+      assert out =~ "run.bugfix.accept_deferred: must be a boolean"
+    end
+
     test "an empty [run] and a no-op sub-table are valid", %{repo: repo} do
       assert {0, ""} = check(repo, "version = 1\n[run]\n")
       assert {0, ""} = check(repo, "version = 1\n[run.models]\n")

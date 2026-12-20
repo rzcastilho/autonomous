@@ -14,6 +14,8 @@ defmodule Autonomous.FeatureAgent do
       `phase` which advances); `resume_prompt` — an optional operator note
       carried alongside it. Both are a stable anchor for future prompt
       injection (state only — no phase request is altered by this feature).
+    * `resume_attempt` — (072, FR-022) for a bug fix, the attempt the run was resumed in (fixed at
+      init); `nil` for a spec-driven feature. The operator's guidance reaches only that attempt.
     * `session_id` — Claude session id, carried forward for resume.
     * `status` — `:pending → :running →` terminal (`:done | :escalated |
       :halted | :failed`), set by `feature.finalize`.
@@ -47,6 +49,7 @@ defmodule Autonomous.FeatureAgent do
       phase: [type: :atom, default: nil],
       resume_phase: [type: :atom, default: nil],
       resume_prompt: [type: :string, default: nil],
+      resume_attempt: [type: {:or, [nil, :pos_integer]}, default: nil],
       remediation_prompt: [type: {:or, [nil, :string]}, default: nil],
       remediation_model: [type: {:or, [nil, :string]}, default: nil],
       run_context: [type: :any, default: nil],

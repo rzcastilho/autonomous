@@ -143,4 +143,197 @@ defmodule Autonomous.BugfixTest do
     phase = String.to_existing_atom("plan")
     assert_raise FunctionClauseError, fn -> Bugfix.next(phase, :ok, %{}) end
   end
+
+  # ---- feature 072: rows 10a and 10b ---------------------------------------------------------
+
+  describe "rows 10a/10b and the 072 notes" do
+    alias Autonomous.BugReport
+
+    @fixtures Path.expand("../fixtures/bug_reports", __DIR__)
+    @off %{refix_left: 0, max_refixes: 0, accept_deferred: false}
+    @one %{refix_left: 1, max_refixes: 1, accept_deferred: false}
+    @verify %{refix_left: 0, max_refixes: 0, accept_deferred: true}
+
+    defp fixture(name) do
+      {:ok, report} =
+        @fixtures |> Path.join(name <> ".md") |> File.read!() |> BugReport.parse_test()
+
+      report
+    end
+
+    defp test_signals(name, extra), do: bug(fixture(name), extra)
+
+    defp deferral(check, accepted?, refusal \\ nil),
+      do: %{
+        check: check,
+        category: :ci,
+        subject: nil,
+        reason: "only on CI",
+        accepted?: accepted?,
+        refusal: refusal
+      }
+
+    test "row 10a — a confined failure, owned, with a re-fix left, goes back to fix" do
+      signals =
+        test_signals("test_only_new_test", %{
+          bugfix_route: @one,
+          owned: {:ok, ["tests/test_retry.py"]}
+        })
+
+      assert Bugfix.next(:test, :ok, signals) == {:refix, {:test_only, ["New / updated tests"]}}
+    end
+
+    test "row 10a — a spent bound is row 11 with the re-fix-spent note" do
+      signals =
+        test_signals("test_only_new_test", %{
+          bugfix_route: %{@one | refix_left: 0},
+          owned: {:ok, ["tests/test_retry.py"]}
+        })
+
+      assert {:reassess, {:test, :partial, ["New / updated tests"], [refix_spent: true]}} =
+               Bugfix.next(:test, :ok, signals)
+    end
+
+    test "row 10a — files the attempt did not change are row 11 with the not-owned note" do
+      signals =
+        test_signals("test_only_new_test", %{
+          bugfix_route: @one,
+          owned: {:not_owned, ["tests/test_retry.py"]}
+        })
+
+      assert {:reassess,
+              {:test, :partial, ["New / updated tests"], [not_owned: ["tests/test_retry.py"]]}} =
+               Bugfix.next(:test, :ok, signals)
+    end
+
+    test "row 10a — no ownership signal is no re-fix" do
+      signals = test_signals("test_only_new_test", %{bugfix_route: @one})
+
+      assert Bugfix.next(:test, :ok, signals) ==
+               {:reassess, {:test, :partial, ["New / updated tests"]}}
+    end
+
+    test "a bound of 0 is 070: the 3-tuple with no note, even when ownership is signalled" do
+      signals =
+        test_signals("test_only_new_test", %{
+          bugfix_route: @off,
+          owned: {:not_owned, ["tests/test_retry.py"]}
+        })
+
+      assert Bugfix.next(:test, :ok, signals) ==
+               {:reassess, {:test, :partial, ["New / updated tests"]}}
+    end
+
+    test "row 10b — only accepted deferrals: done, carrying what was accepted" do
+      signals =
+        test_signals("test_deferred_ci", %{
+          bugfix_route: @verify,
+          deferred: [deferral("CI leg duration under 10 min", true)]
+        })
+
+      assert {:done, {:verify_after_merge, [accepted]}} = Bugfix.next(:test, :ok, signals)
+      assert accepted.check == "CI leg duration under 10 min"
+      assert accepted.category == :ci
+      refute Map.has_key?(accepted, :accepted?)
+    end
+
+    test "row 10b — off by default: the same report is a reassessment" do
+      signals =
+        test_signals("test_deferred_ci", %{
+          bugfix_route: @off,
+          deferred: [deferral("CI leg duration under 10 min", true)]
+        })
+
+      assert Bugfix.next(:test, :ok, signals) ==
+               {:reassess, {:test, :partial, []}}
+    end
+
+    test "row 10b — a refused deferral is row 11 with the refusal noted" do
+      signals =
+        test_signals("test_deferred_ci", %{
+          bugfix_route: @verify,
+          deferred: [
+            deferral("CI leg duration under 10 min", false, {:declared_capability, :docker})
+          ]
+        })
+
+      assert {:reassess,
+              {:test, :partial, [],
+               [refused: [{"CI leg duration under 10 min", {:declared_capability, :docker}}]]}} =
+               Bugfix.next(:test, :ok, signals)
+    end
+
+    test "row 10a before 10b: a confined failure plus an accepted deferral re-fixes first" do
+      signals =
+        test_signals("test_only_and_deferred", %{
+          bugfix_route: %{@one | accept_deferred: true},
+          owned: {:ok, ["tests/test_retry.py"]},
+          deferred: [deferral("CI leg duration under 10 min", true)]
+        })
+
+      assert Bugfix.next(:test, :ok, signals) == {:refix, {:test_only, ["New / updated tests"]}}
+    end
+
+    test "only rows 10 and 10b ever return done" do
+      for name <- fixture_names(), route <- [@off, @one, @verify] do
+        signals = test_signals(name, %{bugfix_route: route, owned: {:ok, []}, deferred: []})
+
+        case Bugfix.next(:test, :ok, signals) do
+          {:done, :done} -> assert fixture(name).result == :verified
+          {:done, {:verify_after_merge, _}} -> assert route.accept_deferred
+          _other -> :ok
+        end
+      end
+    end
+
+    test "parity sweep (SC-005): both settings off is 070's table for every report" do
+      for name <- fixture_names() do
+        report = fixture(name)
+
+        legacy =
+          if report.result == :verified and report.unconfirmed == [],
+            do: {:done, :done},
+            else:
+              {:reassess,
+               {:test, if(report.result == :verified, do: :partial, else: report.result),
+                report.unconfirmed}}
+
+        for signals <- [
+              bug(report),
+              bug(report, %{bugfix_route: @off}),
+              bug(report, %{bugfix_route: @off, owned: {:ok, ["tests/test_retry.py"]}}),
+              bug(report, %{bugfix_route: @off, owned: {:not_owned, ["x"]}, deferred: []})
+            ] do
+          assert Bugfix.next(:test, :ok, signals) == legacy, name
+        end
+      end
+    end
+
+    test "property: the re-fixes of one attempt never exceed the bound" do
+      for max <- 0..3, name <- fixture_names() do
+        {count, _} =
+          Enum.reduce(1..8, {0, 0}, fn _step, {refixes, used} ->
+            route = %{refix_left: max(max - used, 0), max_refixes: max, accept_deferred: false}
+
+            signals =
+              test_signals(name, %{bugfix_route: route, owned: {:ok, ["tests/test_retry.py"]}})
+
+            case Bugfix.next(:test, :ok, signals) do
+              {:refix, _} -> {refixes + 1, used + 1}
+              _other -> {refixes, used}
+            end
+          end)
+
+        assert count <= max
+      end
+    end
+
+    defp fixture_names do
+      @fixtures
+      |> File.ls!()
+      |> Enum.filter(&String.starts_with?(&1, "test_"))
+      |> Enum.map(&Path.rootname/1)
+      |> Enum.reject(&(&1 in ["test_skeleton", "test_bom", "test_missing_field"]))
+    end
+  end
 end

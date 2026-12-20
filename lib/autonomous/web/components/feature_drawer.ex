@@ -88,6 +88,7 @@ defmodule Autonomous.Web.FeatureDrawerComponent do
           workflow={workflow(@feature)}
           attempt={@feature[:bugfix_attempt]}
           attempt_limit={@feature[:bugfix_max_attempts]}
+          outcomes={@feature[:bugfix_outcomes]}
         />
         <ol class="drawer-phase-timeline">
           <li

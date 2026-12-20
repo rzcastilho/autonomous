@@ -56,7 +56,11 @@ defmodule Autonomous.PhaseStep do
         attempt ->
           Map.merge(span_meta, %{
             bugfix_attempt: attempt,
-            bugfix_max_attempts: Keyword.get(opts, :bugfix_max_attempts)
+            bugfix_max_attempts: Keyword.get(opts, :bugfix_max_attempts),
+            # 072: the re-fix in progress and the two routing settings ride with the attempt.
+            bugfix_refix: Keyword.get(opts, :bugfix_refix, 0),
+            bugfix_max_refixes: Keyword.get(opts, :bugfix_max_refixes, 0),
+            bugfix_accept_deferred: Keyword.get(opts, :bugfix_accept_deferred, false)
           })
       end
 
@@ -298,7 +302,14 @@ defmodule Autonomous.PhaseStep do
 
       signal_data =
         %{phase: phase, deadline_ms: timeout, conversation: [ordinal: ordinal]}
-        |> Map.merge(Map.take(span_meta, [:bugfix_attempt]))
+        |> Map.merge(
+          Map.take(span_meta, [
+            :bugfix_attempt,
+            :bugfix_refix,
+            :bugfix_max_refixes,
+            :bugfix_accept_deferred
+          ])
+        )
 
       signal_data =
         if operator_answers,

@@ -68,6 +68,11 @@ defmodule Autonomous.Store.Migrations do
   **transform**: every v12 row gets `nil`, which reads as the spec-driven workflow with no
   bugfix attempt.
 
+  Version 14 (feature 072, data-model.md) appends `speckit_feature_run.bugfix_outcomes` and
+  `verify_after_merge`, and `speckit_checkpoint.bugfix_refix`. A plain **transform**: every v13 row
+  gets `nil`, which reads as no recorded outcome, no verify-after-merge annotation and no re-fix
+  in progress.
+
   Version 8 (feature 040, data-model.md) appends
   `speckit_phase_attempt.conversations` — the list of conversation refs, one per
   session the attempt drove. A plain **transform**: every v7 row gets `nil`,
@@ -194,6 +199,12 @@ defmodule Autonomous.Store.Migrations do
     :bugfix_attempt
   ]
 
+  # v14 shapes (what migration 14 transforms INTO).
+  @feature_run_v14_attributes @feature_run_v13_attributes ++
+                                [:bugfix_outcomes, :verify_after_merge]
+
+  @checkpoint_v14_attributes @checkpoint_v13_attributes ++ [:bugfix_refix]
+
   # v11 shape of speckit_run_settings (what migration 11 transforms INTO).
   @run_settings_v11_attributes [:run_key, :settings, :captured_at, :sources]
 
@@ -202,7 +213,7 @@ defmodule Autonomous.Store.Migrations do
 
   @doc "The schema version this build of the orchestrator understands."
   @spec current_version() :: pos_integer()
-  def current_version, do: 13
+  def current_version, do: 14
 
   @doc "Every migration, ascending by version."
   @spec all() :: [migration()]
@@ -220,7 +231,9 @@ defmodule Autonomous.Store.Migrations do
       {10, "append speckit_feature_run.issue", &add_issue/0},
       {11, "append speckit_run_settings.sources", &add_run_settings_sources/0},
       {12, "append speckit_phase_attempt.harness", &add_attempt_harness/0},
-      {13, "append feature workflow and bugfix attempt", &add_bugfix_fields/0}
+      {13, "append feature workflow and bugfix attempt", &add_bugfix_fields/0},
+      {14, "append bugfix outcomes, verify-after-merge and re-fix count",
+       &add_bugfix_routing_fields/0}
     ]
   end
 
@@ -321,6 +334,26 @@ defmodule Autonomous.Store.Migrations do
     with :ok <- transform_table(:speckit_feature_run, append, @feature_run_v13_attributes),
          :ok <- transform_table(:speckit_phase_attempt, append, @phase_attempt_v13_attributes) do
       transform_table(:speckit_checkpoint, append, @checkpoint_v13_attributes)
+    end
+  end
+
+  # Feature 072: two appended attributes on the feature run, one on the checkpoint, all `nil`.
+  defp add_bugfix_routing_fields do
+    with :ok <-
+           transform_table(
+             :speckit_feature_run,
+             fn tuple ->
+               tuple
+               |> Tuple.insert_at(tuple_size(tuple), nil)
+               |> then(&Tuple.insert_at(&1, tuple_size(&1), nil))
+             end,
+             @feature_run_v14_attributes
+           ) do
+      transform_table(
+        :speckit_checkpoint,
+        &Tuple.insert_at(&1, tuple_size(&1), nil),
+        @checkpoint_v14_attributes
+      )
     end
   end
 

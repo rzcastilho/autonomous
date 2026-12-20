@@ -56,7 +56,12 @@ defmodule Autonomous.Actions.RunFeaturePhase do
       # 040: identity facets of this session for its conversation capture.
       conversation: [type: :any, required: false, default: nil],
       # 070: the attempt a bugfix phase belongs to (`nil` = not a bugfix phase / attempt 1).
-      bugfix_attempt: [type: {:or, [nil, :pos_integer]}, required: false, default: nil]
+      bugfix_attempt: [type: {:or, [nil, :pos_integer]}, required: false, default: nil],
+      # 072: the re-fix this bugfix session belongs to (0 = none) and the run's two routing
+      # settings, which only decide which prompt fragments a bugfix session gets.
+      bugfix_refix: [type: :non_neg_integer, required: false, default: 0],
+      bugfix_max_refixes: [type: :non_neg_integer, required: false, default: 0],
+      bugfix_accept_deferred: [type: :boolean, required: false, default: false]
     ]
 
   require Logger
@@ -130,6 +135,9 @@ defmodule Autonomous.Actions.RunFeaturePhase do
         deadline_ms: deadline_ms,
         harness: HarnessRoute.resolve(phase, Map.get(state, :run_context)),
         bugfix_attempt: attempt,
+        bugfix_refix: Map.get(params, :bugfix_refix, 0),
+        bugfix_max_refixes: Map.get(params, :bugfix_max_refixes, 0),
+        bugfix_accept_deferred: Map.get(params, :bugfix_accept_deferred, false),
         evidence: evidence(phase, state, attempt)
       )
 
@@ -222,7 +230,9 @@ defmodule Autonomous.Actions.RunFeaturePhase do
     end
   end
 
-  # Operator guidance is scoped to exactly the phase the run was resumed at —
+  # Operator guidance is scoped to exactly the phase the run was resumed at — and, for a bug fix
+  # (072, FR-022), to the attempt it was resumed in, plus that phase's re-fix `fix` when resumed
+  # at `test` —
   # the fixed `resume_phase` anchor, not the currently-advancing `phase` — and,
   # unchanged, reinjects on every retry of that phase (run_feature_phase_test.exs
   # "resume_prompt re-injects on every retry"). A *chunked* implement step
@@ -240,6 +250,20 @@ defmodule Autonomous.Actions.RunFeaturePhase do
   # those tasks. Without this the guidance lands on a task-phase that is
   # already complete and the sweep — the only session that could act on it —
   # never sees a word of it (observed live: 002/T105, mod-player).
+  defp resume_prompt_for(state, phase, params) when phase in @bugfix_phases do
+    attempt = Map.get(params, :bugfix_attempt) || 1
+    refix = Map.get(params, :bugfix_refix, 0)
+
+    cond do
+      # A new attempt starts from a reverted tree; the guidance was about the one resumed.
+      attempt != (Map.get(state, :resume_attempt) || 1) -> nil
+      phase == state.resume_phase -> state.resume_prompt
+      # Resumed at `test`: the re-fix `fix` the test report sends back to is that phase's loop.
+      state.resume_phase == :test and phase == :fix and refix > 0 -> state.resume_prompt
+      true -> nil
+    end
+  end
+
   defp resume_prompt_for(state, phase, params) do
     cond do
       phase != state.resume_phase -> nil

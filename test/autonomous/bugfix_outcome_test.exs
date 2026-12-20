@@ -42,4 +42,73 @@ defmodule Autonomous.BugfixOutcomeTest do
       assert BugfixOutcome.describe(term) == nil
     end
   end
+
+  describe "cause_text/1 (feature 072)" do
+    test "a 070 cause renders as before" do
+      assert BugfixOutcome.cause_text({:rejected, "no"}) == "review rejected the assessment: no"
+
+      assert BugfixOutcome.cause_text({:reassess, "wrong"}) ==
+               "fix asked for a new assessment: wrong"
+
+      assert BugfixOutcome.cause_text({:test, :failed, []}) == "test result failed"
+
+      assert BugfixOutcome.cause_text({:test, :partial, ["Regression suite", "Lint"]}) ==
+               "test result partial (unconfirmed: Regression suite, Lint)"
+    end
+
+    test "a test failure confined to the fix's own tests" do
+      assert BugfixOutcome.cause_text({:test_only, ["New / updated tests"]}) ==
+               "test failure confined to the fix's own tests: New / updated tests"
+
+      assert BugfixOutcome.cause_text({:test_only, ["A", "B"]}) ==
+               "test failure confined to the fix's own tests: A, B"
+    end
+
+    test "a 4-tuple joins its notes with a semicolon, in the documented order" do
+      base = "test result partial (unconfirmed: New / updated tests)"
+
+      assert BugfixOutcome.cause_text({:test, :partial, ["New / updated tests"], []}) == base
+
+      assert BugfixOutcome.cause_text(
+               {:test, :partial, ["New / updated tests"],
+                refix_spent: true,
+                refused: [{"CI leg", {:declared_capability, :docker}}],
+                not_owned: ["tests/a.py", "tests/b.py"]}
+             ) ==
+               base <>
+                 "; fix-test not in this attempt's changes: tests/a.py, tests/b.py" <>
+                 "; deferral refused: CI leg (declared capability docker)" <>
+                 "; re-fix bound spent"
+    end
+
+    test "every refusal has a reason" do
+      for {why, text} <- [
+            {:unknown_category, "unknown category"},
+            {:no_subject, "no subject named"},
+            {:malformed, "malformed marker"},
+            {{:project_dependency, "poetry.lock"}, "project dependency in poetry.lock"},
+            {:reproduction_or_regression, "reproduction and regression are never deferred"}
+          ] do
+        assert BugfixOutcome.cause_text({:test, :partial, [], refused: [{"X", why}]}) ==
+                 "test result partial; deferral refused: X (#{text})"
+      end
+    end
+
+    test "an exhausted record renders the new causes through describe/1" do
+      assert BugfixOutcome.describe(
+               {:bugfix_exhausted, 2, {:test, :partial, ["Regression suite"], refix_spent: true}}
+             ) ==
+               "no fix held after 2 attempts; last: test result partial " <>
+                 "(unconfirmed: Regression suite); re-fix bound spent"
+    end
+  end
+
+  describe "verify_after_merge_text/1" do
+    test "names each check with its category and subject" do
+      assert BugfixOutcome.verify_after_merge_text([
+               %{check: "CI leg duration", category: :ci, subject: nil},
+               %{check: "Migration", category: :environment, subject: "postgres"}
+             ]) == "CI leg duration (ci); Migration (environment postgres)"
+    end
+  end
 end

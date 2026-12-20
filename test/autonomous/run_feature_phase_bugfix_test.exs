@@ -57,17 +57,23 @@ defmodule Autonomous.Actions.RunFeaturePhaseBugfixTest do
     do: %{write_file: %{path: BugDir.file(feature, attempt, kind), content: fixture(fixture)}}
 
   defp run(ctx, phase, params \\ %{}) do
-    state = %{
-      feature: ctx.feature,
-      worktree: ctx.worktree,
-      layout: nil,
-      session_id: nil,
-      ledger: nil,
-      cost_total: 0.0,
-      history: [],
-      resume_phase: nil,
-      resume_prompt: nil
-    }
+    {extra, params} = Map.pop(params, :state, %{})
+
+    state =
+      Map.merge(
+        %{
+          feature: ctx.feature,
+          worktree: ctx.worktree,
+          layout: nil,
+          session_id: nil,
+          ledger: nil,
+          cost_total: 0.0,
+          history: [],
+          resume_phase: nil,
+          resume_prompt: nil
+        },
+        extra
+      )
 
     {:ok, update} =
       RunFeaturePhase.run(Map.merge(%{phase: phase, bugfix_attempt: 1}, params), %{
@@ -189,6 +195,130 @@ defmodule Autonomous.Actions.RunFeaturePhaseBugfixTest do
       run(ctx, :assess, %{bugfix_attempt: 2})
 
       assert File.exists?(earlier)
+    end
+  end
+
+  describe "guidance scope (072, FR-022)" do
+    @guidance "the timeout is in the proxy, not the client"
+
+    defp guided(ctx, phase, resume_phase, resume_attempt, params \\ %{}) do
+      kind = BugDir.report_kind(phase)
+
+      fixture =
+        Map.fetch!(
+          %{
+            assessment: "assessment_valid.md",
+            review: "review_approve.md",
+            fix: "fix_applied.md",
+            test: "test_verified.md"
+          },
+          kind
+        )
+
+      attempt = Map.get(params, :bugfix_attempt, 1)
+
+      FakeAcp.configure([%{steps: [write(ctx.feature, kind, fixture, attempt), %{text: "done"}]}])
+
+      run(
+        ctx,
+        phase,
+        Map.merge(
+          %{
+            state: %{
+              resume_phase: resume_phase,
+              resume_prompt: @guidance,
+              resume_attempt: resume_attempt
+            }
+          },
+          params
+        )
+      )
+
+      List.last(FakeAcp.prompts())
+    end
+
+    test "resumed at test of attempt 1: the test session gets it, and so does a re-fix fix",
+         ctx do
+      assert guided(ctx, :test, :test, 1) =~ @guidance
+
+      assert guided(ctx, :fix, :test, 1, %{bugfix_refix: 1, bugfix_max_refixes: 1}) =~ @guidance
+    end
+
+    test "resumed at test: the attempt's fix before any re-fix, and its assess, get none", ctx do
+      refute guided(ctx, :fix, :test, 1) =~ @guidance
+      refute guided(ctx, :assess, :test, 1) =~ @guidance
+    end
+
+    test "resumed at fix: every fix session of that attempt gets it, re-fixes included", ctx do
+      assert guided(ctx, :fix, :fix, 1) =~ @guidance
+      assert guided(ctx, :fix, :fix, 1, %{bugfix_refix: 1, bugfix_max_refixes: 1}) =~ @guidance
+      refute guided(ctx, :test, :fix, 1) =~ @guidance
+    end
+
+    test "no session of a later attempt gets it, even for the resumed phase", ctx do
+      for phase <- [:assess, :review, :fix, :test] do
+        refute guided(ctx, phase, phase, 1, %{bugfix_attempt: 2}) =~ @guidance, "#{phase}"
+      end
+    end
+
+    test "resumed at assess of attempt 2: that attempt's assess gets it, no other phase", ctx do
+      assert guided(ctx, :assess, :assess, 2, %{bugfix_attempt: 2}) =~ @guidance
+      refute guided(ctx, :review, :assess, 2, %{bugfix_attempt: 2}) =~ @guidance
+    end
+
+    test "a resume with no attempt recorded is attempt 1, as for a fresh bug fix", ctx do
+      assert guided(ctx, :assess, :assess, nil) =~ @guidance
+    end
+  end
+
+  describe "re-fix sessions (072, T029)" do
+    test "a fix clears the canonical reports but leaves the archived ones of the re-fix", ctx do
+      fix = put_report(ctx, :fix, "fix_applied.md")
+      test_report = put_report(ctx, :test, "test_only_new_test.md")
+
+      [{_, archived_fix}, {_, archived_test}] = BugDir.archive_names(ctx.feature, 1, 1)
+      File.rename!(fix, Path.join(ctx.repo, archived_fix))
+      File.rename!(test_report, Path.join(ctx.repo, archived_test))
+
+      # A session that reads the archive before it writes: the canonical names are gone.
+      put_report(ctx, :fix, "fix_applied.md")
+      put_report(ctx, :test, "test_only_new_test.md")
+
+      scripted([])
+      run(ctx, :fix, %{bugfix_refix: 1, bugfix_max_refixes: 1})
+
+      refute File.exists?(fix)
+      refute File.exists?(test_report)
+      assert File.exists?(Path.join(ctx.repo, archived_fix))
+      assert File.exists?(Path.join(ctx.repo, archived_test))
+    end
+
+    test "the re-fix evidence block names the archived reports of that re-fix", ctx do
+      scripted([write(ctx.feature, :fix, "fix_applied.md")])
+      update = run(ctx, :fix, %{bugfix_refix: 2, bugfix_max_refixes: 3})
+
+      assert update.last_outcome == :ok
+      [prompt] = FakeAcp.prompts()
+      assert prompt =~ "Re-fix 2"
+      assert prompt =~ ".specify/bugs/014-login-timeout/test.refix-2.md"
+      assert prompt =~ ".specify/bugs/014-login-timeout/fix.refix-2.md"
+    end
+
+    test "a session with no re-fix and the settings off gets no routing fragment", ctx do
+      scripted([write(ctx.feature, :fix, "fix_applied.md")])
+      run(ctx, :fix)
+
+      [prompt] = FakeAcp.prompts()
+      refute prompt =~ "Re-fix"
+      refute prompt =~ "Test files in the fix report"
+    end
+
+    test "the test report's markers are read into the signal", ctx do
+      scripted([write(ctx.feature, :test, "test_only_new_test.md")])
+      update = run(ctx, :test, %{bugfix_max_refixes: 1})
+
+      assert %{reassess: :no, checks: checks} = update.last_signals.bug
+      assert Enum.find(checks, &(&1.kind == :new_tests)).fix_tests == ["tests/test_retry.py"]
     end
   end
 

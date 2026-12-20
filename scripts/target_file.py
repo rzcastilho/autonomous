@@ -320,7 +320,7 @@ RUN_ANALYZE = (
 )
 RUN_CLARIFY = ("interactive", "answer_timeout_s", "max_rounds")
 RUN_LIMITS = ("phase_timeout_min", "implement_chunk_timeout_per_task_min")
-RUN_BUGFIX = ("max_attempts",)
+RUN_BUGFIX = ("max_attempts", "max_refixes", "accept_deferred")
 # 065: refused by name; the chunk deadline is the bound.
 RETIRED_RUN_LIMITS = {
     "implement_max_turns": "is retired (065): a chunk is bounded by its deadline "
@@ -799,6 +799,8 @@ def validate_run(run, violations):
         t = run_table(run, "bugfix", RUN_BUGFIX, violations)
         if t is not None:
             run_range(t, "max_attempts", "run.bugfix.max_attempts", 1, 5, violations)
+            run_range(t, "max_refixes", "run.bugfix.max_refixes", 0, 3, violations)
+            run_bool(t, "accept_deferred", "run.bugfix.accept_deferred", violations)
 
 
 def validate_run_harness(table, violations):

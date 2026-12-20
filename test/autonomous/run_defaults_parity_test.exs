@@ -63,7 +63,10 @@ defmodule Autonomous.RunDefaultsParityTest do
     "run.clarify.max_rounds" => IntCases.build({1, 5}),
     "run.limits.phase_timeout_min" => IntCases.build({1, nil}),
     "run.limits.implement_chunk_timeout_per_task_min" => IntCases.build({1, nil}),
-    "run.bugfix.max_attempts" => IntCases.build({1, 5})
+    "run.bugfix.max_attempts" => IntCases.build({1, 5}),
+    "run.bugfix.max_refixes" => IntCases.build({0, 3}),
+    "run.bugfix.accept_deferred" =>
+      {@bool_ok, @bool_bad ++ [{~s("yes"), "yes"}, {~s("true"), "true"}]}
   }
 
   @model_cases {@str_enum_ok, @str_enum_bad}

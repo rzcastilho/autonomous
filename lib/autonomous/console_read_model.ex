@@ -10,7 +10,7 @@ defmodule Autonomous.ConsoleReadModel do
   `Coordinator.status/0` for both seed-on-mount and reconcile.
   """
 
-  alias Autonomous.{ConsoleHydration, ExecutionTime}
+  alias Autonomous.{BugfixOutcome, ConsoleHydration, ExecutionTime}
 
   @feed_limit 200
 
@@ -424,6 +424,21 @@ defmodule Autonomous.ConsoleReadModel do
          %{feature_id: id, reason: reason}
        ) do
     push_feed(model, entry(id, nil, :warn, "PR publish failed: #{inspect(reason)}"))
+  end
+
+  # 072: why a bug fix's attempt ended (or that a re-fix started). The slice keeps the list the
+  # record has, so a replayed or rebuilt entry never duplicates.
+  defp fold(model, [:speckit, :bugfix, :outcome], _measurements, %{
+         feature_id: id,
+         outcome: outcome
+       }) do
+    feature = feature_slice(model, id)
+    outcomes = ConsoleHydration.union_outcomes(Map.get(feature, :bugfix_outcomes), [outcome])
+    severity = if outcome.route == :exhausted, do: :warn, else: :info
+
+    model
+    |> put_feature(id, Map.put(feature, :bugfix_outcomes, outcomes))
+    |> push_feed(entry(id, nil, severity, BugfixOutcome.outcome_text(outcome, :detail)))
   end
 
   defp fold(model, _event_name, _measurements, _metadata), do: model
