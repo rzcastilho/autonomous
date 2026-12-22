@@ -32,12 +32,12 @@ RUN mkdir -p /opt/autonomous/home /opt/autonomous/target                        
 # packages (only when image.apt is non-empty)
 RUN apt-get update && apt-get install -y --no-install-recommends <pkgs> && rm -rf /var/lib/apt/lists/*
 # per manager, file order
+ENV <K>="<V>" …                                                                    # manager env (when non-empty)
+ENV PATH="<manager path…>:${PATH}"                                                 # when path non-empty
 RUN ["/usr/bin/env","HOME=/opt/autonomous/home","/bin/sh","-ec","<install cmd>"]   # each
 COPY files/<rel> /opt/autonomous/target/<rel>                                       # each
 WORKDIR /opt/autonomous/target
 RUN ["/usr/bin/env","HOME=/opt/autonomous/home","/bin/sh","-ec","<run cmd>"]       # each
-ENV <K>="<V>" …                                                                    # manager env
-ENV PATH="<manager path…>:${PATH}"                                                 # when path non-empty
 # setup
 RUN ["/usr/bin/env","HOME=/opt/autonomous/home","/bin/sh","-ec","<setup cmd>"]     # each
 # closing steps (always)
@@ -48,6 +48,9 @@ RUN setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp /usr/local/
 USER <base Config.User>
 WORKDIR <base Config.WorkingDir>
 ```
+
+> Amended by feature 073: a manager's `env` and `path` take effect before its own `install` and `run`
+> (generator version 2). See `specs/073-manager-env-before-steps/contracts/target-image-order.md`.
 
 - `AUTONOMOUS_TARGET_PATH` is empty when no manager declares `path`.
 - A file with only `version = 1` yields the prepare, label, `ENV`, permissions and agent CLI

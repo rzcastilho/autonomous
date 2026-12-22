@@ -116,12 +116,14 @@ exports the tag as `AUTONOMOUS_TARGET_IMAGE`; `compose.target-image.yaml` (after
 `compose.published.yaml`) points `dev|console|release` at it. `build|stop|port|viewer|remote|rpc|
 reset-cache|volumes|test` never build one.
 
-- **Tag.** `autonomous-target-<segment>:<16 hex>`: a hash of the generator version, the base image ID,
+- **Tag.** `autonomous-target-<segment>:<16 hex>`: a hash of the generator version (now 2; a new version
+  rebuilds every target once), the base image ID,
   the normalized `[image]` table and the bytes of each manager `files` entry. Comments, whitespace and
   key order do not change it; a version in a manager file, a base rebuild or a command reorder does.
 - **Layers** (base `FROM` = `autonomous-dev:local`, `autonomous-release:local` or the published
-  reference): prepare, `apt`, then per manager install, `COPY` of its `files` to
-  `/opt/autonomous/target`, run, `ENV`; then `setup`, the closing `AUTONOMOUS_TARGET_PATH` /
+  reference): prepare, `apt`, then per manager `ENV` (its `env`, then its `path`), install, `COPY` of
+  its `files` to `/opt/autonomous/target`, run (so a manager's `env` and `path` apply to its own
+  `install` and `run`, and to everything after); then `setup`, the closing `AUTONOMOUS_TARGET_PATH` /
   `CLAUDE_CLI_PATH` env, a `chmod -R a+rX /opt/autonomous`, a permission check as UID 65534 over each
   manager `path` entry, and an agent CLI check. Declared commands run as root with `HOME=/opt/autonomous/home`.
 - **Isolation.** No `--secret`, `--ssh`, `--build-arg`, mount or host network; the build context holds

@@ -45,6 +45,40 @@ defmodule Autonomous.TargetImagePyTest do
     {"AUTONOMOUS_REGISTRY_TOKEN_MAVEN_CENTRAL", "maven-secret-5678"}
   ]
 
+  # Feature 073: two managers, each with `env` and `path`, then `setup`. Every command is a
+  # distinct literal so a test can locate its instruction.
+  @two_managers """
+  version = 1
+
+  [image]
+  setup = ["echo setup"]
+
+  [[image.manager]]
+  name = "a"
+  install = ["echo a-install"]
+  files = ["a.toml"]
+  run = ["echo a-run"]
+  path = ["/opt/a/bin"]
+  env = { A_HOME = "/opt/a" }
+
+  [[image.manager]]
+  name = "b"
+  install = ["echo b-install"]
+  run = ["echo b-run"]
+  path = ["/opt/b/bin"]
+  env = { B_HOME = "/opt/b" }
+  """
+
+  # The `ENV` lines the generator emitted for `@two_managers` before feature 073 (captured
+  # from generator version 1).
+  @pre_073_env_sequence [
+    ~s(ENV A_HOME="/opt/a"),
+    ~s(ENV PATH="/opt/a/bin:${PATH}"),
+    ~s(ENV B_HOME="/opt/b"),
+    ~s(ENV PATH="/opt/b/bin:${PATH}"),
+    ~s(ENV AUTONOMOUS_TARGET_PATH="/opt/a/bin:/opt/b/bin" CLAUDE_CLI_PATH="/usr/bin/claude")
+  ]
+
   # ---- helpers ------------------------------------------------------------------
 
   defp state_dir(%{base: base}), do: Path.join(base, "docker_state")
@@ -53,6 +87,35 @@ defmodule Autonomous.TargetImagePyTest do
     File.write!(Path.join(repo, "mise.toml"), "[tools]\nnode = \"22\"\n")
     write_target_file(repo, @full)
     repo
+  end
+
+  defp seed_two_manager!(repo) do
+    File.write!(Path.join(repo, "a.toml"), "a\n")
+    write_target_file(repo, @two_managers)
+    commit_paths!(repo, [".autonomous.toml", "a.toml"])
+    repo
+  end
+
+  # One entry per instruction (continuation lines dropped), in file order.
+  defp instruction_lines(dockerfile) do
+    dockerfile
+    |> String.split("\n", trim: true)
+    |> Enum.reject(&String.starts_with?(&1, " "))
+  end
+
+  defp env_lines(dockerfile),
+    do: dockerfile |> instruction_lines() |> Enum.filter(&String.starts_with?(&1, "ENV "))
+
+  # Index of the first instruction line containing `fragment`.
+  defp line_index(dockerfile, fragment) do
+    index = dockerfile |> instruction_lines() |> Enum.find_index(&String.contains?(&1, fragment))
+    assert index, "no instruction contains #{inspect(fragment)}"
+    index
+  end
+
+  defp assert_instruction_order(dockerfile, fragments) do
+    positions = Enum.map(fragments, &line_index(dockerfile, &1))
+    assert positions == Enum.sort(positions), inspect(Enum.zip(fragments, positions))
   end
 
   defp plan(repo, segment \\ @segment, base_id \\ "sha256:basebase", script \\ @script) do
@@ -159,7 +222,7 @@ defmodule Autonomous.TargetImagePyTest do
 
       expected =
         canonical(%{
-          "generator" => 1,
+          "generator" => 2,
           "base" => "sha256:basebase",
           "image" => %{},
           "files" => []
@@ -254,12 +317,12 @@ defmodule Autonomous.TargetImagePyTest do
         "LABEL dev.autonomous.kind=",
         "RUN mkdir -p /opt/autonomous/home /opt/autonomous/target",
         "RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev pkg-config",
+        ~s(ENV MISE_DATA_DIR="/opt/mise"),
+        ~s(ENV PATH="/opt/mise/shims:/opt/mise/bin:${PATH}"),
         ~s(curl -fsSL https://mise.run | sh),
         "COPY [\"files/mise.toml\", \"/opt/autonomous/target/mise.toml\"]",
         "WORKDIR /opt/autonomous/target",
         "mise install",
-        ~s(ENV MISE_DATA_DIR="/opt/mise"),
-        ~s(ENV PATH="/opt/mise/shims:/opt/mise/bin:${PATH}"),
         "corepack enable",
         ~s(ENV AUTONOMOUS_TARGET_PATH="/opt/mise/shims:/opt/mise/bin" CLAUDE_CLI_PATH="/usr/bin/claude"),
         "chmod -R a+rX /opt/autonomous",
@@ -276,6 +339,133 @@ defmodule Autonomous.TargetImagePyTest do
 
       assert positions == Enum.sort(positions)
       assert String.ends_with?(df, "WORKDIR /app\n")
+    end
+
+    # Feature 073
+    test "a manager's ENV lines sit between the previous manager's last run and its own first install",
+         %{repo: repo} = ctx do
+      seed_two_manager!(repo)
+      {:ok, df} = ensure(ctx).dockerfile
+
+      assert_instruction_order(df, [
+        ~s(ENV A_HOME="/opt/a"),
+        ~s(ENV PATH="/opt/a/bin:),
+        "echo a-install",
+        "COPY [\"files/a.toml\"",
+        "echo a-run",
+        ~s(ENV B_HOME="/opt/b"),
+        ~s(ENV PATH="/opt/b/bin:),
+        "echo b-install",
+        "echo b-run"
+      ])
+    end
+
+    test "a manager with only env or only path still applies it before its first instruction",
+         %{repo: repo} = ctx do
+      File.write!(Path.join(repo, "a.toml"), "a\n")
+      File.write!(Path.join(repo, "b.toml"), "b\n")
+
+      write_target_file(repo, """
+      version = 1
+      [[image.manager]]
+      name = "only-env"
+      files = ["a.toml"]
+      env = { ONLY_ENV = "1" }
+      [[image.manager]]
+      name = "only-path"
+      files = ["b.toml"]
+      path = ["/opt/only/bin"]
+      """)
+
+      {:ok, df} = ensure(ctx).dockerfile
+
+      assert_instruction_order(df, [
+        ~s(ENV ONLY_ENV="1"),
+        "COPY [\"files/a.toml\"",
+        "WORKDIR /opt/autonomous/target",
+        ~s(ENV PATH="/opt/only/bin:),
+        "COPY [\"files/b.toml\""
+      ])
+    end
+
+    test "a manager with neither env nor path emits no ENV and keeps its step sequence",
+         %{repo: repo} = ctx do
+      File.write!(Path.join(repo, "a.toml"), "a\n")
+
+      write_target_file(repo, """
+      version = 1
+      [[image.manager]]
+      name = "plain"
+      install = ["echo plain-install"]
+      files = ["a.toml"]
+      run = ["echo plain-run"]
+      """)
+
+      {:ok, df} = ensure(ctx).dockerfile
+
+      assert env_lines(df) == [
+               ~s(ENV AUTONOMOUS_TARGET_PATH="" CLAUDE_CLI_PATH="/usr/bin/claude")
+             ]
+
+      first = line_index(df, "echo plain-install")
+      last = line_index(df, "echo plain-run")
+
+      assert df |> instructions() |> Enum.slice(first..last) ==
+               ["RUN", "COPY", "WORKDIR", "RUN"]
+    end
+
+    test "a self-installing manager's env is set before the install that reads it",
+         %{repo: repo} = ctx do
+      write_target_file(repo, """
+      version = 1
+      [[image.manager]]
+      name = "mise"
+      install = ["curl -fsSL https://mise.run | sh"]
+      run = ["mise install"]
+      path = ["/opt/mise/bin", "/opt/mise/shims"]
+      env = { MISE_INSTALL_PATH = "/opt/mise/bin/mise", MISE_DATA_DIR = "/opt/mise" }
+      """)
+
+      {:ok, df} = ensure(ctx).dockerfile
+
+      for settings <- ["MISE_INSTALL_PATH=", ~s(ENV PATH="/opt/mise/bin:/opt/mise/shims:${PATH}")],
+          command <- ["mise.run", "mise install"] do
+        assert_instruction_order(df, [settings, command])
+      end
+    end
+
+    test "final ENV sequence equals the pre-073 sequence", %{repo: repo} = ctx do
+      seed_two_manager!(repo)
+      {:ok, df} = ensure(ctx).dockerfile
+
+      assert env_lines(df) == @pre_073_env_sequence
+    end
+
+    test "final PATH order is B's directories, then A's, then the base's",
+         %{repo: repo} = ctx do
+      seed_two_manager!(repo)
+      {:ok, df} = ensure(ctx).dockerfile
+
+      path =
+        Enum.reduce(env_lines(df), "BASE", fn
+          "ENV PATH=" <> value, acc ->
+            value |> String.trim("\"") |> String.replace("${PATH}", acc)
+
+          _other, acc ->
+            acc
+        end)
+
+      assert path == "/opt/b/bin:/opt/a/bin:BASE"
+      assert df =~ ~s(ENV AUTONOMOUS_TARGET_PATH="/opt/a/bin:/opt/b/bin")
+    end
+
+    test "setup sees manager env and path", %{repo: repo} = ctx do
+      seed_two_manager!(repo)
+      {:ok, df} = ensure(ctx).dockerfile
+
+      for line <- Enum.drop(@pre_073_env_sequence, -1) do
+        assert_instruction_order(df, [line, "echo setup"])
+      end
     end
 
     test "commands are exec-form JSON with the build HOME; quoting survives",
@@ -369,6 +559,14 @@ defmodule Autonomous.TargetImagePyTest do
                {10, "permissions check"},
                {11, "agent CLI check"}
              ]
+
+      # Feature 073: a manager's ENV lines move ahead of its install but are not steps.
+      {:ok, df} = r.dockerfile
+      lines = instruction_lines(df)
+
+      for %{"legacy" => k} <- r.steps do
+        refute String.starts_with?(Enum.at(lines, k - 1), "ENV ")
+      end
     end
   end
 
@@ -439,6 +637,26 @@ defmodule Autonomous.TargetImagePyTest do
       assert r.stderr =~ "autonomous: step     permissions\n"
       assert r.stderr =~ "autonomous: step     agent CLI check"
       assert length(String.split(r.stderr, "step     ")) == 3
+    end
+
+    # Feature 073: the legacy builder counts ENV, so ordinals after a moved line shift.
+    test "legacy ordinals shifted by the moved ENV lines still resolve to the manager steps",
+         %{repo: repo} = ctx do
+      full_repo(repo)
+
+      # Only the two ordinals the manager `RUN` steps have once both ENV lines precede them.
+      legacy = """
+      Step 8/18 : RUN ["/usr/bin/env", "curl"]
+      Step 11/18 : RUN ["/usr/bin/env", "mise"]
+      """
+
+      r = ensure(ctx, build: {0, legacy})
+      assert r.status == 0
+
+      assert for("autonomous: step     " <> label <- String.split(r.stderr, "\n"), do: label) == [
+               "mise: curl -fsSL https://mise.run | sh",
+               "mise: mise install"
+             ]
     end
 
     test "the build runs as docker build --progress=plain with only declared files",
@@ -531,6 +749,31 @@ defmodule Autonomous.TargetImagePyTest do
                  "docker" => false
                }
              }
+    end
+
+    # Feature 073: moving a manager's ENV lines changes the image only.
+    test "validation and the declared managers are unchanged for two managers",
+         %{repo: repo} = ctx do
+      seed_two_manager!(repo)
+      assert run_target_file(repo) == {0, ""}
+
+      path = declared_path(ctx)
+      assert ensure(ctx, declared_out: path).status == 0
+
+      assert Jason.decode!(File.read!(path))["managers"] == [
+               %{
+                 "name" => "a",
+                 "files" => ["a.toml"],
+                 "path" => ["/opt/a/bin"],
+                 "env" => [["A_HOME", "/opt/a"]]
+               },
+               %{
+                 "name" => "b",
+                 "files" => [],
+                 "path" => ["/opt/b/bin"],
+                 "env" => [["B_HOME", "/opt/b"]]
+               }
+             ]
     end
 
     test "a failed build writes nothing and removes a stale file", %{repo: repo} = ctx do
@@ -688,6 +931,37 @@ defmodule Autonomous.TargetImagePyTest do
         )
 
       assert r.stderr =~ "building (changed: image recipe)\n"
+    end
+
+    # Feature 073: generator 2 makes every image built by generator 1 stale, once.
+    test "an image built by generator 1 is not reused after 073", %{repo: repo} = ctx do
+      full_repo(repo)
+      p = plan(repo)
+      # The generator-1 hash of the same file (`canonical/1` sorts keys, as the script does).
+      old_hash = sha(canonical(%{p["inputs"] | "generator" => 1}))
+
+      old = p["repository"] <> ":" <> String.slice(old_hash, 0, 16)
+      refute old == p["tag"]
+
+      first =
+        ensure(ctx,
+          target_images: [old],
+          target_ls: [old],
+          target_meta: %{old => "2026-01-02T00:00:00Z|" <> labels_json(p, %{})}
+        )
+
+      assert first.status == 0
+      assert first.stderr =~ "building (changed: image recipe)\n"
+      assert Enum.any?(StubDocker.argvs(first.docker), &String.starts_with?(&1, "build "))
+
+      # The stub keeps no state between calls, so the new tag is seeded explicitly.
+      File.rm!(Path.join(ctx.base, "docker.log"))
+      second = ensure(ctx, target_images: [old, p["tag"]])
+
+      assert second.stderr =~ "#{p["tag"]} reused\n"
+
+      assert Enum.filter(StubDocker.argvs(second.docker), &String.starts_with?(&1, "build ")) ==
+               []
     end
 
     test "a changed base is named", %{repo: repo} = ctx do
@@ -1371,7 +1645,7 @@ defmodule Autonomous.TargetImagePyTest do
         )
 
       assert web["inputs"]["capabilities"] == [["web", %{"playwright" => "1.49.1"}, digest]]
-      assert web["inputs"]["generator"] == 1
+      assert web["inputs"]["generator"] == 2
 
       write_target_file(repo, caps_file(~s(web = { playwright = "1.49.2" }\n)))
       refute plan(repo)["tag"] == web["tag"]

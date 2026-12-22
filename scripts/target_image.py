@@ -36,7 +36,8 @@ TARGET_FILE = ".autonomous.toml"
 
 # Generator version. Raise it whenever the generated Dockerfile shape changes: a recipe the
 # orchestrator decides (and the file does not) must still produce a new tag.
-G = 1
+# 2: a manager's `env` and `path` precede its own `install` and `run` (feature 073).
+G = 2
 
 BUILD_HOME = "/opt/autonomous/home"
 TARGET_ROOT = "/opt/autonomous/target"
@@ -322,13 +323,8 @@ def generate(plan, base_ref, base_user, base_workdir):
 
     for manager in plan.managers():
         name = manager["name"]
-        for command in manager.get("install", []):
-            d.run(command, f"{name}: {command}", registries=plan.registries)
-        for rel in manager.get("files", []):
-            d.add(f"COPY {json.dumps(['files/' + rel, TARGET_ROOT + '/' + rel])}", label=None)
-        d.add(f"WORKDIR {TARGET_ROOT}", label=None)
-        for command in manager.get("run", []):
-            d.run(command, f"{name}: {command}", registries=plan.registries)
+        # Feature 073: `env` and `path` come first, so the manager's own `install` and `run`
+        # commands see them (a manager that installs itself into a `path` directory).
         env = manager.get("env", {})
         if env:
             d.add("ENV " + " ".join(f"{k}={q(v)}" for k, v in env.items()), counted=False, step=False)
@@ -336,6 +332,13 @@ def generate(plan, base_ref, base_user, base_workdir):
         if path:
             d.add(f'ENV PATH="{":".join(p.replace(chr(34), chr(92) + chr(34)) for p in path)}:${{PATH}}"',
                   counted=False, step=False)
+        for command in manager.get("install", []):
+            d.run(command, f"{name}: {command}", registries=plan.registries)
+        for rel in manager.get("files", []):
+            d.add(f"COPY {json.dumps(['files/' + rel, TARGET_ROOT + '/' + rel])}", label=None)
+        d.add(f"WORKDIR {TARGET_ROOT}", label=None)
+        for command in manager.get("run", []):
+            d.run(command, f"{name}: {command}", registries=plan.registries)
 
     for command in plan.image.get("setup", []):
         d.run(command, f"setup: {command}", registries=plan.registries)
