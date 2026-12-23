@@ -381,8 +381,19 @@ defmodule Autonomous.Store.Migrations do
     end)
   end
 
-  @doc "Helper a migration's `fun` calls to change a table's attribute shape."
+  @doc """
+  Helper a migration's `fun` calls to change a table's attribute shape.
+
+  A no-op when the table already has `new_attributes` (or a later shape that extends
+  them). Mnesia commits each transform on its own, durably, while the schema version is
+  a separate write made after the last one: a node that dies in between restarts with
+  migrated tables under the old version, and running the transform again would append
+  the attribute twice and abort every later boot with "Bad arity".
+  """
   @spec transform_table(atom(), (tuple() -> tuple()), [atom()]) :: :ok | {:error, term()}
-  def transform_table(table, fun, new_attributes),
-    do: Mnesia.transform_table(table, fun, new_attributes)
+  def transform_table(table, fun, new_attributes) do
+    if List.starts_with?(Mnesia.table_info(table, :attributes), new_attributes),
+      do: :ok,
+      else: Mnesia.transform_table(table, fun, new_attributes)
+  end
 end
