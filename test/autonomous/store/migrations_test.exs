@@ -279,6 +279,63 @@ defmodule Autonomous.Store.MigrationsTest do
     assert output =~ ~s(MIGRATED {"001", :done, 1, nil})
   end
 
+  # A node killed after a transform committed but before the version write reached disk
+  # restarts with migrated tables under the old version. Every migration must be re-runnable.
+  for {label, checkpoint_drop} <- [{"all of v13", 1}, {"only part of v13", 2}] do
+    @tag :boot_subprocess
+    test "a recorded v12 whose tables already carry #{label} boots, keeps its rows and records the current version" do
+      dir = tmp_dir("lost_stamp")
+
+      output =
+        boot_script(dir, """
+        alias Autonomous.Store.{Mnesia, Records, Schema}
+
+        shrink = fn table, n ->
+          attributes = Enum.drop(Schema.table(table).attributes, -n)
+          drop = fn t -> t |> Tuple.to_list() |> Enum.drop(-n) |> List.to_tuple() end
+          :ok = Mnesia.transform_table(table, drop, attributes)
+          attributes
+        end
+
+        v13 = shrink.(:speckit_feature_run, 2)
+        shrink.(:speckit_checkpoint, #{unquote(checkpoint_drop)})
+
+        row =
+          List.to_tuple([:speckit_feature_run | Enum.map(v13, fn
+            :key -> {"o:repo", "r000001", "001"}
+            :run_key -> {"o:repo", "r000001"}
+            :feature_id -> "001"
+            :status -> :done
+            :workflow -> :bugfix
+            _ -> nil
+          end)])
+
+        {:ok, _} = Mnesia.transaction(fn ->
+          Mnesia.write(row)
+          Mnesia.write({:speckit_meta, :schema_version, 12})
+        end)
+
+        case Autonomous.Store.Boot.start!(#{inspect(dir)}) do
+          :ok -> IO.puts("SECOND_BOOT_OK")
+          {:error, reason} -> IO.puts("SECOND_BOOT_ERROR " <> inspect(reason))
+        end
+
+        {:ok, {version, [tuple]}} = Mnesia.transaction(fn ->
+          {Mnesia.read(:speckit_meta, :schema_version),
+           Mnesia.read(:speckit_feature_run, {"o:repo", "r000001", "001"})}
+        end)
+
+        IO.puts("VERSION_AFTER " <> inspect(version))
+        {:ok, f} = Records.decode(:speckit_feature_run, tuple)
+        IO.puts("MIGRATED " <> inspect({f.feature_id, f.status, f.workflow, f.bugfix_outcomes}))
+        """)
+
+      assert output =~ "SECOND_BOOT_OK"
+      assert output =~ "VERSION_AFTER [{:speckit_meta, :schema_version, 14}]"
+      assert output =~ ~s(MIGRATED {"001", :done, :bugfix, nil})
+    end
+  end
+
   @tag :integration
   test "a v1 directory still aborts by name — migration 5 never runs past the 019 refusal" do
     dir = tmp_dir("v1_still_refused")
