@@ -7,6 +7,8 @@ defmodule Autonomous.Golden065Test do
   draft block (bugfix phases) and the session budget block that ends every prompt are the
   only differences from the 065 bytes. The clock is pinned (`@now`) so the budget is stable.
 
+  Feature 073 re-recorded `image_tag.txt` alone: generator version 2 changes every image tag.
+
   Covers every built session request (prompt, model, phase, deadline, env without `PATH` and without the 068 orchestrator-only overlay),
   the raw `priv/prompts/*.md` files, the `run-defaults` JSON and the target image tag.
   """

@@ -2002,6 +2002,10 @@ means there is none. `waiting for another start of this target to build its imag
 start holds the segment lock; after it finishes this one reuses the image and, for console/release,
 is refused with 75 because that start is now serving the target.
 
+**After upgrading to 073.** Each target shows `building (changed: image recipe)` once, then `reused`.
+A manager's `env` and `path` now apply to its own `install` and `run`, so a workaround that spells out
+the binary's full path and inline variables in `run` may be removed (it also still works).
+
 **A failed build (exit 84).** The block names the step (`setup: make bootstrap`, `mise: mise install`,
 `packages: …`, `permissions: <entry>: <file>`, `agent CLI check`), prints the last 40 lines and the
 log path `~/.autonomous/target-images/<segment>/build.log` (the previous build's log is replaced).

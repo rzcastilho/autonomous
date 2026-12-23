@@ -706,6 +706,15 @@ written into a target. Constitution 10.0.0. Tests: `target_image_py_test`, `cont
 gained the 053 options). Smoke: `scripts/container-smoke.sh target-image`. See `docs/container.md`,
 `docs/runbook.md`, `docs/enforcement.md`, `specs/053-target-image-build/`.
 
+## Manager env before its steps (feature 073)
+
+`scripts/target_image.py generate/4` emits a manager's `ENV <env>` and `ENV PATH="<path>:${PATH}"` before
+its `install`, so a self-installing manager (`mise` into a `path` directory) finds its binary and variables
+in its own `install` and `run`. Both lines stay uncounted and unprinted; the final image environment is
+unchanged (research R2). Generator version `G = 2` forces one rebuild per target
+(`building (changed: image recipe)`). No store change (schema stays v14), no constitution change. Tests:
+`target_image_py_test`. See `docs/container.md`, `docs/runbook.md`, `specs/073-manager-env-before-steps/`.
+
 ## Declared environment (feature 054)
 
 Configuration page group showing what the container was built from. `target_image.py ensure
