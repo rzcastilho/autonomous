@@ -140,6 +140,15 @@ defmodule Autonomous.Store.Mnesia do
   @spec dirty_read(atom(), term()) :: [tuple()]
   def dirty_read(table, key), do: :mnesia.dirty_read(table, key)
 
+  @doc "Send the calling process every `:mnesia` system event (`Store.LossMonitor`)."
+  @spec subscribe_system() :: :ok | {:error, term()}
+  def subscribe_system do
+    case :mnesia.subscribe(:system) do
+      {:ok, _node} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   @doc "Table metadata (`:memory`, `:size`, `:disc_copies`, ...). No transaction required."
   @spec table_info(atom(), atom()) :: term()
   def table_info(table, item), do: :mnesia.table_info(table, item)

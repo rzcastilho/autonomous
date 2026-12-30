@@ -1471,6 +1471,22 @@ byte-identically, including non-UTF-8 bodies via `"encoding": "base64"`).
 Read-only — works mid-run and under a capacity refusal, and changes nothing in
 the store.
 
+### Dropped writes ("Data may be missing")
+
+Mnesia keeps rows in memory and copies them to disk from a transaction log. If
+it cannot read that log back it deletes it and carries on: memory still has the
+writes, disk does not. Seen on a macOS host with `~/.autonomous` bind-mounted
+into the container (`PREVIOUS.LOG` … `enoent`). `Store.LossMonitor` reports it as
+a `store dropped committed writes` error in the log and an entry in the Mission
+Control feed. The run keeps going, but **a restart before those rows are written
+again loses them**, so do not restart the container; copy `store_dir` aside
+first. A loss while the store boots is only in the container log.
+
+A lost run-counter write no longer reuses a run id: `open_run/2` takes the higher
+of the counter and the newest recorded run. Before this, the next wave took over
+the finished run's record, and the console showed the old wave's progress on the
+new wave's features.
+
 ### Node-name failure mode
 
 The store is a single-node Mnesia schema, keyed to the node name that created

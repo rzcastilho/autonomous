@@ -33,6 +33,8 @@ defmodule Autonomous.Application do
         # Persistence breaker (018) — a write failure drains and halts rather
         # than killing a run mid-phase.
         Autonomous.Store.Health,
+        # Reports committed writes `:mnesia` dropped before they reached disk.
+        Autonomous.Store.LossMonitor,
         # Console read-model: folds orchestrator telemetry, never persists
         # (FR-036), never mutates orchestrator state.
         Autonomous.ConsoleProjection,
