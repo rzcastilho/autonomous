@@ -79,6 +79,13 @@ defmodule Autonomous.Telemetry do
       `%{reason}`. Fires on any aborted `Store.Writer` transaction, driving
       `FeatureRunner`'s drain check and `Coordinator`'s release check.
 
+  Event (emitted by `Store.LossMonitor`):
+
+    * `[:speckit, :store, :writes_dropped]` — measurements `%{}`, metadata
+      `%{detail}`. Fires when `:mnesia` discarded a transaction log it could
+      not read: memory still holds those writes, disk does not. Reported
+      only; it never stops a run.
+
   Events (emitted by `Autonomous` — 018 Phase 6,
   contracts/capacity-and-prune.md):
 
@@ -138,6 +145,7 @@ defmodule Autonomous.Telemetry do
     [:speckit, :run, :start],
     [:speckit, :run, :scope_narrowing_refused],
     [:speckit, :store, :write_failed],
+    [:speckit, :store, :writes_dropped],
     [:speckit, :store, :capacity_refused],
     [:speckit, :store, :pruned],
     [:speckit, :bugfix, :outcome],
@@ -212,6 +220,13 @@ defmodule Autonomous.Telemetry do
     Logger.warning(
       "run scope narrowing refused: dropped=#{inspect(meta.dropped)} " <>
         "recorded=#{inspect(meta.recorded)} segment=#{inspect(meta.segment)}"
+    )
+  end
+
+  def handle_event([:speckit, :store, :writes_dropped], _meas, meta, _cfg) do
+    Logger.error(
+      "store dropped committed writes before they reached disk; memory still has them, " <>
+        "a restart will lose them: #{meta.detail}"
     )
   end
 

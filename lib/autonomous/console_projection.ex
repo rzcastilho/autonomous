@@ -219,6 +219,9 @@ defmodule Autonomous.ConsoleProjection do
   defp broadcast_diff(state, [:speckit, :run, :start], model, _metadata),
     do: broadcast_feed(state, model)
 
+  defp broadcast_diff(state, [:speckit, :store, :writes_dropped], model, _metadata),
+    do: broadcast_feed(state, model)
+
   defp broadcast_diff(state, [:speckit, :run, :scope_narrowing_refused], model, _metadata),
     do: broadcast_feed(state, model)
 

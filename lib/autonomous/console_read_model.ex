@@ -81,8 +81,8 @@ defmodule Autonomous.ConsoleReadModel do
   `[:speckit, :phase, :start/:stop/:exception]`, `[:speckit, :feature,
   :terminal]`, `[:speckit, :chunk, :start/:stop/:exception/:resolved]`,
   `[:speckit, :remediation, :start/:stop/:exception]`,
-  `[:speckit, :run, :start]`, `[:speckit, :run, :scope_narrowing_refused]`, and
-  `[:speckit, :publish, :opened/:failed]`. Any other event passes through
+  `[:speckit, :run, :start]`, `[:speckit, :run, :scope_narrowing_refused]`,
+  `[:speckit, :store, :writes_dropped]`, and `[:speckit, :publish, :opened/:failed]`. Any other event passes through
   unchanged.
   """
   @spec apply_event(t(), [atom()], map(), map()) :: t()
@@ -383,6 +383,20 @@ defmodule Autonomous.ConsoleReadModel do
       |> Map.merge(%{features: %{}, run_key: run_key})
       |> push_feed(entry(nil, nil, :info, "run started"))
     end
+  end
+
+  # ---- store writes lost before reaching disk (`Store.LossMonitor`) ---------
+
+  defp fold(model, [:speckit, :store, :writes_dropped], _measurements, _metadata) do
+    push_feed(
+      model,
+      entry(
+        nil,
+        nil,
+        :error,
+        "store dropped recent writes before they reached disk — a restart would lose them; see the log"
+      )
+    )
   end
 
   # ---- run-level guard refusal (specs/016-resume-backlog-scope) -------------

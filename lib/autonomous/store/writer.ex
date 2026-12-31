@@ -1249,15 +1249,30 @@ defmodule Autonomous.Store.Writer do
     end
   end
 
+  # The counter alone is not trusted: its row is written once per run, so one
+  # write lost on disk (`Store.LossMonitor`) hands out an id that is already
+  # taken, and `open_run/2` would then overwrite a finished run. The run rows
+  # themselves are the second source; the higher of the two wins.
   defp next_seq!(repo_id) do
-    {seq, origin, local_path} =
+    {counter, origin, local_path} =
       case Mnesia.read(:speckit_seq, repo_id, :write) do
         [{:speckit_seq, ^repo_id, next_seq, origin, local_path}] -> {next_seq, origin, local_path}
         [] -> {1, nil, nil}
       end
 
+    seq = max(counter, last_run_seq(repo_id) + 1)
     write_masked({:speckit_seq, repo_id, seq + 1, origin, local_path})
     seq
+  end
+
+  defp last_run_seq(repo_id) do
+    :speckit_run
+    |> Mnesia.index_read(repo_id, :repo_id)
+    |> Enum.map(fn row ->
+      {^repo_id, run_id} = elem(row, 1)
+      Ids.run_seq(run_id)
+    end)
+    |> Enum.max(fn -> 0 end)
   end
 
   # Aborts rather than superseding when the repository has a `:parked` run —

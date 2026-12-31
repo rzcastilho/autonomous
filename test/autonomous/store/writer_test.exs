@@ -84,6 +84,26 @@ defmodule Autonomous.Store.WriterTest do
       assert read_feature({repo, run_id_1, "002"}).status == :ended_by_supersession
     end
 
+    test "a run counter that fell behind never reuses an existing run's id" do
+      {repo, first} = open(@repo, ["001", "002"])
+      :ok = Writer.close_run({repo, first}, :all_done)
+      before = read_run({repo, first})
+
+      # What a lost counter write leaves after a restart: the run, but the old counter.
+      {:ok, :ok} = Mnesia.transaction(fn -> Mnesia.write({:speckit_seq, repo, 1, nil, nil}) end)
+
+      {^repo, second} = open(repo, ["001"])
+
+      assert Ids.run_seq(second) == Ids.run_seq(first) + 1
+      assert read_run({repo, first}) == before
+      assert read_feature({repo, first, "002"}).slug == "feature-002"
+
+      {:ok, [{:speckit_seq, ^repo, next, _, _}]} =
+        Mnesia.transaction(fn -> Mnesia.read(:speckit_seq, repo) end)
+
+      assert next == Ids.run_seq(second) + 1
+    end
+
     test "N concurrent open_run/2 calls for the same repo leave exactly one :in_flight row (FR-034, SC-012)" do
       repo = "o:writer-concurrent-open"
 
